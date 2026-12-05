@@ -8,6 +8,8 @@ type Account = { id: string; label: string };
 type AttachedFile = { path: string; name: string };
 // Mirrors TabStatus in src-tauri/src/tabs.rs.
 type TabStatus = {
+  tab_id: string;
+  kind: "chat" | "page";
   account_id: string;
   url: string;
   title: string | null;
@@ -15,7 +17,12 @@ type TabStatus = {
   working_ms_left: number;
   takeover: boolean;
   muse_here: boolean;
+  shown: boolean;
+  by_muse: boolean;
+  unseen: boolean;
+  attention: string | null;
 };
+type QuickItem = { key: string; label: string; sub: string; pick: () => void };
 
 const STORAGE_ACCOUNTS = "muse-client.accounts";
 const STORAGE_ACTIVE = "muse-client.activeId";
@@ -28,6 +35,8 @@ const STORAGE_ATTACHED = "muse-client.attached";
 const UPDATE_REPO = "Aayush0966/muse-client";
 // Must match SIDEBAR_WIDTH in src-tauri/src/lib.rs.
 const SIDEBAR_WIDTH_PX = 220;
+// Must match TABSTRIP_HEIGHT in src-tauri/src/lib.rs.
+const TABSTRIP_HEIGHT_PX = 34;
 
 function loadAccounts(): Account[] {
   try {
@@ -152,7 +161,7 @@ export default function App() {
     loadSkillsByAccount(),
   );
   const [attached, setAttached] = useState<AttachedFile[]>(() => loadAttached());
-  const [navUrl, setNavUrl] = useState("https://muse.ai");
+  const [navUrl, setNavUrl] = useState("");
   const [toolCmd, setToolCmd] = useState("");
   const [toolOut, setToolOut] = useState("");
   const [newSkill, setNewSkill] = useState("");
@@ -185,7 +194,7 @@ export default function App() {
 
   // Tabs panel (src-tauri/src/tabs.rs). No polling: re-read on each
   // tabs://changed event, plus one timer for when a "working" state expires.
-  const [tabStatus, setTabStatus] = useState<Record<string, TabStatus>>({});
+  const [tabList, setTabList] = useState<TabStatus[]>([]);
   const [brokenIcons, setBrokenIcons] = useState<Record<string, boolean>>({});
   const tabsReady = useRef(false);
   const tabsTimer = useRef<number | undefined>(undefined);
@@ -193,7 +202,7 @@ export default function App() {
     if (!tabsReady.current) return;
     try {
       const list = await invoke<TabStatus[]>("get_tabs_status");
-      setTabStatus(Object.fromEntries(list.map((t) => [t.account_id, t])));
+      setTabList(list);
       window.clearTimeout(tabsTimer.current);
       const left = list.filter((t) => t.working).map((t) => t.working_ms_left);
       if (left.length > 0) {
@@ -269,12 +278,39 @@ export default function App() {
     };
   }, [refreshTabs]);
 
-  async function setTakeover(id: string, on: boolean) {
+  const visibleIds = split && otherId ? [activeId, otherId] : [activeId];
+  const chatOf = (accountId: string) =>
+    tabList.find((t) => t.kind === "chat" && t.account_id === accountId);
+  const pagesOf = (accountId: string) =>
+    tabList.filter((t) => t.kind === "page" && t.account_id === accountId);
+  // The tab the active account's pane shows: its chat or a page tab.
+  const shownTabId =
+    tabList.find((t) => t.account_id === activeId && t.shown)?.tab_id ?? activeId;
+
+  // Put a tab on screen: make its account visible, then show the tab in
+  // that account's pane. A chat tab id (= account id) returns to the chat.
+  async function focusTab(tabId: string, accountId: string) {
+    if (!visibleIds.includes(accountId)) setShell((prev) => ({ ...prev, activeId: accountId }));
     try {
-      await invoke(on ? "take_over_tab" : "release_tab", { accountId: id });
+      await invoke("show_tab", { tabId });
+    } catch (e) {
+      console.error("show tab failed", e);
+    }
+  }
+
+  async function closeTab(tabId: string) {
+    try {
+      await invoke("close_tab", { tabId });
+    } catch (e) {
+      console.error("close tab failed", e);
+    }
+  }
+
+  async function setTakeover(t: TabStatus, on: boolean) {
+    try {
+      await invoke(on ? "take_over_tab" : "release_tab", { tabId: t.tab_id });
       // Show the tab being taken over so the user can work in it.
-      const visible = split && otherId ? [activeId, otherId] : [activeId];
-      if (on && !visible.includes(id)) setShell((prev) => ({ ...prev, activeId: id }));
+      if (on) await focusTab(t.tab_id, t.account_id);
     } catch (e) {
       console.error("takeover failed", e);
     }
@@ -288,7 +324,7 @@ export default function App() {
     }
   }
 
-  const anyTakeover = Object.values(tabStatus).some((t) => t.takeover);
+  const anyTakeover = tabList.some((t) => t.takeover);
 
   // File attach: files dropped anywhere on the window arrive as a
   // tauri://drag-drop event with their real paths.
@@ -316,6 +352,26 @@ export default function App() {
     };
   }, []);
 
+  // Ctrl+K: every account's chat and every page tab.
+  const quickItems: QuickItem[] = accounts.flatMap((a) => [
+    {
+      key: a.id,
+      label: a.label,
+      sub: "Chat",
+      pick: () => void focusTab(a.id, a.id),
+    },
+    ...pagesOf(a.id).map((t) => ({
+      key: t.tab_id,
+      label: t.title || shortUrl(t.url) || "New tab",
+      sub: `${a.label} · ${shortUrl(t.url)}`,
+      pick: () => void focusTab(t.tab_id, a.id),
+    })),
+  ]);
+  const quickQ = quickQuery.trim().toLowerCase();
+  const filteredQuick = quickQ
+    ? quickItems.filter((i) => `${i.label} ${i.sub}`.toLowerCase().includes(quickQ))
+    : quickItems;
+
   // Focus the quick-switcher input when it opens.
   useEffect(() => {
     if (quickOpen) quickInputRef.current?.focus();
@@ -335,12 +391,9 @@ export default function App() {
           setQuickOpen(false);
           setQuickQuery("");
         } else if (e.key === "Enter") {
-          const q = quickQuery.trim().toLowerCase();
-          const match = q
-            ? accounts.find((a) => a.label.toLowerCase().includes(q))
-            : accounts[0];
-          if (match) {
-            setShell({ accounts, activeId: match.id });
+          const first = filteredQuick[0];
+          if (first) {
+            first.pick();
             setQuickOpen(false);
             setQuickQuery("");
           }
@@ -362,7 +415,7 @@ export default function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [quickOpen, quickQuery, accounts, activeId]);
+  }, [quickOpen, filteredQuick, accounts]);
 
   function addAccount() {
     const n = accounts.length + 1;
@@ -422,11 +475,18 @@ export default function App() {
     });
   }
 
+  // From the chat, Go opens the site in a new tab (the chat stays put);
+  // from a page tab, it navigates that tab.
   async function goToUrl() {
     const url = navUrl.trim();
     if (!url) return;
     try {
-      await invoke("browser_navigate", { id: activeId, url });
+      if (shownTabId === activeId) {
+        await invoke("open_tab", { accountId: activeId, url, show: true });
+      } else {
+        await invoke("browser_navigate", { id: shownTabId, url });
+      }
+      setNavUrl("");
     } catch (e) {
       console.error("navigate failed", e);
     }
@@ -440,7 +500,7 @@ export default function App() {
           ? "browser_forward"
           : "browser_reload";
     try {
-      await invoke(cmd, { id: activeId });
+      await invoke(cmd, { id: shownTabId });
     } catch (e) {
       console.error("nav action failed", e);
     }
@@ -494,17 +554,140 @@ export default function App() {
     navigator.clipboard?.writeText(path).catch(() => {});
   }
 
-  const filteredQuick = quickQuery.trim()
-    ? accounts.filter((a) =>
-        a.label.toLowerCase().includes(quickQuery.trim().toLowerCase()),
-      )
-    : accounts;
+
+  function tabIcon(t: TabStatus | undefined, fallback: string) {
+    const icon = t && !brokenIcons[t.url] ? faviconFor(t.url) : null;
+    return icon ? (
+      <img
+        src={icon}
+        alt=""
+        onError={() => setBrokenIcons((prev) => ({ ...prev, [t!.url]: true }))}
+      />
+    ) : (
+      fallback.charAt(0).toUpperCase()
+    );
+  }
+
+  // One row in the sidebar Tabs panel: an account's chat, or (nested
+  // under it) a page tab Muse or the user opened.
+  function renderTabRow(t: TabStatus | undefined, a: Account) {
+    const page = t?.kind === "page";
+    const tabId = t?.tab_id ?? a.id;
+    const state = t?.takeover ? "takeover" : t?.working ? "working" : "idle";
+    const onScreen = visibleIds.includes(a.id) && (t ? t.shown : !page);
+    return (
+      <div
+        key={tabId}
+        className={`tab-row${page ? " page" : ""}${t?.muse_here ? " muse-here" : ""}${onScreen ? " active" : ""}${t?.attention ? " attention" : ""}`}
+        onClick={() => {
+          if (page) void focusTab(tabId, a.id);
+          else {
+            setShell({ accounts, activeId: a.id });
+            void invoke("show_tab", { tabId: a.id }).catch(() => {});
+          }
+        }}
+        title={t?.url || a.label}
+      >
+        <span className="tab-icon">{tabIcon(t, page ? "•" : a.label)}</span>
+        <span className="tab-text">
+          <span className="tab-line">
+            {page ? (
+              <span className="tab-title">{t?.title || shortUrl(t?.url ?? "") || "New tab"}</span>
+            ) : (
+              <span className="tab-account">{a.label}</span>
+            )}
+            {t?.unseen && <span className="tab-new">new</span>}
+            {t?.muse_here && <span className="tab-here">Muse is here</span>}
+          </span>
+          {!page && <span className="tab-title">{t?.title || "Untitled"}</span>}
+          {t?.url && <span className="tab-url">{shortUrl(t.url)}</span>}
+          {t?.attention ? (
+            <span className="tab-attn">Muse needs you: {t.attention}</span>
+          ) : (
+            <span className={`tab-status ${state}`}>
+              <span className="tab-dot" />
+              {state === "takeover" ? "You're in control" : state === "working" ? "Muse is working" : page && t?.by_muse ? "Opened by Muse" : "Idle"}
+            </span>
+          )}
+        </span>
+        <span className="tab-actions">
+          {t && (
+            <button
+              className={`tab-take${t.takeover ? " done" : ""}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                void setTakeover(t, !t.takeover);
+              }}
+              title={t.takeover ? "Hand this tab back to Muse" : "Stop Muse acting in this tab"}
+            >
+              {t.takeover ? "Done" : "Take over"}
+            </button>
+          )}
+          {page && (
+            <button
+              className="tab-close"
+              onClick={(e) => {
+                e.stopPropagation();
+                void closeTab(tabId);
+              }}
+              title="Close tab"
+            >
+              ×
+            </button>
+          )}
+        </span>
+      </div>
+    );
+  }
+
+  // The strip above a pane: the account's chat, then its page tabs.
+  function renderStrip(accountId: string) {
+    const account = accounts.find((a) => a.id === accountId);
+    if (!account) return null;
+    const tabs = [chatOf(accountId), ...pagesOf(accountId)];
+    return (
+      <div key={accountId} className="pane-strip">
+        {tabs.map((t, i) => {
+          const page = t?.kind === "page";
+          const tabId = t?.tab_id ?? accountId;
+          const on = t ? t.shown : i === 0;
+          return (
+            <div
+              key={tabId}
+              className={`strip-tab${on ? " on" : ""}${t?.working ? " working" : ""}${t?.unseen ? " unseen" : ""}${t?.attention ? " attention" : ""}${t?.takeover ? " takeover" : ""}`}
+              onClick={() => void focusTab(tabId, accountId)}
+              title={t?.attention ? `Muse needs you: ${t.attention}` : t?.url || account.label}
+            >
+              <span className="tab-icon">{tabIcon(t, page ? "•" : account.label)}</span>
+              <span className="strip-label">
+                {page ? t?.title || shortUrl(t?.url ?? "") || "New tab" : account.label}
+              </span>
+              {(t?.working || t?.unseen || t?.attention) && <span className="strip-dot" />}
+              {page && (
+                <button
+                  className="strip-close"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void closeTab(tabId);
+                  }}
+                  title="Close tab"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
 
   return (
     <div className="app">
       <aside className="sidebar" style={{ width: SIDEBAR_WIDTH_PX }}>
         <div className="sidebar-title">Muse</div>
         {bridgeStatus && <div className="section-note">Bridge: {bridgeStatus}</div>}
+
         <div className="section tabs-section">
           <div className="section-title tabs-head">
             <span>Tabs</span>
@@ -517,51 +700,11 @@ export default function App() {
             </button>
           </div>
           {accounts.map((a) => {
-            const t = tabStatus[a.id];
-            const icon = t && !brokenIcons[t.url] ? faviconFor(t.url) : null;
-            const state = t?.takeover ? "takeover" : t?.working ? "working" : "idle";
+            const chat = chatOf(a.id);
             return (
-              <div
-                key={a.id}
-                className={`tab-row${t?.muse_here ? " muse-here" : ""}${a.id === activeId ? " active" : ""}`}
-                onClick={() => setShell({ accounts, activeId: a.id })}
-                title={t?.url || a.label}
-              >
-                <span className="tab-icon">
-                  {icon ? (
-                    <img
-                      src={icon}
-                      alt=""
-                      onError={() => setBrokenIcons((prev) => ({ ...prev, [t!.url]: true }))}
-                    />
-                  ) : (
-                    a.label.charAt(0).toUpperCase()
-                  )}
-                </span>
-                <span className="tab-text">
-                  <span className="tab-line">
-                    <span className="tab-account">{a.label}</span>
-                    {t?.muse_here && <span className="tab-here">Muse is here</span>}
-                  </span>
-                  <span className="tab-title">{t?.title || "Untitled"}</span>
-                  {t?.url && <span className="tab-url">{shortUrl(t.url)}</span>}
-                  <span className={`tab-status ${state}`}>
-                    <span className="tab-dot" />
-                    {state === "takeover" ? "You're in control" : state === "working" ? "Muse is working" : "Idle"}
-                  </span>
-                </span>
-                {t && (
-                  <button
-                    className={`tab-take${t.takeover ? " done" : ""}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void setTakeover(a.id, !t.takeover);
-                    }}
-                    title={t.takeover ? "Hand this tab back to Muse" : "Stop Muse acting in this tab"}
-                  >
-                    {t.takeover ? "Done" : "Take over"}
-                  </button>
-                )}
+              <div key={a.id} className="tab-group">
+                {renderTabRow(chat, a)}
+                {pagesOf(a.id).map((t) => renderTabRow(t, a))}
               </div>
             );
           })}
@@ -661,7 +804,7 @@ export default function App() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") void goToUrl();
               }}
-              placeholder="https://…"
+              placeholder={shownTabId === activeId ? "Open a site in a new tab…" : "Go to…"}
             />
             <button className="mini-button" onClick={() => void goToUrl()}>
               Go
@@ -677,6 +820,11 @@ export default function App() {
             <button className="mini-button" onClick={() => void navAction("reload")}>
               Reload
             </button>
+            {shownTabId !== activeId && (
+              <button className="mini-button" onClick={() => void closeTab(shownTabId)}>
+                Close tab
+              </button>
+            )}
           </div>
         </div>
 
@@ -734,13 +882,17 @@ export default function App() {
         </div>
 
         <div className="sidebar-hint">
-          Sign in inside each account's panel. Ctrl+1..9 switches accounts, Ctrl+K
-          jumps to one. Voice input is not included — it needs a heavy
+          Sign in inside each account's panel. Sites Muse opens appear as tabs
+          under its account. Ctrl+1..9 switches accounts, Ctrl+K jumps to an
+          account or tab. Voice input is not included — it needs a heavy
           speech-to-text engine.
         </div>
       </aside>
 
       <main className="content">
+        <div className="pane-strips" style={{ height: TABSTRIP_HEIGHT_PX }}>
+          {visibleIds.map((id) => renderStrip(id))}
+        </div>
         {accounts.length === 0 && (
           <div className="empty">Add an account to get started.</div>
         )}
@@ -754,24 +906,25 @@ export default function App() {
               className="text-input quick-input"
               value={quickQuery}
               onChange={(e) => setQuickQuery(e.target.value)}
-              placeholder="Jump to an account…"
+              placeholder="Jump to an account or tab…"
             />
             <div className="quick-list">
-              {filteredQuick.map((a) => (
+              {filteredQuick.map((item) => (
                 <div
-                  key={a.id}
+                  key={item.key}
                   className="quick-item"
                   onClick={() => {
-                    setShell({ accounts, activeId: a.id });
+                    item.pick();
                     setQuickOpen(false);
                     setQuickQuery("");
                   }}
                 >
-                  {a.label}
+                  <span className="quick-label">{item.label}</span>
+                  <span className="quick-sub">{item.sub}</span>
                 </div>
               ))}
               {filteredQuick.length === 0 && (
-                <div className="quick-empty">No matching account.</div>
+                <div className="quick-empty">No matching tab.</div>
               )}
             </div>
           </div>

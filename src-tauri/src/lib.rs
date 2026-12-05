@@ -19,7 +19,10 @@
 // via Tauri commands. No SSH — the app runs on the laptop and talks to the
 // OS directly. There is no MCP server; the Tauri commands are the surface,
 // and an MCP server is a possible future step.
-// BRIDGE: opt-in browser actions on 127.0.0.1:8899 (BRIDGE.md).
+// BRIDGE: bridge.rs serves those same commands as JSON on 127.0.0.1:8899
+// for an agent reaching the laptop over SSH (see BRIDGE.md).
+// PAGE TABS (pages.rs): websites open in extra webviews nested under their
+// account (same profile), beside the chat rather than replacing it.
 // PHASE 4: system tray (Show / Quit). Keyboard shortcuts, the update check,
 // and file attach live in the React shell.
 //
@@ -30,11 +33,13 @@
 // once, and no lock is held while calling a function that locks again.
 
 mod bridge;
+mod pages;
 mod tabs;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 
 use serde::Deserialize;
 use tauri::{
@@ -46,6 +51,9 @@ use url::Url;
 // Width of the React sidebar in logical pixels.
 // Must match SIDEBAR_WIDTH_PX in src/App.tsx.
 const SIDEBAR_WIDTH: f64 = 220.0;
+// Height of the tab strip the shell draws above each pane.
+// Must match TABSTRIP_HEIGHT_PX in src/App.tsx.
+const TABSTRIP_HEIGHT: f64 = 34.0;
 const MUSE_URL: &str = "https://muse.ai";
 
 #[derive(Deserialize, Clone)]
@@ -63,6 +71,11 @@ struct AppState {
     /// Currently visible account ids, in layout order.
     /// 1 entry = single view, 2 entries = split view.
     visible_ids: Mutex<Vec<String>>,
+    /// Page tabs (pages.rs), in the order they were opened.
+    pages: Mutex<Vec<pages::Page>>,
+    /// Account id -> the page tab its pane shows. Absent = the chat.
+    shown: Mutex<HashMap<String, String>>,
+    next_page: AtomicU64,
 }
 
 fn webview_label(id: &str) -> String {
@@ -92,10 +105,10 @@ fn content_bounds(window: &Window) -> Result<Rect, String> {
     let size = window.inner_size().map_err(|e| e.to_string())?;
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let logical = size.to_logical::<f64>(scale);
-    let width = (logical.width - SIDEBAR_WIDTH).max(0.0);
+    let width = (logical.width - SIDEBAR_WIDTH).max(1.0);
     Ok(Rect {
-        position: Position::Logical(LogicalPosition::new(SIDEBAR_WIDTH, 0.0)),
-        size: Size::Logical(LogicalSize::new(width, logical.height)),
+        position: Position::Logical(LogicalPosition::new(SIDEBAR_WIDTH, TABSTRIP_HEIGHT)),
+        size: Size::Logical(LogicalSize::new(width, (logical.height - TABSTRIP_HEIGHT).max(1.0))),
     })
 }
 
@@ -123,7 +136,9 @@ fn pane_bounds(window: &Window, index: usize, count: usize) -> Result<Rect, Stri
     })
 }
 
-/// Show the currently visible webviews (1 = single, 2 = split) and hide the rest.
+/// Lay out the visible panes (1 = single, 2 = split). Each pane shows its
+/// account's shown tab (the chat or a page tab, pages.rs); every other
+/// tab is hidden.
 fn layout_visible(app: &tauri::AppHandle) -> Result<(), String> {
     let visible = app
         .state::<AppState>()
@@ -131,25 +146,31 @@ fn layout_visible(app: &tauri::AppHandle) -> Result<(), String> {
         .lock()
         .map_err(|e| e.to_string())?
         .clone();
-    let known = app
+    let mut every: Vec<String> = app
         .state::<AppState>()
         .known_ids
         .lock()
         .map_err(|e| e.to_string())?
-        .clone();
+        .iter()
+        .cloned()
+        .collect();
+    every.extend(pages::all(app).into_iter().map(|p| p.id));
     let Some(window) = app.get_window("main") else {
         return Ok(());
     };
     let count = visible.len().max(1);
-    for (i, id) in visible.iter().enumerate() {
-        if let Some(wv) = app.get_webview(&webview_label(id)) {
+    let mut on_screen = Vec::new();
+    for (i, account) in visible.iter().enumerate() {
+        let tab = pages::shown_tab(app, account);
+        if let Some(wv) = app.get_webview(&webview_label(&tab)) {
             let bounds = pane_bounds(&window, i, count)?;
             wv.set_bounds(bounds).map_err(|e| e.to_string())?;
             let _ = wv.show();
         }
+        on_screen.push(tab);
     }
-    for other in known {
-        if !visible.contains(&other) {
+    for other in every {
+        if !on_screen.contains(&other) {
             if let Some(wv) = app.get_webview(&webview_label(&other)) {
                 let _ = wv.hide();
             }
@@ -158,7 +179,58 @@ fn layout_visible(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Find an account's webview by account id.
+/// The builder for any tab's webview: account `account`'s chat (id =
+/// account) or one of its page tabs. Every tab of an account shares the
+/// account's profile directory, so logins carry over.
+fn tab_builder(
+    app: &tauri::AppHandle,
+    id: &str,
+    account: &str,
+    url: Url,
+) -> Result<WebviewBuilder<tauri::Wry>, String> {
+    let dir = profile_dir(app, account)?;
+    let builder = WebviewBuilder::new(webview_label(id), WebviewUrl::External(url))
+        .data_directory(dir)
+        // Tabs panel: page titles and loads (tabs.rs).
+        .on_document_title_changed(|wv, title| {
+            tabs::title_changed(wv.app_handle(), wv.label(), title)
+        })
+        .on_page_load(|wv, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                tabs::page_loaded(wv.app_handle());
+            }
+        });
+    // Links that open a new window become a page tab under the same
+    // account. Sized popups (OAuth sign-in windows) keep the default
+    // behaviour so `window.opener` flows still work.
+    let (handle, source, owner) = (app.clone(), id.to_string(), account.to_string());
+    Ok(builder.on_new_window(move |url, features| {
+        if features.size().is_some() || !matches!(url.scheme(), "http" | "https") {
+            return tauri::webview::NewWindowResponse::Allow;
+        }
+        let (app, source, owner) = (handle.clone(), source.clone(), owner.clone());
+        // add_child waits for the main thread, which is running this
+        // callback: create the tab from a worker instead.
+        tauri::async_runtime::spawn(async move {
+            // A link the bridge clicked opens in the background; a link the
+            // user clicked in the tab on screen opens in front.
+            let by_muse = tabs::is_working(&app, &source);
+            let on_screen = !by_muse
+                && app
+                    .state::<AppState>()
+                    .visible_ids
+                    .lock()
+                    .is_ok_and(|v| v.contains(&owner))
+                && pages::shown_tab(&app, &owner) == source;
+            if let Err(e) = pages::open(&app, &owner, url, by_muse, on_screen, None) {
+                eprintln!("Muse: could not open tab: {e}");
+            }
+        });
+        tauri::webview::NewWindowResponse::Deny
+    }))
+}
+
+/// Find a tab's webview: an account id (its chat) or a page tab id.
 fn webview_for(app: &tauri::AppHandle, id: &str) -> Result<tauri::Webview, String> {
     let id = sanitize_id(id);
     app.get_webview(&webview_label(&id))
@@ -190,6 +262,7 @@ async fn sync_accounts(
             .cloned()
             .collect::<Vec<_>>()
         {
+            pages::close_account(&app, &id);
             if let Some(wv) = app.get_webview(&webview_label(&id)) {
                 wv.close().map_err(|e| e.to_string())?;
             }
@@ -203,28 +276,16 @@ async fn sync_accounts(
             if known.contains(&id) {
                 continue;
             }
-            let dir = profile_dir(&app, &id)?;
             let bounds = content_bounds(&window)?;
             let (w, h) = match bounds.size {
                 Size::Logical(s) => (s.width, s.height),
                 Size::Physical(s) => (s.width as f64, s.height as f64),
             };
-            let builder =
-                WebviewBuilder::new(webview_label(&id), WebviewUrl::External(url.clone()))
-                    .data_directory(dir)
-                    // Tabs panel: page titles and loads (tabs.rs).
-                    .on_document_title_changed(|wv, title| {
-                        tabs::title_changed(wv.app_handle(), wv.label(), title)
-                    })
-                    .on_page_load(|wv, payload| {
-                        if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
-                            tabs::page_loaded(wv.app_handle());
-                        }
-                    });
+            let builder = tab_builder(&app, &id, &id, url.clone())?;
             let wv = window
                 .add_child(
                     builder,
-                    LogicalPosition::new(SIDEBAR_WIDTH, 0.0),
+                    LogicalPosition::new(SIDEBAR_WIDTH, TABSTRIP_HEIGHT),
                     LogicalSize::new(w, h),
                 )
                 .map_err(|e| e.to_string())?;
@@ -324,12 +385,7 @@ async fn set_account_skills(
 #[tauri::command]
 async fn browser_navigate(app: tauri::AppHandle, id: String, url: String) -> Result<(), String> {
     let wv = webview_for(&app, &id)?;
-    let mut url = url.trim().to_string();
-    if !url.contains("://") {
-        url = format!("https://{url}");
-    }
-    let parsed: Url = url.parse().map_err(|e: url::ParseError| e.to_string())?;
-    wv.navigate(parsed).map_err(|e| e.to_string())
+    wv.navigate(pages::web_url(&url)?).map_err(|e| e.to_string())
 }
 
 /// Reload an account's webview.
@@ -441,11 +497,13 @@ fn build_tray(app: &tauri::App) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    builder
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
         .manage(tabs::Tabs::default())
         .setup(|app| {
+            // Localhost bridge (BRIDGE.md). Never blocks startup.
             bridge::start(app.handle().clone());
             let handle = app.handle().clone();
             if let Some(window) = app.get_window("main") {
@@ -472,6 +530,9 @@ pub fn run() {
             tabs::take_over_tab,
             tabs::release_tab,
             tabs::set_all_takeover,
+            pages::open_tab,
+            pages::close_tab,
+            pages::show_tab,
             sync_accounts,
             set_active_account,
             set_visible_accounts,

@@ -49,12 +49,44 @@ HTTP status codes:
 | 409 | The tab is in user takeover (see [User takeover](#user-takeover)) |
 | 413 | Body too large |
 
+## Tabs
+
+Every account has a **chat tab** (its muse.ai webview; its `tab_id` is the
+account id) and any number of **page tabs** (`tab_id` like `page-3`). Page
+tabs share the account's profile, so they are signed in wherever the account
+is.
+
+**Muse never navigates an existing tab.** This is a safeguard, not a
+default: `/navigate` (with or without `tab_id`) and `/open_tab` always create
+a **new page tab** in the account, placed **directly below the tab the
+account's pane was showing** (usually the chat), and show it there. The tab
+it came from keeps its URL, scroll and state, and stays right above the new
+one, so the user can click back to it. `tab_id` only picks the account; the
+URL never loads into that tab. Each account has its own tab order: a tab is
+only ever created in the account asked for. If the user has taken over the
+tab on screen, the new tab opens in the background (marked *new*) instead.
+
+In the chat tab, Muse also cannot leave the page: `/back`, `/forward` and
+`/reload` are refused there, and `/click` on a link to another page opens
+that link in a new tab below the chat instead of following it. Links that a
+page opens in a new window (`target=_blank`) also become page tabs under the
+same account.
+
 ## Targeting
 
-Browser endpoints act on the **active** account's webview: the one the sidebar
-has selected, or the left pane in split view. Pass `"account_id": "<id>"` to act
-on another account instead. If that account has no webview, the bridge returns
-404 with `account <id> has no webview`. Use `get_active_tab` to list account ids.
+Browser endpoints act on one tab:
+
+1. `"tab_id": "<id>"` if given (from `/navigate`, `/open_tab` or `/list_tabs`);
+2. otherwise the tab of the account that the bridge used most recently, so
+   after `/navigate` opens a page tab, `/read_tab`, `/click` and so on act in
+   it with no `tab_id`;
+3. otherwise the account's chat tab.
+
+The account is `"account_id": "<id>"` if given, else the **active** account
+(the one the sidebar has selected, or the left pane in split view). If that
+account has no webview, the bridge returns 404 with `account <id> has no
+webview`. Every tab response includes `tab_id` and `account_id`. Prefer
+passing `tab_id` explicitly once you have it.
 
 ## Endpoints
 
@@ -63,13 +95,18 @@ field. Every response is wrapped as `{"ok":true,"result":...}`.
 
 | Path | Request | `result` |
 |------|---------|----------|
-| `/navigate` | `{"url": "example.com", "account_id"?}`. Bare domains get `https://`. | `{"account_id", "navigation_requested": true}` |
-| `/read_tab` | `{"account_id"?, "max_chars"?: 20000}` (max 200000) | `{"account_id", "url", "title", "text", "truncated"}`. `text` is the page's visible `innerText`. |
-| `/get_active_tab` | `{}` | `{"account_id", "url", "title", "visible_ids": [...], "account_ids": [...], "takeover_ids": [...]}` |
-| `/click` | `{"selector"?: "css", "text"?: "Sign in", "account_id"?}`, one of `selector` or `text` | `{"account_id", "clicked": {"tag", "text"}}` |
-| `/type` | `{"text": "...", "selector"?, "append"?: false, "submit"?: false, "account_id"?}` | `{"account_id", "typed": {"tag", "text"}, "submitted"}` |
-| `/scroll` | `{"direction"?: "down"\|"up"\|"top"\|"bottom", "pixels"?: 600, "account_id"?}` | `{"account_id", "scroll_y", "scroll_height"}` |
-| `/back`, `/forward`, `/reload` | `{"account_id"?}` | `{"account_id"}` |
+| `/navigate` | `{"url": "example.com", "account_id"?, "tab_id"?}`: always opens a **new page tab** directly below the tab on screen and shows it (`tab_id` only names the account). Bare domains get `https://`. | `{"tab_id", "account_id", "url", "opened": true, "below_tab_id", "shown"}` |
+| `/open_tab` | same as `/navigate` | same as `/navigate` |
+| `/list_tabs` | `{}` | `{"tabs": [{"tab_id", "kind": "chat"\|"page", "account_id", "url", "title", "working", "takeover", "muse_here", "shown", "by_muse", "unseen", "attention"}]}` |
+| `/close_tab` | `{"tab_id"}` (page tabs only) | `{"tab_id", "closed": true}` |
+| `/wait` | `{"tab_id"?, "selector"?, "text"?, "timeout_ms"?: 10000}` (max 30000) | `{"tab_id", "url", "title", "ready", "found"?, "waited_ms"}` |
+| `/attention` | `{"message", "tab_id"?, "account_id"?}` | `{"tab_id", "account_id"}` |
+| `/read_tab` | `{"tab_id"?, "account_id"?, "max_chars"?: 20000, "links"?: false}` (max 200000) | `{"tab_id", "account_id", "url", "title", "text", "truncated", "links"?}`. `text` is the page's visible `innerText`. |
+| `/get_active_tab` | `{}` | `{"account_id", "shown_tab_id", "url", "title", "visible_ids": [...], "account_ids": [...], "takeover_ids": [...]}` (`url`/`title` are the chat's) |
+| `/click` | `{"selector"?: "css", "text"?: "Sign in", "tab_id"?, "account_id"?}`, one of `selector` or `text` | `{"tab_id", "account_id", "clicked": {"tag", "text"}}`; in a chat tab, a link to another page returns the `/navigate` result for a new tab instead |
+| `/type` | `{"text": "...", "selector"?, "append"?: false, "submit"?: false, "tab_id"?, "account_id"?}` | `{"tab_id", "account_id", "typed": {"tag", "text"}, "submitted"}` |
+| `/scroll` | `{"direction"?: "down"\|"up"\|"top"\|"bottom", "pixels"?: 600, "tab_id"?, "account_id"?}` | `{"tab_id", "account_id", "scroll_y", "scroll_height"}` |
+| `/back`, `/forward`, `/reload` | `{"tab_id"?, "account_id"?}`; page tabs only (400 on a chat tab) | `{"tab_id", "account_id"}` |
 | `/set_visible_accounts` | `{"ids": ["<id>"]}` for single view, or `{"ids": ["<id>", "<id>"]}` for split view | `{"visible_ids": [...]}` |
 
 ### Endpoint details
@@ -85,6 +122,20 @@ field. Every response is wrapped as `{"ok":true,"result":...}`.
 - **scroll:** `pixels` scrolls by that many pixels. Positive scrolls down, and
   `direction: "up"` makes it negative. With no `pixels`, it scrolls 80% of the
   viewport. `top` and `bottom` jump to either end of the page.
+- **wait:** polls every 300 ms until the page has finished loading and, if
+  given, `selector` matches an element or `text` appears in the page. Use it
+  after `/navigate` or a click that loads a page, instead of sleeping. It
+  times out with 400. The bridge handles one request at a time, so a long
+  wait delays other calls.
+- **read_tab links:** with `"links": true`, also returns up to 200 visible
+  links as `[{"text", "href"}]`.
+- **attention:** "Muse needs you". Marks the tab in amber in the sidebar and
+  tab strip with the message (up to 300 characters) and sends a desktop
+  notification. It clears when the user opens the tab or takes it over. Use
+  it when you need the user to sign in, solve a CAPTCHA, or decide something,
+  and then wait for them.
+- **close_tab:** the chat tab cannot be closed. It returns 409 if the user has
+  taken the tab over.
 - **Page actions:** `read_tab`, `click`, `type`, `scroll` and the title in
   `get_active_tab` work by calling one fixed, bundled helper
   (`src-tauri/src/bridge.js`) with JSON arguments. No endpoint runs
@@ -96,14 +147,15 @@ field. Every response is wrapped as `{"ok":true,"result":...}`.
   shell may replace it.
 ## User takeover
 
-The sidebar's **Tabs** panel shows each account's tab, which one Muse used
+The sidebar's **Tabs** panel shows each account's chat and page tabs, which one Muse used
 last ("Muse is here"), and "Muse is working" for 5 seconds after each bridge
 action on a tab. The user can press **Take over** on a tab to work in it
 themselves, then **Done** to hand it back.
 
 While a tab is taken over, the bridge **rejects** every action that targets it
-(`navigate`, `read_tab`, `click`, `type`, `scroll`, `back`, `forward`,
-`reload`) with HTTP 409:
+(`read_tab`, `click`, `type`, `scroll`, `back`, `forward`, `reload`, `wait`,
+`close_tab`) with HTTP 409. (`/navigate` never acts on an existing tab; see
+Tabs.)
 
 ```json
 {"ok": false, "error": "tab is in user takeover"}
@@ -113,6 +165,8 @@ While a tab is taken over, the bridge **rejects** every action that targets it
   the action you still need.
 - Other tabs are unaffected: you can keep working in a different account by
   passing its `account_id`.
+- **Take over all** also stops Muse opening new tabs (`/navigate` and
+  `/open_tab` return 409) until the user presses **Resume all**.
 - `set_visible_accounts` returns the same 409 if it would hide a taken-over
   tab that is on screen.
 - `get_active_tab` still works and lists the taken-over tabs in
@@ -126,16 +180,17 @@ While a tab is taken over, the bridge **rejects** every action that targets it
 Run on the laptop, or prefix with `ssh laptop`:
 
 ```sh
-# Go to a URL in the active account
+# Open a site in a new tab below the active account's chat
 curl -s http://127.0.0.1:8899/navigate \
   -H "Authorization: Bearer $MUSE_CLIENT_BRIDGE_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"url":"https://muse.ai"}'
-# {"ok":true,"result":{"account_id":"…","navigation_requested":true}}
+  -d '{"url":"https://example.com"}'
+# {"ok":true,"result":{"tab_id":"page-1","account_id":"…","url":"https://example.com/","opened":true,"below_tab_id":"…","shown":true}}
 
-# Read the active tab
-curl -s http://127.0.0.1:8899/read_tab \
-  -H "Authorization: Bearer $MUSE_CLIENT_BRIDGE_TOKEN" \
-  -H 'Content-Type: application/json' -d '{}'
-# {"ok":true,"result":{"account_id":"…","url":"https://muse.ai/","title":"…","text":"…","truncated":false}}
+# Wait for it to load, then read it with its links
+curl -s http://127.0.0.1:8899/wait -H "Authorization: Bearer $MUSE_CLIENT_BRIDGE_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"tab_id":"page-1"}'
+curl -s http://127.0.0.1:8899/read_tab -H "Authorization: Bearer $MUSE_CLIENT_BRIDGE_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"tab_id":"page-1","links":true}'
+# {"ok":true,"result":{"tab_id":"page-1","account_id":"…","url":"https://example.com/","title":"…","text":"…","truncated":false,"links":[…]}}
 ```

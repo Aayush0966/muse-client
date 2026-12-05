@@ -283,7 +283,7 @@ fn visible_ids(app: &AppHandle) -> Vec<String> {
 }
 
 /// The account to act on: `account_id` if given (must have a webview),
-/// otherwise the active account.
+/// otherwise the active account. A page tab id names its account.
 fn target_account(app: &AppHandle, args: &Value) -> Result<String, Error> {
     match opt_str(args, "account_id") {
         Some(id) => {
@@ -296,6 +296,73 @@ fn target_account(app: &AppHandle, args: &Value) -> Result<String, Error> {
         }
         None => active_id(app).ok_or_else(|| Error::NotFound("no active account".into())),
     }
+}
+
+/// The tab to act on, and its account: `tab_id` if given; otherwise the
+/// tab of the target account that the bridge used most recently (so after
+/// /navigate opens a page tab, later calls act in it), else its chat.
+fn target_tab(app: &AppHandle, args: &Value) -> Result<(String, String), Error> {
+    if let Some(tab) = opt_str(args, "tab_id") {
+        let tab = super::sanitize_id(tab);
+        let account = super::pages::account_of(app, &tab)
+            .ok_or_else(|| Error::NotFound(format!("no tab {tab}")))?;
+        if opt_str(args, "account_id").is_some_and(|a| super::sanitize_id(a) != account) {
+            return Err(Error::Bad(format!("tab {tab} belongs to account {account}")));
+        }
+        return Ok((tab, account));
+    }
+    let account = target_account(app, args)?;
+    let mut candidates = vec![account.clone()];
+    candidates.extend(
+        super::pages::all(app)
+            .into_iter()
+            .filter(|p| p.account == account)
+            .map(|p| p.id),
+    );
+    let tab = super::tabs::last_used(app, &candidates).unwrap_or_else(|| account.clone());
+    Ok((tab, account))
+}
+
+fn takeover_error(e: &'static str) -> Error {
+    match e {
+        super::tabs::TAKEOVER_ERROR => Error::Takeover,
+        other => Error::Bad(other.into()),
+    }
+}
+
+/// /navigate and /open_tab: open `url` in a NEW page tab of the target
+/// account (`tab_id` only names the account). This is the bridge's only way
+/// to load a URL: it never loads one into an existing tab.
+fn open_new_tab(app: &AppHandle, args: &Value) -> Result<Value, Error> {
+    let account = match opt_str(args, "tab_id") {
+        Some(_) => target_tab(app, args)?.1,
+        None => target_account(app, args)?,
+    };
+    let url = super::pages::web_url(str_arg(args, "url")?)?;
+    open_below(app, &account, url)
+}
+
+/// Safeguard for every site Muse opens: create a new tab directly below the
+/// tab the account's pane shows (the user's chat, usually) and show it there.
+/// The tab it was opened from is not navigated, reloaded or closed; it stays
+/// right above. If the user has taken that tab over, the new tab opens in the
+/// background instead, so the tab they are working in stays on screen.
+fn open_below(app: &AppHandle, account: &str, url: url::Url) -> Result<Value, Error> {
+    super::tabs::may_open(app).map_err(takeover_error)?;
+    let below = super::pages::shown_tab(app, account);
+    let show = !super::tabs::in_takeover(app, &below);
+    let tab = super::pages::open(app, account, url.clone(), true, show, Some(&below))?;
+    // Muse is here now: the marker moves to the new tab.
+    super::tabs::begin_action(app, &tab).map_err(takeover_error)?;
+    super::tabs::finish_action(app, &tab);
+    Ok(json!({
+        "tab_id": tab,
+        "account_id": account,
+        "url": url.to_string(),
+        "opened": true,
+        "below_tab_id": below,
+        "shown": show,
+    }))
 }
 
 /// Run the bundled bridge.js helper in a webview with `data` as its argument
@@ -330,26 +397,58 @@ fn block<T>(f: impl std::future::Future<Output = Result<T, String>>) -> Result<T
 
 /// Endpoints that act on one tab. They are refused while the user has taken
 /// that tab over, and they light the tab's "Muse is working" indicator.
+/// (/navigate is not one: it always opens a new tab, see open_new_tab.)
 const TAB_ACTIONS: &[&str] = &[
-    "navigate", "back", "forward", "reload", "read_tab", "click", "type", "scroll",
+    "back", "forward", "reload", "read_tab", "click", "type", "scroll", "wait",
 ];
 
 fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error> {
+    // Safeguard: opening a website never replaces any tab, the Muse chat
+    // above all. /navigate (with or without `tab_id`) and /open_tab always
+    // create a new tab below the one on screen.
+    if action == "open_tab" || action == "navigate" {
+        return open_new_tab(app, args);
+    }
     if TAB_ACTIONS.contains(&action) {
         // Resolve the tab once and act on exactly that id, so the takeover
         // check cannot pass for one tab while the action lands on another.
-        let id = target_account(app, args)?;
-        super::tabs::begin_action(app, &id).map_err(|e| match e {
-            super::tabs::TAKEOVER_ERROR => Error::Takeover,
-            other => Error::Bad(other.into()),
-        })?;
-        let result = act_on_tab(app, action, args, &id);
+        let (tab, account) = target_tab(app, args)?;
+        super::tabs::begin_action(app, &tab).map_err(takeover_error)?;
+        let result = act_on_tab(app, action, args, &tab, &account);
         if result.is_ok() {
-            super::tabs::finish_action(app, &id);
+            super::tabs::finish_action(app, &tab);
         }
-        return result;
+        return result.map(|mut v| {
+            v["tab_id"] = json!(tab);
+            v["account_id"] = json!(account);
+            v
+        });
     }
     match action {
+        "list_tabs" => {
+            let tabs = block(super::tabs::get_tabs_status(app.clone()))?;
+            Ok(json!({"tabs": tabs}))
+        }
+        "close_tab" => {
+            let tab = super::sanitize_id(str_arg(args, "tab_id")?);
+            if super::tabs::in_takeover(app, &tab) {
+                return Err(Error::Takeover);
+            }
+            super::pages::close(app, &tab).map_err(Error::Bad)?;
+            Ok(json!({"tab_id": tab, "closed": true}))
+        }
+        "attention" => {
+            let message: String = str_arg(args, "message")?.chars().take(300).collect();
+            let (tab, account) = target_tab(app, args)?;
+            super::tabs::request_attention(app, &tab, message.clone());
+            // Desktop notification, best effort and off the bridge thread.
+            std::thread::spawn(move || {
+                let _ = std::process::Command::new("notify-send")
+                    .args(["--app-name=Muse", "Muse needs you", &message])
+                    .status();
+            });
+            Ok(json!({"tab_id": tab, "account_id": account}))
+        }
         "get_active_tab" => {
             let id = active_id(app).ok_or_else(|| Error::NotFound("no active account".into()))?;
             let wv = super::webview_for(app, &id).map_err(Error::NotFound)?;
@@ -359,6 +458,7 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error>
                 .and_then(|v| v["title"].as_str().map(String::from));
             Ok(json!({
                 "account_id": id,
+                "shown_tab_id": super::pages::shown_tab(app, &id),
                 "url": url,
                 "title": title,
                 "visible_ids": visible_ids(app),
@@ -399,24 +499,20 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error>
     }
 }
 
-fn act_on_tab(app: &AppHandle, action: &str, args: &Value, target: &str) -> Result<Value, Error> {
+fn act_on_tab(
+    app: &AppHandle,
+    action: &str,
+    args: &Value,
+    target: &str,
+    account: &str,
+) -> Result<Value, Error> {
     let a = app.clone();
+    // A chat tab: the user's conversation, which the bridge never moves off.
+    let chat = !super::pages::is_page_id(target);
     match action {
-        "navigate" => {
-            let id = target.to_string();
-            let url = str_arg(args, "url")?.to_string();
-            let destination = if url.contains("://") { url.trim().to_string() } else {
-                format!("https://{}", url.trim())
-            };
-            let parsed = url::Url::parse(&destination).map_err(|_| Error::Bad("invalid URL".into()))?;
-            if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none()
-                || !parsed.username().is_empty() || parsed.password().is_some()
-            {
-                return Err(Error::Bad("navigate accepts HTTP or HTTPS websites only".into()));
-            }
-            block(super::browser_navigate(a, id.clone(), parsed.to_string()))?;
-            Ok(json!({"account_id": id, "navigation_requested": true}))
-        }
+        "back" | "forward" | "reload" if chat => Err(Error::Bad(
+            "the chat tab is never navigated or reloaded by Muse; use a page tab".into(),
+        )),
         "back" | "forward" | "reload" => {
             let id = target.to_string();
             match action {
@@ -424,7 +520,37 @@ fn act_on_tab(app: &AppHandle, action: &str, args: &Value, target: &str) -> Resu
                 "forward" => block(super::browser_forward(a, id.clone()))?,
                 _ => block(super::browser_reload(a, id.clone()))?,
             }
-            Ok(json!({"account_id": id}))
+            Ok(json!({}))
+        }
+        "wait" => {
+            let id = target.to_string();
+            let timeout = Duration::from_millis(
+                args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000).clamp(100, 30_000),
+            );
+            let probe = json!({
+                "op": "probe",
+                "selector": opt_str(args, "selector"),
+                "text_match": opt_str(args, "text"),
+            });
+            let started = std::time::Instant::now();
+            loop {
+                // A page mid-navigation may not answer; keep polling.
+                let last = page(app, &id, probe.clone());
+                if let Ok(v) = &last {
+                    if v["ready"].as_bool() == Some(true) && v["found"].as_bool() != Some(false) {
+                        let mut v = v.clone();
+                        v["waited_ms"] = json!(started.elapsed().as_millis() as u64);
+                        return Ok(v);
+                    }
+                }
+                if started.elapsed() >= timeout {
+                    return Err(match last {
+                        Err(Error::Bad(e)) if e.contains("selector") => Error::Bad(e),
+                        _ => Error::Bad("timed out waiting for the page".into()),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
         }
         "read_tab" => {
             let id = target.to_string();
@@ -433,9 +559,8 @@ fn act_on_tab(app: &AppHandle, action: &str, args: &Value, target: &str) -> Resu
                 .and_then(Value::as_u64)
                 .unwrap_or(20_000)
                 .clamp(1, 200_000);
-            let mut v = page(app, &id, json!({"op": "read", "max_chars": max}))?;
-            v["account_id"] = json!(id);
-            Ok(v)
+            let links = args.get("links").and_then(Value::as_bool).unwrap_or(false);
+            page(app, &id, json!({"op": "read", "max_chars": max, "links": links}))
         }
         "click" => {
             let id = target.to_string();
@@ -444,18 +569,23 @@ fn act_on_tab(app: &AppHandle, action: &str, args: &Value, target: &str) -> Resu
             if selector.is_none() && text.is_none() {
                 return Err(Error::Bad("give \"selector\" or \"text\"".into()));
             }
-            let mut v = page(
+            let v = page(
                 app,
                 &id,
-                json!({"op": "click", "selector": selector, "text_match": text}),
+                json!({"op": "click", "selector": selector, "text_match": text, "keep_page": chat}),
             )?;
-            v["account_id"] = json!(id);
+            // In the chat, a link that would leave the page is not clicked;
+            // it opens in a new tab below instead.
+            if let Some(href) = v.get("open_url").and_then(Value::as_str) {
+                let url = super::pages::web_url(href)?;
+                return open_below(app, account, url);
+            }
             Ok(v)
         }
         "type" => {
             let id = target.to_string();
             let text = str_arg(args, "text")?;
-            let mut v = page(
+            let v = page(
                 app,
                 &id,
                 json!({
@@ -466,7 +596,6 @@ fn act_on_tab(app: &AppHandle, action: &str, args: &Value, target: &str) -> Resu
                     "submit": args.get("submit").and_then(Value::as_bool).unwrap_or(false),
                 }),
             )?;
-            v["account_id"] = json!(id);
             Ok(v)
         }
         "scroll" => {
@@ -478,12 +607,11 @@ fn act_on_tab(app: &AppHandle, action: &str, args: &Value, target: &str) -> Resu
             }
             let pixels = pixels.map(|p| if direction == "up" { -p.saturating_abs() } else { p });
             let to = matches!(direction, "top" | "bottom").then_some(direction);
-            let mut v = page(
+            let v = page(
                 app,
                 &id,
                 json!({"op": "scroll", "pixels": pixels, "up": direction == "up", "to": to}),
             )?;
-            v["account_id"] = json!(id);
             Ok(v)
         }
         _ => Err(Error::NotFound(format!("unknown endpoint /{action}"))),

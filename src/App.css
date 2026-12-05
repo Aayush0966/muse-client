@@ -6,7 +6,7 @@ body {
   color: #e8e8e8;
   overflow: hidden;
 }
-.app { display: flex; height: 100vh; width: 100vw; }
+.app { display: flex; height: 100%; width: 100%; min-width: 0; min-height: 0; }
 .sidebar {
   flex: 0 0 auto;
   height: 100%;
@@ -16,8 +16,10 @@ body {
   flex-direction: column;
   padding: 12px 10px;
   gap: 10px;
-  overflow-y: auto;
+  overflow: hidden auto;
+  min-height: 0;
 }
+.sidebar > * { flex-shrink: 0; }
 .sidebar-title { font-size: 15px; font-weight: 600; padding: 2px 6px; color: #fff; }
 .account-list { display: flex; flex-direction: column; gap: 4px; }
 .account {
@@ -48,7 +50,7 @@ body {
 }
 .add-account:hover { background: #262626; }
 .sidebar-hint { margin-top: auto; font-size: 11px; color: #666; padding: 0 6px; line-height: 1.5; }
-.content { flex: 1; height: 100%; background: #0f0f0f; position: relative; }
+.content { flex: 1; min-width: 0; height: 100%; background: #0f0f0f; position: relative; }
 .empty { display: flex; align-items: center; justify-content: center; height: 100%; color: #777; font-size: 14px; }
 
 /* Shared small controls */
@@ -136,7 +138,10 @@ body {
 .quick-item {
   padding: 8px 10px; border-radius: 6px; cursor: pointer;
   font-size: 14px; color: #ddd;
+  display: flex; flex-direction: column; gap: 2px; min-width: 0;
 }
+.quick-label, .quick-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quick-sub { font-size: 11px; color: #777; }
 .quick-item:hover { background: #262626; }
 .quick-empty { padding: 8px 10px; font-size: 13px; color: #777; }
 
@@ -179,10 +184,65 @@ body {
 .tab-status.takeover { color: #e0a030; }
 .tab-status.takeover .tab-dot { background: #e0a030; }
 @keyframes tab-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+.tab-actions { flex: 0 0 auto; align-self: center; display: flex; align-items: center; gap: 2px; }
 .tab-take {
-  flex: 0 0 auto; align-self: center;
+  flex: 0 0 auto;
   background: #1e1e1e; color: #c9c9c9; border: 1px solid #2c2c2c;
   border-radius: 6px; padding: 3px 7px; font-size: 11px; cursor: pointer;
 }
 .tab-take:hover { background: #262626; color: #fff; }
 .tab-take.done { border-color: #e0a030; color: #e0a030; }
+
+/* Page tabs nested under their account's chat */
+.tab-group { display: flex; flex-direction: column; gap: 2px; }
+.tab-row.page {
+  margin-left: 14px; padding: 4px 6px;
+  position: relative;
+}
+.tab-row.page::before {
+  content: ""; position: absolute; left: -8px; top: 0; bottom: 50%;
+  width: 6px; border-left: 1px solid #333; border-bottom: 1px solid #333;
+  border-bottom-left-radius: 4px;
+}
+.tab-row.page .tab-title { font-size: 12px; }
+.tab-row.page .tab-take { padding: 2px 5px; font-size: 10px; }
+.tab-row.attention { border-left-color: #e0a030; }
+.tab-new {
+  font-size: 9px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+  color: #0f0f0f; background: #4fa3ff; border-radius: 3px; padding: 0 4px;
+}
+.tab-attn { font-size: 11px; color: #e0a030; white-space: normal; line-height: 1.35; }
+.tab-close {
+  background: none; border: none; color: #666; cursor: pointer;
+  font-size: 15px; line-height: 1; padding: 2px 4px; border-radius: 4px;
+}
+.tab-close:hover { color: #fff; background: #333; }
+
+/* Tab strips above the panes (native webviews sit below them) */
+.pane-strips {
+  display: flex; border-bottom: 1px solid #262626; background: #141414;
+}
+.pane-strip {
+  flex: 1 1 0; min-width: 0; display: flex; align-items: stretch; gap: 2px;
+  padding: 4px 6px 0; overflow-x: auto; scrollbar-width: none;
+}
+.pane-strip + .pane-strip { border-left: 1px solid #262626; }
+.strip-tab {
+  flex: 0 1 180px; min-width: 70px; display: flex; align-items: center; gap: 6px;
+  padding: 0 6px 0 8px; border-radius: 7px 7px 0 0; cursor: pointer;
+  color: #999; font-size: 12px; user-select: none; position: relative;
+}
+.strip-tab:hover { background: #1c1c1c; color: #ddd; }
+.strip-tab.on { background: #0f0f0f; color: #fff; }
+.strip-tab .tab-icon { flex-basis: 16px; height: 16px; margin: 0; font-size: 10px; }
+.strip-tab .tab-icon img { width: 14px; height: 14px; }
+.strip-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.strip-dot { width: 6px; height: 6px; border-radius: 50%; background: #4fa3ff; flex: 0 0 auto; }
+.strip-tab.working .strip-dot { animation: tab-pulse 1.2s ease-in-out infinite; }
+.strip-tab.attention .strip-dot { background: #e0a030; }
+.strip-tab.takeover { box-shadow: inset 0 2px 0 #e0a030; }
+.strip-close {
+  background: none; border: none; color: #666; cursor: pointer;
+  font-size: 14px; line-height: 1; padding: 1px 4px; border-radius: 4px;
+}
+.strip-close:hover { color: #fff; background: #333; }

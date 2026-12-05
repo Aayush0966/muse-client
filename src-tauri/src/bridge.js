@@ -19,12 +19,36 @@
 
   if (a.op === "read") {
     const text = document.body ? document.body.innerText : "";
-    return {
+    const out = {
       url: location.href,
       title: document.title,
       text: text.slice(0, a.max_chars),
       truncated: text.length > a.max_chars,
     };
+    if (a.links) {
+      // Visible links, deduplicated by URL, so an agent can pick where to go.
+      const seen = new Set();
+      out.links = [];
+      for (const l of document.querySelectorAll("a[href]")) {
+        if (out.links.length >= 200) break;
+        if (!/^https?:/.test(l.href) || seen.has(l.href) || !visible(l)) continue;
+        seen.add(l.href);
+        out.links.push({ text: tidy(l.getAttribute("aria-label") || l.innerText, 100), href: l.href });
+      }
+    }
+    return out;
+  }
+
+  // For /wait: is the page loaded, and (if asked) is the element there?
+  if (a.op === "probe") {
+    const out = { url: location.href, title: document.title, ready: document.readyState === "complete" };
+    if (a.selector) {
+      try { out.found = !!document.querySelector(a.selector); } catch (_) { return { error: "invalid CSS selector" }; }
+    } else if (a.text_match) {
+      const want = tidy(a.text_match, 500).toLowerCase();
+      out.found = !!document.body && document.body.innerText.toLowerCase().includes(want);
+    }
+    return out;
   }
 
   if (a.op === "scroll") {
@@ -59,6 +83,18 @@
     if (r.error) return r;
     if (!visible(r.e) || r.e.matches('input[type="file"], a[download]')) {
       return { error: "cannot click this element" };
+    }
+    // keep_page (the chat tab): never follow a link off this page; hand
+    // its URL back so the bridge opens it in a new tab instead.
+    const link = a.keep_page && r.e.closest("a[href]");
+    if (link) {
+      const to = new URL(link.href, location.href);
+      const here = new URL(location.href);
+      to.hash = here.hash = "";
+      if (to.href !== here.href) {
+        if (!/^https?:$/.test(to.protocol)) return { error: "cannot open this link from the chat" };
+        return { open_url: to.href };
+      }
     }
     r.e.scrollIntoView({ block: "center" });
     r.e.click();
