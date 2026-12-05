@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
@@ -6,6 +6,16 @@ import "./App.css";
 
 type Account = { id: string; label: string };
 type AttachedFile = { path: string; name: string };
+// Mirrors TabStatus in src-tauri/src/tabs.rs.
+type TabStatus = {
+  account_id: string;
+  url: string;
+  title: string | null;
+  working: boolean;
+  working_ms_left: number;
+  takeover: boolean;
+  muse_here: boolean;
+};
 
 const STORAGE_ACCOUNTS = "muse-client.accounts";
 const STORAGE_ACTIVE = "muse-client.activeId";
@@ -95,6 +105,26 @@ function loadBool(key: string): boolean {
     return localStorage.getItem(key) === "true";
   } catch {
     return false;
+  }
+}
+
+// "github.com/user/repo" from a full URL, for a one-line row.
+function shortUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    const rest = (u.pathname + u.search).replace(/\/$/, "");
+    return u.host.replace(/^www\./, "") + rest;
+  } catch {
+    return url;
+  }
+}
+
+function faviconFor(url: string): string | null {
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" || u.protocol === "http:" ? `${u.origin}/favicon.ico` : null;
+  } catch {
+    return null;
   }
 }
 
@@ -201,6 +231,64 @@ export default function App() {
       unlisten?.();
     };
   }, []);
+
+  // Tabs panel (src-tauri/src/tabs.rs). No polling: re-read on each
+  // tabs://changed event, plus one timer for when a "working" state expires.
+  const [tabStatus, setTabStatus] = useState<Record<string, TabStatus>>({});
+  const [brokenIcons, setBrokenIcons] = useState<Record<string, boolean>>({});
+  const tabsTimer = useRef<number | undefined>(undefined);
+  const refreshTabs = useCallback(async () => {
+    try {
+      const list = await invoke<TabStatus[]>("get_tabs_status");
+      setTabStatus(Object.fromEntries(list.map((t) => [t.account_id, t])));
+      window.clearTimeout(tabsTimer.current);
+      const left = list.filter((t) => t.working).map((t) => t.working_ms_left);
+      if (left.length > 0) {
+        tabsTimer.current = window.setTimeout(() => void refreshTabs(), Math.min(...left) + 50);
+      }
+    } catch (e) {
+      console.error("failed to read tab status", e);
+    }
+  }, []);
+  useEffect(() => {
+    void refreshTabs();
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    listen("tabs://changed", () => void refreshTabs()).then((u) => {
+      if (disposed) u();
+      else unlisten = u;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+      window.clearTimeout(tabsTimer.current);
+    };
+  }, [refreshTabs]);
+  // New or removed accounts change the webview list.
+  useEffect(() => {
+    void refreshTabs();
+  }, [accounts, refreshTabs]);
+
+  async function setTakeover(id: string, on: boolean) {
+    try {
+      await invoke(on ? "take_over_tab" : "release_tab", { accountId: id });
+      // Show the tab being taken over so the user can work in it.
+      const visible = split && otherId ? [activeId, otherId] : [activeId];
+      if (on && !visible.includes(id)) setShell((prev) => ({ ...prev, activeId: id }));
+    } catch (e) {
+      console.error("takeover failed", e);
+    }
+  }
+
+  async function setAllTakeover(on: boolean) {
+    try {
+      await invoke("set_all_takeover", { on });
+    } catch (e) {
+      console.error("takeover failed", e);
+    }
+  }
+
+  const anyTakeover = Object.values(tabStatus).some((t) => t.takeover);
 
   // File attach: files dropped anywhere on the window arrive as a
   // tauri://drag-drop event with their real paths.
@@ -417,6 +505,67 @@ export default function App() {
       <aside className="sidebar" style={{ width: SIDEBAR_WIDTH_PX }}>
         <div className="sidebar-title">Muse</div>
         {bridgeStatus && <div className="section-note">Bridge: {bridgeStatus}</div>}
+        <div className="section tabs-section">
+          <div className="section-title tabs-head">
+            <span>Tabs</span>
+            <button
+              className="tab-all"
+              onClick={() => void setAllTakeover(!anyTakeover)}
+              title={anyTakeover ? "Hand every tab back to Muse" : "Stop Muse acting in every tab"}
+            >
+              {anyTakeover ? "Resume all" : "Take over all"}
+            </button>
+          </div>
+          {accounts.map((a) => {
+            const t = tabStatus[a.id];
+            const icon = t && !brokenIcons[t.url] ? faviconFor(t.url) : null;
+            const state = t?.takeover ? "takeover" : t?.working ? "working" : "idle";
+            return (
+              <div
+                key={a.id}
+                className={`tab-row${t?.muse_here ? " muse-here" : ""}${a.id === activeId ? " active" : ""}`}
+                onClick={() => setShell({ accounts, activeId: a.id })}
+                title={t?.url || a.label}
+              >
+                <span className="tab-icon">
+                  {icon ? (
+                    <img
+                      src={icon}
+                      alt=""
+                      onError={() => setBrokenIcons((prev) => ({ ...prev, [t!.url]: true }))}
+                    />
+                  ) : (
+                    a.label.charAt(0).toUpperCase()
+                  )}
+                </span>
+                <span className="tab-text">
+                  <span className="tab-line">
+                    <span className="tab-account">{a.label}</span>
+                    {t?.muse_here && <span className="tab-here">Muse is here</span>}
+                  </span>
+                  <span className="tab-title">{t?.title || "Untitled"}</span>
+                  {t?.url && <span className="tab-url">{shortUrl(t.url)}</span>}
+                  <span className={`tab-status ${state}`}>
+                    <span className="tab-dot" />
+                    {state === "takeover" ? "You're in control" : state === "working" ? "Muse is working" : "Idle"}
+                  </span>
+                </span>
+                {t && (
+                  <button
+                    className={`tab-take${t.takeover ? " done" : ""}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void setTakeover(a.id, !t.takeover);
+                    }}
+                    title={t.takeover ? "Hand this tab back to Muse" : "Stop Muse acting in this tab"}
+                  >
+                    {t.takeover ? "Done" : "Take over"}
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
 
         <div className="account-list">
           {accounts.map((a, i) => (

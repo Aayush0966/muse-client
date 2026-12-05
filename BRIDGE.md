@@ -46,6 +46,7 @@ HTTP status codes:
 | 403 | Rejected by the rules above |
 | 404 | Unknown endpoint, unknown account, or no active account |
 | 405 | Method other than POST |
+| 409 | The tab is in user takeover (see [User takeover](#user-takeover)) |
 | 413 | Body too large |
 
 ## Targeting
@@ -64,7 +65,7 @@ field. Every response is wrapped as `{"ok":true,"result":...}`.
 |------|---------|----------|
 | `/navigate` | `{"url": "example.com", "account_id"?}`. Bare domains get `https://`. | `{"account_id", "navigation_requested": true}` |
 | `/read_tab` | `{"account_id"?, "max_chars"?: 20000}` (max 200000) | `{"account_id", "url", "title", "text", "truncated"}`. `text` is the page's visible `innerText`. |
-| `/get_active_tab` | `{}` | `{"account_id", "url", "title", "visible_ids": [...], "account_ids": [...]}` |
+| `/get_active_tab` | `{}` | `{"account_id", "url", "title", "visible_ids": [...], "account_ids": [...], "takeover_ids": [...]}` |
 | `/click` | `{"selector"?: "css", "text"?: "Sign in", "account_id"?}`, one of `selector` or `text` | `{"account_id", "clicked": {"tag", "text"}}` |
 | `/type` | `{"text": "...", "selector"?, "append"?: false, "submit"?: false, "account_id"?}` | `{"account_id", "typed": {"tag", "text"}, "submitted"}` |
 | `/scroll` | `{"direction"?: "down"\|"up"\|"top"\|"bottom", "pixels"?: 600, "account_id"?}` | `{"account_id", "scroll_y", "scroll_height"}` |
@@ -93,6 +94,33 @@ field. Every response is wrapped as `{"ok":true,"result":...}`.
   split toggle). In split view the shell always places the next account in the
   list beside the active one. If you ask for a different second account, the
   shell may replace it.
+## User takeover
+
+The sidebar's **Tabs** panel shows each account's tab, which one Muse used
+last ("Muse is here"), and "Muse is working" for 5 seconds after each bridge
+action on a tab. The user can press **Take over** on a tab to work in it
+themselves, then **Done** to hand it back.
+
+While a tab is taken over, the bridge **rejects** every action that targets it
+(`navigate`, `read_tab`, `click`, `type`, `scroll`, `back`, `forward`,
+`reload`) with HTTP 409:
+
+```json
+{"ok": false, "error": "tab is in user takeover"}
+```
+
+- Nothing is run and nothing is queued. After the user presses Done, re-issue
+  the action you still need.
+- Other tabs are unaffected: you can keep working in a different account by
+  passing its `account_id`.
+- `set_visible_accounts` returns the same 409 if it would hide a taken-over
+  tab that is on screen.
+- `get_active_tab` still works and lists the taken-over tabs in
+  `takeover_ids`. Check it before you act, rather than retrying in a loop.
+- The check runs before the action starts. An action already running when the
+  user presses Take over finishes (at most about 5 seconds).
+- Takeover state is kept in memory and clears when the app restarts.
+
 ## Examples
 
 Run on the laptop, or prefix with `ssh laptop`:

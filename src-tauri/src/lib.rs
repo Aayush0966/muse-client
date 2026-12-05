@@ -30,6 +30,7 @@
 // once, and no lock is held while calling a function that locks again.
 
 mod bridge;
+mod tabs;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -206,7 +207,16 @@ async fn sync_accounts(
             };
             let builder =
                 WebviewBuilder::new(webview_label(&id), WebviewUrl::External(url.clone()))
-                    .data_directory(dir);
+                    .data_directory(dir)
+                    // Tabs panel: page titles and loads (tabs.rs).
+                    .on_document_title_changed(|wv, title| {
+                        tabs::title_changed(wv.app_handle(), wv.label(), title)
+                    })
+                    .on_page_load(|wv, payload| {
+                        if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                            tabs::page_loaded(wv.app_handle());
+                        }
+                    });
             let wv = window
                 .add_child(
                     builder,
@@ -429,6 +439,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
+        .manage(tabs::Tabs::default())
         .setup(|app| {
             bridge::start(app.handle().clone());
             let handle = app.handle().clone();
@@ -452,6 +463,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             bridge::bridge_status,
+            tabs::get_tabs_status,
+            tabs::take_over_tab,
+            tabs::release_tab,
+            tabs::set_all_takeover,
             sync_accounts,
             set_active_account,
             set_visible_accounts,

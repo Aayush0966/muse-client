@@ -139,3 +139,50 @@ body {
 }
 .quick-item:hover { background: #262626; }
 .quick-empty { padding: 8px 10px; font-size: 13px; color: #777; }
+
+/* Tabs panel (which tab Muse is using; take over / Done) */
+.tabs-section { gap: 4px; }
+.tabs-head { display: flex; align-items: center; justify-content: space-between; }
+.tab-all {
+  background: none; border: none; color: #777; cursor: pointer;
+  font-size: 11px; padding: 2px 4px; border-radius: 4px;
+}
+.tab-all:hover { color: #fff; background: #262626; }
+.tab-row {
+  display: flex; align-items: flex-start; gap: 8px;
+  padding: 6px; border-radius: 6px; cursor: pointer;
+  border: 1px solid transparent; border-left-width: 2px;
+}
+.tab-row:hover { background: #1e1e1e; }
+.tab-row.active { background: #1a1a1a; }
+.tab-row.muse-here { border-left-color: #4fa3ff; }
+.tab-icon {
+  flex: 0 0 18px; height: 18px; margin-top: 1px;
+  border-radius: 4px; background: #2a2a2a; color: #ccc;
+  font-size: 11px; font-weight: 600;
+  display: flex; align-items: center; justify-content: center; overflow: hidden;
+}
+.tab-icon img { width: 16px; height: 16px; }
+.tab-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.tab-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.tab-account, .tab-title, .tab-url {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tab-account { font-size: 11px; color: #888; }
+.tab-here { font-size: 10px; color: #4fa3ff; white-space: nowrap; }
+.tab-title { font-size: 12px; color: #e8e8e8; }
+.tab-url { font-size: 11px; color: #666; }
+.tab-status { display: flex; align-items: center; gap: 5px; font-size: 11px; color: #777; }
+.tab-dot { width: 6px; height: 6px; border-radius: 50%; background: #444; }
+.tab-status.working { color: #4fa3ff; }
+.tab-status.working .tab-dot { background: #4fa3ff; animation: tab-pulse 1.2s ease-in-out infinite; }
+.tab-status.takeover { color: #e0a030; }
+.tab-status.takeover .tab-dot { background: #e0a030; }
+@keyframes tab-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+.tab-take {
+  flex: 0 0 auto; align-self: center;
+  background: #1e1e1e; color: #c9c9c9; border: 1px solid #2c2c2c;
+  border-radius: 6px; padding: 3px 7px; font-size: 11px; cursor: pointer;
+}
+.tab-take:hover { background: #262626; color: #fff; }
+.tab-take.done { border-color: #e0a030; color: #e0a030; }

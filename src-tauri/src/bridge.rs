@@ -175,6 +175,7 @@ fn respond(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Payload Too Large",
         _ => "Error",
     };
@@ -224,6 +225,7 @@ fn serve(app: &AppHandle, mut stream: TcpStream, token: &str, port: u16) -> std:
                         Ok(result) => (200, json!({"ok": true, "result": result})),
                         Err(Error::NotFound(m)) => fail(404, m),
                         Err(Error::Bad(m)) => fail(400, m),
+                        Err(Error::Takeover) => fail(409, super::tabs::TAKEOVER_ERROR.into()),
                     },
                 }
             }
@@ -237,6 +239,8 @@ fn serve(app: &AppHandle, mut stream: TcpStream, token: &str, port: u16) -> std:
 enum Error {
     NotFound(String),
     Bad(String),
+    /// The user has taken the tab over in the sidebar (tabs.rs).
+    Takeover,
 }
 
 impl From<String> for Error {
@@ -324,44 +328,28 @@ fn block<T>(f: impl std::future::Future<Output = Result<T, String>>) -> Result<T
     tauri::async_runtime::block_on(f).map_err(Error::Bad)
 }
 
+/// Endpoints that act on one tab. They are refused while the user has taken
+/// that tab over, and they light the tab's "Muse is working" indicator.
+const TAB_ACTIONS: &[&str] = &[
+    "navigate", "back", "forward", "reload", "read_tab", "click", "type", "scroll",
+];
+
 fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error> {
-    let a = app.clone();
+    if TAB_ACTIONS.contains(&action) {
+        // Resolve the tab once and act on exactly that id, so the takeover
+        // check cannot pass for one tab while the action lands on another.
+        let id = target_account(app, args)?;
+        super::tabs::begin_action(app, &id).map_err(|e| match e {
+            super::tabs::TAKEOVER_ERROR => Error::Takeover,
+            other => Error::Bad(other.into()),
+        })?;
+        let result = act_on_tab(app, action, args, &id);
+        if result.is_ok() {
+            super::tabs::finish_action(app, &id);
+        }
+        return result;
+    }
     match action {
-        "navigate" => {
-            let id = target_account(app, args)?;
-            let url = str_arg(args, "url")?.to_string();
-            let destination = if url.contains("://") { url.trim().to_string() } else {
-                format!("https://{}", url.trim())
-            };
-            let parsed = url::Url::parse(&destination).map_err(|_| Error::Bad("invalid URL".into()))?;
-            if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none()
-                || !parsed.username().is_empty() || parsed.password().is_some()
-            {
-                return Err(Error::Bad("navigate accepts HTTP or HTTPS websites only".into()));
-            }
-            block(super::browser_navigate(a, id.clone(), parsed.to_string()))?;
-            Ok(json!({"account_id": id, "navigation_requested": true}))
-        }
-        "back" | "forward" | "reload" => {
-            let id = target_account(app, args)?;
-            match action {
-                "back" => block(super::browser_back(a, id.clone()))?,
-                "forward" => block(super::browser_forward(a, id.clone()))?,
-                _ => block(super::browser_reload(a, id.clone()))?,
-            }
-            Ok(json!({"account_id": id}))
-        }
-        "read_tab" => {
-            let id = target_account(app, args)?;
-            let max = args
-                .get("max_chars")
-                .and_then(Value::as_u64)
-                .unwrap_or(20_000)
-                .clamp(1, 200_000);
-            let mut v = page(app, &id, json!({"op": "read", "max_chars": max}))?;
-            v["account_id"] = json!(id);
-            Ok(v)
-        }
         "get_active_tab" => {
             let id = active_id(app).ok_or_else(|| Error::NotFound("no active account".into()))?;
             let wv = super::webview_for(app, &id).map_err(Error::NotFound)?;
@@ -375,56 +363,8 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error>
                 "title": title,
                 "visible_ids": visible_ids(app),
                 "account_ids": known_ids(app),
+                "takeover_ids": super::tabs::takeover_ids(app),
             }))
-        }
-        "click" => {
-            let id = target_account(app, args)?;
-            let selector = opt_str(args, "selector");
-            let text = opt_str(args, "text");
-            if selector.is_none() && text.is_none() {
-                return Err(Error::Bad("give \"selector\" or \"text\"".into()));
-            }
-            let mut v = page(
-                app,
-                &id,
-                json!({"op": "click", "selector": selector, "text_match": text}),
-            )?;
-            v["account_id"] = json!(id);
-            Ok(v)
-        }
-        "type" => {
-            let id = target_account(app, args)?;
-            let text = str_arg(args, "text")?;
-            let mut v = page(
-                app,
-                &id,
-                json!({
-                    "op": "type",
-                    "selector": opt_str(args, "selector"),
-                    "text": text,
-                    "append": args.get("append").and_then(Value::as_bool).unwrap_or(false),
-                    "submit": args.get("submit").and_then(Value::as_bool).unwrap_or(false),
-                }),
-            )?;
-            v["account_id"] = json!(id);
-            Ok(v)
-        }
-        "scroll" => {
-            let id = target_account(app, args)?;
-            let pixels = args.get("pixels").and_then(Value::as_i64);
-            let direction = opt_str(args, "direction").unwrap_or("down");
-            if !matches!(direction, "up" | "down" | "top" | "bottom") {
-                return Err(Error::Bad("direction must be up, down, top or bottom".into()));
-            }
-            let pixels = pixels.map(|p| if direction == "up" { -p.saturating_abs() } else { p });
-            let to = matches!(direction, "top" | "bottom").then_some(direction);
-            let mut v = page(
-                app,
-                &id,
-                json!({"op": "scroll", "pixels": pixels, "up": direction == "up", "to": to}),
-            )?;
-            v["account_id"] = json!(id);
-            Ok(v)
         }
         "set_visible_accounts" => {
             let ids: Vec<String> = args
@@ -442,11 +382,109 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error>
             if let Some(missing) = ids.iter().find(|id| !known.contains(id)) {
                 return Err(Error::NotFound(format!("account {missing} has no webview")));
             }
-            block(super::set_visible_accounts(a, ids.clone()))?;
+            // Do not hide a tab the user is working in.
+            if visible_ids(app)
+                .iter()
+                .any(|id| !ids.contains(id) && super::tabs::in_takeover(app, id))
+            {
+                return Err(Error::Takeover);
+            }
+            block(super::set_visible_accounts(app.clone(), ids.clone()))?;
             // Let the sidebar follow (active account + split toggle).
             use tauri::Emitter;
             let _ = app.emit("bridge://visible-accounts", &ids);
             Ok(json!({"visible_ids": visible_ids(app)}))
+        }
+        _ => Err(Error::NotFound(format!("unknown endpoint /{action}"))),
+    }
+}
+
+fn act_on_tab(app: &AppHandle, action: &str, args: &Value, target: &str) -> Result<Value, Error> {
+    let a = app.clone();
+    match action {
+        "navigate" => {
+            let id = target.to_string();
+            let url = str_arg(args, "url")?.to_string();
+            let destination = if url.contains("://") { url.trim().to_string() } else {
+                format!("https://{}", url.trim())
+            };
+            let parsed = url::Url::parse(&destination).map_err(|_| Error::Bad("invalid URL".into()))?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none()
+                || !parsed.username().is_empty() || parsed.password().is_some()
+            {
+                return Err(Error::Bad("navigate accepts HTTP or HTTPS websites only".into()));
+            }
+            block(super::browser_navigate(a, id.clone(), parsed.to_string()))?;
+            Ok(json!({"account_id": id, "navigation_requested": true}))
+        }
+        "back" | "forward" | "reload" => {
+            let id = target.to_string();
+            match action {
+                "back" => block(super::browser_back(a, id.clone()))?,
+                "forward" => block(super::browser_forward(a, id.clone()))?,
+                _ => block(super::browser_reload(a, id.clone()))?,
+            }
+            Ok(json!({"account_id": id}))
+        }
+        "read_tab" => {
+            let id = target.to_string();
+            let max = args
+                .get("max_chars")
+                .and_then(Value::as_u64)
+                .unwrap_or(20_000)
+                .clamp(1, 200_000);
+            let mut v = page(app, &id, json!({"op": "read", "max_chars": max}))?;
+            v["account_id"] = json!(id);
+            Ok(v)
+        }
+        "click" => {
+            let id = target.to_string();
+            let selector = opt_str(args, "selector");
+            let text = opt_str(args, "text");
+            if selector.is_none() && text.is_none() {
+                return Err(Error::Bad("give \"selector\" or \"text\"".into()));
+            }
+            let mut v = page(
+                app,
+                &id,
+                json!({"op": "click", "selector": selector, "text_match": text}),
+            )?;
+            v["account_id"] = json!(id);
+            Ok(v)
+        }
+        "type" => {
+            let id = target.to_string();
+            let text = str_arg(args, "text")?;
+            let mut v = page(
+                app,
+                &id,
+                json!({
+                    "op": "type",
+                    "selector": opt_str(args, "selector"),
+                    "text": text,
+                    "append": args.get("append").and_then(Value::as_bool).unwrap_or(false),
+                    "submit": args.get("submit").and_then(Value::as_bool).unwrap_or(false),
+                }),
+            )?;
+            v["account_id"] = json!(id);
+            Ok(v)
+        }
+        "scroll" => {
+            let id = target.to_string();
+            let pixels = args.get("pixels").and_then(Value::as_i64);
+            let direction = opt_str(args, "direction").unwrap_or("down");
+            if !matches!(direction, "up" | "down" | "top" | "bottom") {
+                return Err(Error::Bad("direction must be up, down, top or bottom".into()));
+            }
+            let pixels = pixels.map(|p| if direction == "up" { -p.saturating_abs() } else { p });
+            let to = matches!(direction, "top" | "bottom").then_some(direction);
+            let mut v = page(
+                app,
+                &id,
+                json!({"op": "scroll", "pixels": pixels, "up": direction == "up", "to": to}),
+            )?;
+            v["account_id"] = json!(id);
+            Ok(v)
         }
         _ => Err(Error::NotFound(format!("unknown endpoint /{action}"))),
     }
