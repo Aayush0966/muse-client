@@ -2,6 +2,9 @@
 // The bridge never sends script text: it only calls this bundled function
 // with a JSON argument object `a` describing one of a few fixed operations.
 (a) => {
+  if (!["http:", "https:"].includes(location.protocol)) {
+    return { error: "only HTTP and HTTPS pages are supported" };
+  }
   const tidy = (s, n) => String(s || "").replace(/\s+/g, " ").trim().slice(0, n);
   const visible = (e) =>
     e.getClientRects().length > 0 && getComputedStyle(e).visibility === "visible";

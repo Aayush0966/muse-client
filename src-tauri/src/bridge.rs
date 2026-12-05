@@ -320,7 +320,16 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error>
         "navigate" => {
             let id = target_account(app, args)?;
             let url = str_arg(args, "url")?.to_string();
-            block(super::browser_navigate(a, id.clone(), url))?;
+            let destination = if url.contains("://") { url.trim().to_string() } else {
+                format!("https://{}", url.trim())
+            };
+            let parsed = url::Url::parse(&destination).map_err(|_| Error::Bad("invalid URL".into()))?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none()
+                || !parsed.username().is_empty() || parsed.password().is_some()
+            {
+                return Err(Error::Bad("navigate accepts HTTP or HTTPS websites only".into()));
+            }
+            block(super::browser_navigate(a, id.clone(), parsed.to_string()))?;
             Ok(json!({"account_id": id, "navigation_requested": true}))
         }
         "back" | "forward" | "reload" => {
