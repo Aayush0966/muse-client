@@ -19,6 +19,7 @@
 // via Tauri commands. No SSH — the app runs on the laptop and talks to the
 // OS directly. There is no MCP server; the Tauri commands are the surface,
 // and an MCP server is a possible future step.
+// BRIDGE: opt-in browser actions on 127.0.0.1:8899 (BRIDGE.md).
 // PHASE 4: system tray (Show / Quit). Keyboard shortcuts, the update check,
 // and file attach live in the React shell.
 //
@@ -27,6 +28,8 @@
 // split-view layout should be verified with `cargo check` before trusting
 // them. Locking note: no function below ever holds two AppState locks at
 // once, and no lock is held while calling a function that locks again.
+
+mod bridge;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -427,6 +430,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
         .setup(|app| {
+            bridge::start(app.handle().clone());
             let handle = app.handle().clone();
             if let Some(window) = app.get_window("main") {
                 window.on_window_event(move |event| {
@@ -447,6 +451,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            bridge::bridge_status,
             sync_accounts,
             set_active_account,
             set_visible_accounts,

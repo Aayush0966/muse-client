@@ -181,6 +181,27 @@ export default function App() {
     );
   }, [activeId, skillsByAccount]);
 
+  // Localhost bridge (BRIDGE.md): show its status, and follow account
+  // switches it makes so the sidebar matches what is on screen.
+  const [bridgeStatus, setBridgeStatus] = useState("");
+  useEffect(() => {
+    invoke<string>("bridge_status").then(setBridgeStatus).catch(() => setBridgeStatus("off"));
+    let unlisten: (() => void) | undefined;
+    (async () => {
+      unlisten = await listen<string[]>("bridge://visible-accounts", (event) => {
+        const ids = event.payload;
+        if (!Array.isArray(ids) || ids.length === 0) return;
+        setShell((prev) =>
+          prev.accounts.some((a) => a.id === ids[0]) ? { ...prev, activeId: ids[0] } : prev
+        );
+        setSplit(ids.length > 1);
+      });
+    })();
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
   // File attach: files dropped anywhere on the window arrive as a
   // tauri://drag-drop event with their real paths.
   useEffect(() => {
@@ -395,6 +416,7 @@ export default function App() {
     <div className="app">
       <aside className="sidebar" style={{ width: SIDEBAR_WIDTH_PX }}>
         <div className="sidebar-title">Muse</div>
+        {bridgeStatus && <div className="section-note">Bridge: {bridgeStatus}</div>}
 
         <div className="account-list">
           {accounts.map((a, i) => (
