@@ -121,7 +121,7 @@ pub(crate) fn page_loaded(app: &AppHandle) {
 }
 
 #[tauri::command]
-pub(crate) fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, String> {
+pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, String> {
     let mut known: Vec<String> = app
         .state::<super::AppState>()
         .known_ids
@@ -200,7 +200,7 @@ pub(crate) fn release_tab(app: AppHandle, account_id: String) {
 
 /// "Take over all" (on = true) / "Resume all" (on = false).
 #[tauri::command]
-pub(crate) fn set_all_takeover(app: AppHandle, on: bool) -> Result<(), String> {
+pub(crate) async fn set_all_takeover(app: AppHandle, on: bool) -> Result<(), String> {
     let ids: Vec<String> = app
         .state::<super::AppState>()
         .known_ids

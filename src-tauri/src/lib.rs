@@ -57,6 +57,7 @@ struct AccountMeta {
 struct AppState {
     /// Accounts that currently have a webview.
     known_ids: Mutex<HashSet<String>>,
+    syncing_accounts: tauri::async_runtime::Mutex<()>,
     /// Currently visible account id (the "active" one).
     active_id: Mutex<Option<String>>,
     /// Currently visible account ids, in layout order.
@@ -178,7 +179,9 @@ async fn sync_accounts(
 
     {
         let state = app.state::<AppState>();
-        let mut known = state.known_ids.lock().map_err(|e| e.to_string())?;
+        let _sync = state.syncing_accounts.lock().await;
+        // Never hold known_ids while Tauri waits for the UI thread.
+        let mut known = state.known_ids.lock().map_err(|e| e.to_string())?.clone();
 
         // Close webviews for removed accounts. (Their profile data stays on disk.)
         for id in known
@@ -188,9 +191,10 @@ async fn sync_accounts(
             .collect::<Vec<_>>()
         {
             if let Some(wv) = app.get_webview(&webview_label(&id)) {
-                let _ = wv.close();
+                wv.close().map_err(|e| e.to_string())?;
             }
             known.remove(&id);
+            state.known_ids.lock().map_err(|e| e.to_string())?.remove(&id);
         }
 
         // Create webviews for new accounts.
@@ -226,9 +230,10 @@ async fn sync_accounts(
                 .map_err(|e| e.to_string())?;
             // Start hidden; set_visible_accounts shows the visible ones.
             let _ = wv.hide();
-            known.insert(id);
+            known.insert(id.clone());
+            state.known_ids.lock().map_err(|e| e.to_string())?.insert(id);
         }
-    } // `known` lock drops here; layout_visible locks again, so it must run after.
+    }
 
     // Prune the visible list to accounts that still exist, then re-lay out.
     let known = app

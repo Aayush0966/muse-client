@@ -183,6 +183,26 @@ export default function App() {
     localStorage.setItem(STORAGE_ATTACHED, JSON.stringify(attached));
   }, [attached]);
 
+  // Tabs panel (src-tauri/src/tabs.rs). No polling: re-read on each
+  // tabs://changed event, plus one timer for when a "working" state expires.
+  const [tabStatus, setTabStatus] = useState<Record<string, TabStatus>>({});
+  const [brokenIcons, setBrokenIcons] = useState<Record<string, boolean>>({});
+  const tabsReady = useRef(false);
+  const tabsTimer = useRef<number | undefined>(undefined);
+  const refreshTabs = useCallback(async () => {
+    if (!tabsReady.current) return;
+    try {
+      const list = await invoke<TabStatus[]>("get_tabs_status");
+      setTabStatus(Object.fromEntries(list.map((t) => [t.account_id, t])));
+      window.clearTimeout(tabsTimer.current);
+      const left = list.filter((t) => t.working).map((t) => t.working_ms_left);
+      if (left.length > 0) {
+        tabsTimer.current = window.setTimeout(() => void refreshTabs(), Math.min(...left) + 50);
+      }
+    } catch (e) {
+      console.error("failed to read tab status", e);
+    }
+  }, []);
   // Keep the Rust side in sync: ensure a webview per account, show the
   // active one (or the active + next one in split view).
   useEffect(() => {
@@ -193,6 +213,9 @@ export default function App() {
         if (cancelled) return;
         const ids = split && otherId ? [activeId, otherId] : [activeId];
         await invoke("set_visible_accounts", { ids });
+        if (cancelled) return;
+        tabsReady.current = true;
+        void refreshTabs();
       } catch (e) {
         console.error("failed to sync accounts", e);
       }
@@ -200,7 +223,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [accounts, activeId, split, otherId]);
+  }, [accounts, activeId, split, otherId, refreshTabs]);
 
   // Inject the active account's enabled skills into its webview session
   // storage (see the set_account_skills comment in src-tauri/src/lib.rs).
@@ -232,26 +255,7 @@ export default function App() {
     };
   }, []);
 
-  // Tabs panel (src-tauri/src/tabs.rs). No polling: re-read on each
-  // tabs://changed event, plus one timer for when a "working" state expires.
-  const [tabStatus, setTabStatus] = useState<Record<string, TabStatus>>({});
-  const [brokenIcons, setBrokenIcons] = useState<Record<string, boolean>>({});
-  const tabsTimer = useRef<number | undefined>(undefined);
-  const refreshTabs = useCallback(async () => {
-    try {
-      const list = await invoke<TabStatus[]>("get_tabs_status");
-      setTabStatus(Object.fromEntries(list.map((t) => [t.account_id, t])));
-      window.clearTimeout(tabsTimer.current);
-      const left = list.filter((t) => t.working).map((t) => t.working_ms_left);
-      if (left.length > 0) {
-        tabsTimer.current = window.setTimeout(() => void refreshTabs(), Math.min(...left) + 50);
-      }
-    } catch (e) {
-      console.error("failed to read tab status", e);
-    }
-  }, []);
   useEffect(() => {
-    void refreshTabs();
     let unlisten: (() => void) | undefined;
     let disposed = false;
     listen("tabs://changed", () => void refreshTabs()).then((u) => {
@@ -264,10 +268,6 @@ export default function App() {
       window.clearTimeout(tabsTimer.current);
     };
   }, [refreshTabs]);
-  // New or removed accounts change the webview list.
-  useEffect(() => {
-    void refreshTabs();
-  }, [accounts, refreshTabs]);
 
   async function setTakeover(id: string, on: boolean) {
     try {
