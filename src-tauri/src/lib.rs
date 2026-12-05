@@ -169,7 +169,7 @@ async fn sync_accounts(
     window: Window,
     accounts: Vec<AccountMeta>,
 ) -> Result<(), String> {
-    let url: Url = MUSE_URL.parse().map_err(|e| e.to_string())?;
+    let url: Url = MUSE_URL.parse().map_err(|e: url::ParseError| e.to_string())?;
     let wanted: HashSet<String> = accounts.iter().map(|a| sanitize_id(&a.id)).collect();
 
     {
@@ -251,16 +251,16 @@ async fn set_visible_accounts(app: tauri::AppHandle, ids: Vec<String>) -> Result
         .filter(|id| known.contains(id))
         .collect();
     {
-        let mut visible = app
-            .state::<AppState>()
+        let state = app.state::<AppState>();
+        let mut visible = state
             .visible_ids
             .lock()
             .map_err(|e| e.to_string())?;
         *visible = ids.clone();
     }
     if let Some(first) = ids.first() {
-        let mut active = app
-            .state::<AppState>()
+        let state = app.state::<AppState>();
+        let mut active = state
             .active_id
             .lock()
             .map_err(|e| e.to_string())?;
@@ -310,7 +310,7 @@ async fn browser_navigate(app: tauri::AppHandle, id: String, url: String) -> Res
     if !url.contains("://") {
         url = format!("https://{url}");
     }
-    let parsed: Url = url.parse().map_err(|e| e.to_string())?;
+    let parsed: Url = url.parse().map_err(|e: url::ParseError| e.to_string())?;
     wv.navigate(parsed).map_err(|e| e.to_string())
 }
 
