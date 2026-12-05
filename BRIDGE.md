@@ -3,7 +3,7 @@
 A small HTTP server inside the Tauri app that exposes the app's browser actions as JSON, so an agent with SSH access to the laptop
 can drive the Muse webviews with `curl`.
 
-- **Address:** `http://127.0.0.1:8899`. The port is fixed and bound to 127.0.0.1 only, never 0.0.0.0.
+- **Address:** `http://127.0.0.1:8899`. The bridge binds to 127.0.0.1 only. Set MUSE_CLIENT_BRIDGE_PORT to choose another port (1024–65535), and use that port in the examples.
 - **Reach it:** only from the laptop itself, so in practice over SSH
   (`ssh laptop 'curl ...'`, or `ssh -L 8899:127.0.0.1:8899 laptop`).
 - **Auth and lifecycle:** start Muse with a randomly generated 64-character

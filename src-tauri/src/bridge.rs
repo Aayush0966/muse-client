@@ -33,7 +33,17 @@ pub(crate) fn start(app: AppHandle) {
         let _ = STATUS.set("off (invalid bridge token)".into());
         return;
     }
-    let addr = format!("127.0.0.1:{PORT}");
+    let port = match std::env::var("MUSE_CLIENT_BRIDGE_PORT") {
+        Ok(value) => match value.parse::<u16>() {
+            Ok(port) if port >= 1024 => port,
+            _ => {
+                let _ = STATUS.set("off (invalid bridge port)".into());
+                return;
+            }
+        },
+        Err(_) => PORT,
+    };
+    let addr = format!("127.0.0.1:{port}");
     let listener = match TcpListener::bind(&addr) {
         Ok(l) => l,
         Err(e) => {
@@ -47,7 +57,7 @@ pub(crate) fn start(app: AppHandle) {
         .spawn(move || {
             for stream in listener.incoming() {
                 if let Ok(stream) = stream {
-                    let _ = serve(&app, stream, &token);
+                    let _ = serve(&app, stream, &token, port);
                 }
             }
         });
@@ -140,16 +150,16 @@ fn read_request(stream: &TcpStream) -> Result<Request, (u16, String)> {
 }
 
 /// Refuse requests that a web page (rather than curl over SSH) could send.
-fn reject_browser(req: &Request) -> Result<(), String> {
+fn reject_browser(req: &Request, port: u16) -> Result<(), String> {
     if req.header("origin").is_some()
         || req.headers.iter().any(|(k, _)| k.starts_with("sec-fetch-"))
     {
         return Err("browser requests are not allowed".into());
     }
     let host = req.header("host").unwrap_or("");
-    let ok_host = [format!("127.0.0.1:{PORT}"), format!("localhost:{PORT}")];
+    let ok_host = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
     if !ok_host.iter().any(|h| h.eq_ignore_ascii_case(host)) {
-        return Err(format!("Host must be 127.0.0.1:{PORT}"));
+        return Err(format!("Host must be 127.0.0.1:{port}"));
     }
     let ctype = req.header("content-type").unwrap_or("");
     if !ctype.to_ascii_lowercase().starts_with("application/json") {
@@ -184,7 +194,7 @@ fn token_matches(value: &str, expected: &str) -> bool {
     value.bytes().zip(expected.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
-fn serve(app: &AppHandle, mut stream: TcpStream, token: &str) -> std::io::Result<()> {
+fn serve(app: &AppHandle, mut stream: TcpStream, token: &str, port: u16) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let fail = |code: u16, msg: String| (code, json!({"ok": false, "error": msg}));
@@ -192,7 +202,7 @@ fn serve(app: &AppHandle, mut stream: TcpStream, token: &str) -> std::io::Result
     let (code, body) = match read_request(&stream) {
         Err((code, msg)) => fail(code, msg),
         Ok(req) => {
-            if let Err(msg) = reject_browser(&req) {
+            if let Err(msg) = reject_browser(&req, port) {
                 fail(403, msg)
             } else if !req.header("authorization")
                 .and_then(|value| value.strip_prefix("Bearer "))
