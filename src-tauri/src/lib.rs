@@ -225,8 +225,8 @@ async fn sync_accounts(
         .map_err(|e| e.to_string())?
         .clone();
     {
-        let mut visible = app
-            .state::<AppState>()
+        let state = app.state::<AppState>();
+        let mut visible = state
             .visible_ids
             .lock()
             .map_err(|e| e.to_string())?;
