@@ -9,14 +9,18 @@
 // re-reads `get_tabs_status`, scheduling one re-read for when a "working"
 // state expires.
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager};
 
 /// A tab shows "Muse is working" this long after the last bridge action.
 const WORKING_FOR: Duration = Duration::from_secs(5);
+const MONITOR_INTERVAL: Duration = Duration::from_millis(1000);
+const STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const STATUS_JS: &str = include_str!("muse_status.js");
 pub(crate) const TAKEOVER_ERROR: &str = "tab is in user takeover";
 pub(crate) const CLAIMED_ERROR: &str = "tab is claimed by the other Muse";
 const CHANGED_EVENT: &str = "tabs://changed";
@@ -26,6 +30,10 @@ struct Tab {
     last_action: Option<Instant>,
     /// Like last_action, but never cleared: picks an account's default tab.
     last_used: Option<Instant>,
+    /// Live working signal extracted from the https://muse.ai chat DOM.
+    web_working: bool,
+    /// Assistant/Muse name extracted from the account's https://muse.ai chat.
+    muse_name: Option<String>,
     takeover: bool,
     title: Option<String>,
     by_muse: bool,
@@ -40,8 +48,8 @@ struct Tab {
 #[derive(Default)]
 struct Inner {
     tabs: HashMap<String, Tab>,
-    /// The tab the bridge acted on most recently.
-    muse_tab: Option<String>,
+    /// Per-Muse tab the bridge acted on most recently (`muse_account_id -> tab_id`).
+    muse_tabs: HashMap<String, String>,
     /// "Take over all": Muse may not open new tabs either.
     all_paused: bool,
 }
@@ -64,6 +72,10 @@ pub(crate) struct TabStatus {
     working_ms_left: u64,
     takeover: bool,
     muse_here: bool,
+    /// Account id of the Muse currently marked as here on this tab.
+    muse_by: Option<String>,
+    /// Assistant/Muse name extracted from this account's Muse chat, if found.
+    muse_name: Option<String>,
     /// The tab its account's pane shows.
     shown: bool,
     /// Muse opened this tab.
@@ -115,6 +127,9 @@ pub(crate) fn begin_action(
     id: &str,
     agent: Option<&str>,
 ) -> Result<(), &'static str> {
+    let actor = agent
+        .map(str::to_string)
+        .unwrap_or_else(|| super::pages::account_of(app, id).unwrap_or_else(|| id.to_string()));
     let verdict = with(app, |inner| {
         let tab = inner.tabs.entry(id.to_string()).or_default();
         if tab.takeover {
@@ -125,7 +140,7 @@ pub(crate) fn begin_action(
         }
         tab.last_action = Some(Instant::now());
         tab.last_used = tab.last_action;
-        inner.muse_tab = Some(id.to_string());
+        inner.muse_tabs.insert(actor, id.to_string());
         Ok(())
     })
     .ok_or("could not read tab state")?;
@@ -207,6 +222,9 @@ pub(crate) fn page_opened(app: &AppHandle, id: &str, account: &str, by_muse: boo
         let tab = inner.tabs.entry(id.to_string()).or_default();
         tab.by_muse = by_muse;
         tab.unseen = unseen;
+        if by_muse {
+            inner.muse_tabs.insert(account.to_string(), id.to_string());
+        }
     });
     event(
         "tab_opened",
@@ -244,12 +262,107 @@ pub(crate) fn seen_on_screen(app: &AppHandle) {
 pub(crate) fn forget(app: &AppHandle, id: &str) {
     with(app, |inner| {
         inner.tabs.remove(id);
-        if inner.muse_tab.as_deref() == Some(id) {
-            inner.muse_tab = None;
-        }
+        inner.muse_tabs.retain(|_, tab| tab != id);
     });
     event("tab_closed", serde_json::json!({"tab_id": id}));
     changed(app);
+}
+
+fn apply_web_status(
+    inner: &mut Inner,
+    id: &str,
+    web_working: bool,
+    muse_name: Option<String>,
+) -> (bool, bool) {
+    let tab = inner.tabs.entry(id.to_string()).or_default();
+    let working_changed = tab.web_working != web_working;
+    let mut diff = working_changed;
+    tab.web_working = web_working;
+    if let Some(name) = muse_name {
+        if tab.muse_name.as_deref() != Some(name.as_str()) {
+            tab.muse_name = Some(name);
+            diff = true;
+        }
+    }
+    (diff, working_changed)
+}
+
+fn set_web_status(app: &AppHandle, id: &str, web_working: bool, muse_name: Option<String>) {
+    let (did_change, working_changed) =
+        with(app, |inner| apply_web_status(inner, id, web_working, muse_name))
+            .unwrap_or((false, false));
+    if working_changed {
+        event("tab_working", serde_json::json!({"tab_id": id, "working": web_working}));
+    }
+    if did_change {
+        changed(app);
+    }
+}
+
+fn is_newtab_url(u: &url::Url) -> bool {
+    (u.scheme() == "tauri" && u.path() == "/newtab.html")
+        || (u.host_str() == Some("localhost") && u.path() == "/newtab.html")
+}
+
+/// Background monitor that extracts live working state and Muse identity from
+/// loaded https://muse.ai chat webviews without waking lazy/unopened accounts.
+pub(crate) fn start_monitor(app: AppHandle) {
+    let _ = std::thread::Builder::new()
+        .name("muse-tab-monitor".into())
+        .spawn(move || loop {
+            std::thread::sleep(MONITOR_INTERVAL);
+            let Ok(ids) = app.state::<super::AppState>().known_ids.lock().map(|k| {
+                let mut v: Vec<String> = k.iter().cloned().collect();
+                v.sort();
+                v
+            }) else {
+                continue;
+            };
+            for id in ids {
+                let Ok(wv) = super::webview_for(&app, &id) else {
+                    continue;
+                };
+                let Ok(url) = wv.url() else {
+                    continue;
+                };
+                if !super::is_muse_url(&url) {
+                    set_web_status(&app, &id, false, None);
+                    continue;
+                }
+                let (tx, rx) = mpsc::sync_channel(1);
+                if wv
+                    .eval_with_callback(format!("({STATUS_JS})()"), move |raw| {
+                        let _ = tx.try_send(raw);
+                    })
+                    .is_err()
+                {
+                    continue;
+                }
+                let Ok(raw) = rx.recv_timeout(STATUS_PROBE_TIMEOUT) else {
+                    continue;
+                };
+                let Ok(mut v) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                if let Some(s) = v.as_str() {
+                    let Ok(parsed) = serde_json::from_str::<Value>(s) else {
+                        continue;
+                    };
+                    v = parsed;
+                }
+                if v.get("skip").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                let working = v.get("working").and_then(Value::as_bool).unwrap_or(false);
+                let muse_name = v
+                    .get("muse_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                set_web_status(&app, &id, working, muse_name);
+            }
+        });
 }
 
 /// Muse asks the user to look at a tab.
@@ -381,7 +494,7 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
             sleeping.clone().unwrap_or_else(|| {
                 super::webview_for(&app, id)
                     .and_then(|wv| wv.url().map_err(|e| e.to_string()))
-                    .map(|u| u.to_string())
+                    .map(|u| if is_newtab_url(&u) { String::new() } else { u.to_string() })
                     .unwrap_or_default()
             })
         })
@@ -390,9 +503,7 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
     with(&app, |inner| {
         // Forget closed tabs and removed accounts.
         inner.tabs.retain(|id, _| list.iter().any(|(t, ..)| t == id));
-        if inner.muse_tab.as_ref().is_some_and(|id| !list.iter().any(|(t, ..)| t == id)) {
-            inner.muse_tab = None;
-        }
+        inner.muse_tabs.retain(|_, tid| list.iter().any(|(t, ..)| t == tid));
         list.iter()
             .zip(urls)
             .zip(asleep)
@@ -403,17 +514,45 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
                     .map(|at| WORKING_FOR.saturating_sub(now.duration_since(at)))
                     .unwrap_or_default();
                 let takeover = tab.is_some_and(|t| t.takeover);
-                let working = !takeover && !left.is_zero();
+                let web_working = tab.is_some_and(|t| t.web_working);
+                let working = !takeover && (web_working || !left.is_zero());
+                let muse_by = inner
+                    .muse_tabs
+                    .get(account)
+                    .is_some_and(|tid| tid == id)
+                    .then(|| account.clone())
+                    .or_else(|| {
+                        inner
+                            .muse_tabs
+                            .iter()
+                            .find(|(_, tid)| tid.as_str() == id.as_str())
+                            .map(|(acc, _)| acc.clone())
+                    });
+                let muse_owner = muse_by.as_deref().unwrap_or(account.as_str());
+                let muse_name = inner.tabs.get(muse_owner).and_then(|t| t.muse_name.clone());
+                let title = tab.and_then(|t| t.title.clone()).or_else(|| {
+                    if *kind == "page" && url.is_empty() && sleeping.is_none() {
+                        Some("New tab".to_string())
+                    } else {
+                        None
+                    }
+                });
                 TabStatus {
                     tab_id: id.clone(),
                     kind,
                     account_id: account.clone(),
                     url,
-                    title: tab.and_then(|t| t.title.clone()),
+                    title,
                     working,
-                    working_ms_left: if working { left.as_millis() as u64 } else { 0 },
+                    working_ms_left: if !takeover && !left.is_zero() {
+                        left.as_millis() as u64
+                    } else {
+                        0
+                    },
                     takeover,
-                    muse_here: inner.muse_tab.as_deref() == Some(id.as_str()),
+                    muse_here: muse_by.is_some(),
+                    muse_by,
+                    muse_name,
                     shown: *shown,
                     by_muse: tab.is_some_and(|t| t.by_muse),
                     unseen: tab.is_some_and(|t| t.unseen),
@@ -474,4 +613,42 @@ pub(crate) async fn set_all_takeover(app: AppHandle, on: bool) -> Result<(), Str
     with(&app, |inner| inner.all_paused = on);
     set_takeover(&app, &ids, on);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_status_tracks_changes_and_preserves_muse_name() {
+        let mut inner = Inner::default();
+        assert_eq!(apply_web_status(&mut inner, "acct-1", true, Some("Veda".into())), (true, true));
+        assert_eq!(apply_web_status(&mut inner, "acct-1", true, None), (false, false));
+        assert_eq!(inner.tabs["acct-1"].muse_name.as_deref(), Some("Veda"));
+        assert!(inner.tabs["acct-1"].web_working);
+
+        assert_eq!(apply_web_status(&mut inner, "acct-1", false, None), (true, true));
+        assert!(!inner.tabs["acct-1"].web_working);
+        assert_eq!(inner.tabs["acct-1"].muse_name.as_deref(), Some("Veda"));
+    }
+
+    #[test]
+    fn newtab_urls_are_recognized() {
+        assert!(is_newtab_url(&url::Url::parse("tauri://localhost/newtab.html").unwrap()));
+        assert!(is_newtab_url(&url::Url::parse("http://localhost:1420/newtab.html").unwrap()));
+        assert!(!is_newtab_url(&url::Url::parse("https://muse.ai/").unwrap()));
+        assert!(!is_newtab_url(&url::Url::parse("https://example.com/newtab.html").unwrap()));
+    }
+
+    #[test]
+    fn muse_here_is_tracked_per_account() {
+        let mut inner = Inner::default();
+        inner.muse_tabs.insert("acct-1".into(), "page-1".into());
+        inner.muse_tabs.insert("acct-2".into(), "page-2".into());
+        assert_eq!(inner.muse_tabs.get("acct-1").map(String::as_str), Some("page-1"));
+        assert_eq!(inner.muse_tabs.get("acct-2").map(String::as_str), Some("page-2"));
+        inner.muse_tabs.retain(|_, tab| tab != "page-1");
+        assert!(!inner.muse_tabs.contains_key("acct-1"));
+        assert_eq!(inner.muse_tabs.get("acct-2").map(String::as_str), Some("page-2"));
+    }
 }

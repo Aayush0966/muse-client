@@ -1,0 +1,1 @@
+musegadget @ git+https://github.com/facebookincubator/muse-gadget-sdk.git@1ed2f5a2947c51bb40540c769efc6a43d0131081#subdirectory=linux

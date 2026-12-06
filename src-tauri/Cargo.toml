@@ -34,6 +34,7 @@ tauri-plugin-global-shortcut = "2"
 
 # Tab screenshots use WebKitGTK's own snapshot API (same versions wry uses).
 [target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
 webkit2gtk = "3"
 cairo-rs = { version = "0.22", features = ["png"] }
 

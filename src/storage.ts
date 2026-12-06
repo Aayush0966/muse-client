@@ -93,8 +93,17 @@ export function loadBool(key: string): boolean {
   }
 }
 
+export function isNewTabUrl(url: string): boolean {
+  return (
+    !url ||
+    url.startsWith("tauri://") ||
+    /^https?:\/\/localhost(?::\d+)?\/newtab\.html/i.test(url)
+  );
+}
+
 // "github.com/user/repo" from a full URL, for a one-line row.
 export function shortUrl(url: string): string {
+  if (isNewTabUrl(url)) return "";
   try {
     const u = new URL(url);
     const rest = (u.pathname + u.search).replace(/\/$/, "");
@@ -102,6 +111,13 @@ export function shortUrl(url: string): string {
   } catch {
     return url;
   }
+}
+
+export function museDisplayName(accountLabel: string, museName?: string | null): string {
+  const clean = museName?.trim();
+  if (!clean) return accountLabel;
+  if (clean.toLowerCase() === accountLabel.trim().toLowerCase()) return accountLabel;
+  return `${clean} (${accountLabel})`;
 }
 
 export function faviconFor(url: string): string | null {

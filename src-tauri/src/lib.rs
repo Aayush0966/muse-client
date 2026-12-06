@@ -40,6 +40,10 @@ mod bridge;
 mod pages;
 mod tabs;
 mod tray;
+#[cfg(target_os = "linux")]
+mod gadget;
+#[cfg(target_os = "linux")]
+mod tab_session;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -78,6 +82,8 @@ const MAX_READ_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Default)]
 struct AppState {
+    #[cfg(target_os = "linux")]
+    content_size: Mutex<Option<(f64, f64)>>,
     /// Every account. Its chat webview exists only once it was needed.
     known_ids: Mutex<HashSet<String>>,
     /// Account id -> the name the user gave it in the sidebar.
@@ -101,6 +107,40 @@ fn webview_label(id: &str) -> String {
     format!("muse-{id}")
 }
 
+pub(crate) fn is_muse_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|h| h == "muse.ai" || h.ends_with(".muse.ai"))
+}
+
+/// Enable WebRTC, MediaStream, and media playback on Linux WebKitGTK so voice
+/// calls and dictation work on https://muse.ai.
+pub(crate) fn configure_webview(wv: &tauri::Webview) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = wv.with_webview(|platform_wv| {
+            use gtk::glib::object::ObjectExt;
+            use webkit2gtk::{SettingsExt, WebViewExt};
+            let wk_wv = platform_wv.inner();
+            if let Some(settings) = WebViewExt::settings(&wk_wv) {
+                settings.set_enable_media_stream(true);
+                settings.set_enable_webaudio(true);
+                settings.set_enable_mediasource(true);
+                settings.set_media_playback_requires_user_gesture(false);
+                if settings.find_property("enable-media").is_some() {
+                    settings.set_property("enable-media", true);
+                }
+                if settings.find_property("enable-webrtc").is_some() {
+                    settings.set_property("enable-webrtc", true);
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = wv;
+}
+
 /// Keep only filesystem-safe characters for use as a directory name.
 fn sanitize_id(id: &str) -> String {
     let clean: String = id
@@ -119,15 +159,118 @@ fn profile_dir(app: &tauri::AppHandle, id: &str) -> Result<PathBuf, String> {
     Ok(base.join("profiles").join(sanitize_id(id)))
 }
 
+/// On Linux the GTK webview container excludes decorations. Its size is
+/// the source of truth for the panes, including when tiling changes the window.
+#[cfg(target_os = "linux")]
+fn track_content_size(window: &Window) {
+    use gtk::prelude::*;
+    let Ok(vbox) = window.default_vbox() else { return };
+    let Some(container) = vbox.children().into_iter().find_map(|child| {
+        child.downcast::<gtk::Fixed>().ok()
+    }) else { return };
+    let app = window.app_handle().clone();
+    let save_size = move |allocation: &gtk::Allocation| {
+        let (width, height) = (allocation.width(), allocation.height());
+        if width <= 1 || height <= 1 { return; }
+        let next = (f64::from(width), f64::from(height));
+        let changed = if let Ok(mut size) = app.state::<AppState>().content_size.lock() {
+            let changed = *size != Some(next);
+            *size = Some(next);
+            changed
+        } else { false };
+        if changed {
+            let handle = app.clone();
+            // Moving children can queue another GTK allocation. Defer until
+            // this allocation is complete and ignore duplicate dimensions.
+            gtk::glib::idle_add_local_once(move || {
+                if let Err(error) = layout_visible(&handle) {
+                    eprintln!("Muse pane layout: {error}");
+                }
+            });
+        }
+    };
+    save_size(&container.allocation());
+    container.connect_size_allocate(move |_, allocation| save_size(allocation));
+}
+
+/// In split view on Linux, pick whichever visible pane holds GTK focus;
+/// otherwise return the active account.
+#[cfg(target_os = "linux")]
+fn focused_account(app: &tauri::AppHandle, win: &gtk::ApplicationWindow) -> Option<String> {
+    use gtk::prelude::*;
+    let visible = app.state::<AppState>().visible_ids.lock().ok()?.clone();
+    if visible.len() <= 1 {
+        return visible.into_iter().next();
+    }
+    if let Some(focus) = GtkWindowExt::focused_widget(win) {
+        if let Some((x, _)) = focus.translate_coordinates(win, 0, 0) {
+            let total_w = f64::from(win.allocated_width());
+            let content_w = (total_w - SIDEBAR_WIDTH).max(1.0);
+            if f64::from(x) >= SIDEBAR_WIDTH + (content_w / 2.0).floor() {
+                return visible.get(1).cloned();
+            }
+        }
+    }
+    visible.into_iter().next()
+}
+
+/// Intercept Ctrl+Tab across the GTK window (including inside child webviews)
+/// to open a new tab in the focused pane.
+#[cfg(target_os = "linux")]
+fn install_shortcuts(window: &Window) {
+    use gtk::gdk;
+    use gtk::prelude::*;
+    let Ok(gtk_win) = window.gtk_window() else { return };
+    let app = window.app_handle().clone();
+    gtk_win.connect_key_press_event(move |win, ev| {
+        let state = ev.state();
+        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+        let alt = state.contains(gdk::ModifierType::MOD1_MASK);
+        let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+        let super_key = state.contains(gdk::ModifierType::SUPER_MASK);
+        let key = ev.keyval();
+        let is_tab =
+            key == gdk::keys::constants::Tab || key == gdk::keys::constants::ISO_Left_Tab;
+        if ctrl && !alt && !shift && !super_key && is_tab {
+            let account = focused_account(&app, win).or_else(|| {
+                app.state::<AppState>()
+                    .active_id
+                    .lock()
+                    .ok()
+                    .and_then(|a| a.clone())
+            });
+            if let Some(account) = account {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = pages::open_blank(&handle, &account) {
+                        eprintln!("Muse: could not open new tab: {e}");
+                    }
+                });
+            }
+            return gtk::glib::Propagation::Stop;
+        }
+        gtk::glib::Propagation::Proceed
+    });
+}
+
 /// Bounds of the content area (everything right of the sidebar), in logical pixels.
 fn content_bounds(window: &Window) -> Result<Rect, String> {
     let size = window.inner_size().map_err(|e| e.to_string())?;
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let logical = size.to_logical::<f64>(scale);
-    let width = (logical.width - SIDEBAR_WIDTH).max(1.0);
+    let (room_width, room_height) = (logical.width, logical.height);
+    #[cfg(target_os = "linux")]
+    let (room_width, room_height) = window
+        .state::<AppState>()
+        .content_size
+        .lock()
+        .ok()
+        .and_then(|size| *size)
+        .unwrap_or((room_width, room_height));
+    let width = (room_width - SIDEBAR_WIDTH).max(1.0);
     Ok(Rect {
         position: Position::Logical(LogicalPosition::new(SIDEBAR_WIDTH, TABSTRIP_HEIGHT)),
-        size: Size::Logical(LogicalSize::new(width, (logical.height - TABSTRIP_HEIGHT).max(1.0))),
+        size: Size::Logical(LogicalSize::new(width, (room_height - TABSTRIP_HEIGHT).max(1.0))),
     })
 }
 
@@ -202,14 +345,14 @@ fn layout_visible(app: &tauri::AppHandle) -> Result<(), String> {
 /// The builder for any tab's webview: account `account`'s chat (id =
 /// account) or one of its page tabs. Every tab of an account shares the
 /// account's profile directory, so logins carry over.
-fn tab_builder(
+pub(crate) fn tab_builder(
     app: &tauri::AppHandle,
     id: &str,
     account: &str,
-    url: Url,
+    url: WebviewUrl,
 ) -> Result<WebviewBuilder<tauri::Wry>, String> {
     let dir = profile_dir(app, account)?;
-    let builder = WebviewBuilder::new(webview_label(id), WebviewUrl::External(url))
+    let builder = WebviewBuilder::new(webview_label(id), url)
         .data_directory(dir)
         // Tabs panel: page titles and loads (tabs.rs).
         .on_document_title_changed(|wv, title| {
@@ -220,6 +363,26 @@ fn tab_builder(
                 tabs::page_loaded(wv.app_handle(), wv.label(), payload.url().as_str());
             }
         });
+    #[cfg(target_os = "linux")]
+    if tab_session::requested() {
+        return Ok(builder
+            .on_navigation(tab_session::permitted)
+            .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+            .on_download(|_, _| false));
+    }
+    // Grant microphone & autoplay permissions for https://muse.ai so voice
+    // calls and dictation work (Linux WebKitGTK defaults permissions to Deny).
+    let builder = builder.on_permission_request(|wv, kind| {
+        use tauri::webview::{PermissionKind, PermissionResponse};
+        let allowed = wv.url().is_ok_and(|u| is_muse_url(&u));
+        if !allowed {
+            return PermissionResponse::Default;
+        }
+        match kind {
+            PermissionKind::Microphone | PermissionKind::Autoplay => PermissionResponse::Allow,
+            _ => PermissionResponse::Default,
+        }
+    });
     // Links that open a new window become a page tab under the same
     // account. Sized popups (OAuth sign-in windows) keep the default
     // behaviour so `window.opener` flows still work.
@@ -276,11 +439,19 @@ pub(crate) fn ensure_chat(app: &tauri::AppHandle, id: &str) -> Result<(), String
         return Ok(());
     }
     let window = app.get_window("main").ok_or("main window is gone")?;
-    let url: Url = MUSE_URL.parse().map_err(|e: url::ParseError| e.to_string())?;
+    let start_url = if cfg!(target_os = "linux")
+        && std::env::var("MUSE_CLIENT_GADGET").as_deref() == Ok("1")
+    {
+        "https://example.com/"
+    } else {
+        MUSE_URL
+    };
+    let url: Url = start_url.parse().map_err(|e: url::ParseError| e.to_string())?;
     let bounds = content_bounds(&window)?;
     let wv = window
-        .add_child(tab_builder(app, &id, &id, url)?, bounds.position, bounds.size)
+        .add_child(tab_builder(app, &id, &id, WebviewUrl::External(url))?, bounds.position, bounds.size)
         .map_err(|e| e.to_string())?;
+    configure_webview(&wv);
     let _ = wv.hide();
     Ok(())
 }
@@ -563,6 +734,8 @@ fn register_hotkey(app: &tauri::App) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
+    #[cfg(target_os = "linux")]
+    let builder = builder.manage(tab_session::Sessions::default());
     builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -573,8 +746,18 @@ pub fn run() {
             // Localhost bridge (BRIDGE.md). Never blocks startup.
             agents::load(app.handle());
             bridge::start(app.handle().clone());
+            // Live chat status & Muse identity monitor (tabs.rs).
+            tabs::start_monitor(app.handle().clone());
+            #[cfg(target_os = "linux")]
+            if let Err(e) = gadget::start(app.handle().clone()) {
+                eprintln!("Muse Gadget unavailable: {e}");
+            }
             let handle = app.handle().clone();
             if let Some(window) = app.get_window("main") {
+                #[cfg(target_os = "linux")]
+                track_content_size(&window);
+                #[cfg(target_os = "linux")]
+                install_shortcuts(&window);
                 window.on_window_event(move |event| match event {
                     tauri::WindowEvent::Resized(_)
                     | tauri::WindowEvent::ScaleFactorChanged { .. } => {
@@ -604,12 +787,15 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(target_os = "linux")]
+            tab_session::gadget_session,
             bridge::bridge_status,
             tabs::get_tabs_status,
             tabs::take_over_tab,
             tabs::release_tab,
             tabs::set_all_takeover,
             pages::open_tab,
+            pages::open_new_tab,
             pages::close_tab,
             pages::show_tab,
             sync_accounts,
@@ -632,4 +818,19 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_muse_url;
+    use url::Url;
+
+    #[test]
+    fn muse_url_allows_only_https_muse_origins() {
+        assert!(is_muse_url(&Url::parse("https://muse.ai/").unwrap()));
+        assert!(is_muse_url(&Url::parse("https://app.muse.ai/c/123").unwrap()));
+        assert!(!is_muse_url(&Url::parse("http://muse.ai/").unwrap()));
+        assert!(!is_muse_url(&Url::parse("https://evilmuse.ai/").unwrap()));
+        assert!(!is_muse_url(&Url::parse("https://example.com/").unwrap()));
+    }
 }

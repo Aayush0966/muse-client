@@ -19,7 +19,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, WebviewUrl};
 use url::Url;
 
 use super::AppState;
@@ -120,13 +120,14 @@ fn insert_at(pages: &[Page], account: &str, below: Option<&str>) -> usize {
 /// a webview; no existing tab is touched.
 /// Blocks until the webview exists: never call it on the main thread
 /// (Window::add_child waits for the main thread).
-pub(crate) fn open(
+pub(crate) fn open_url(
     app: &AppHandle,
     account: &str,
-    url: Url,
+    webview_url: WebviewUrl,
     by_muse: bool,
     show: bool,
     below: Option<&str>,
+    focus: bool,
 ) -> Result<String, String> {
     let account = super::sanitize_id(account);
     if is_page_id(&account) || account_of(app, &account).is_none() {
@@ -138,11 +139,12 @@ pub(crate) fn open(
     let bounds = super::content_bounds(&window)?;
     let wv = window
         .add_child(
-            super::tab_builder(app, &id, &account, url)?,
+            super::tab_builder(app, &id, &account, webview_url)?,
             bounds.position,
             bounds.size,
         )
         .map_err(|e| e.to_string())?;
+    super::configure_webview(&wv);
     let _ = wv.hide();
     {
         let mut pages = state.pages.lock().map_err(|e| e.to_string())?;
@@ -155,11 +157,45 @@ pub(crate) fn open(
     super::tabs::page_opened(app, &id, &account, by_muse, !on_screen);
     if show {
         self::show(app, &id)?;
+        if focus {
+            let _ = wv.set_focus();
+        }
     } else {
         super::layout_visible(app)?;
     }
     save(app);
     Ok(id)
+}
+
+pub(crate) fn open(
+    app: &AppHandle,
+    account: &str,
+    url: Url,
+    by_muse: bool,
+    show: bool,
+    below: Option<&str>,
+) -> Result<String, String> {
+    open_url(app, account, WebviewUrl::External(url), by_muse, show, below, false)
+}
+
+/// Open a new built-in New Tab page directly below the tab `account`'s pane
+/// currently shows, show it, and focus it so the user can type right away.
+pub(crate) fn open_blank(app: &AppHandle, account: &str) -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    if super::tab_session::requested() {
+        return Err("new tabs are disabled in tab-session mode".into());
+    }
+    let account = super::sanitize_id(account);
+    let below = shown_tab(app, &account);
+    open_url(
+        app,
+        &account,
+        WebviewUrl::App("newtab.html".into()),
+        false,
+        true,
+        Some(&below),
+        true,
+    )
 }
 
 fn next_id(app: &AppHandle) -> String {
@@ -191,8 +227,9 @@ pub(crate) fn wake(app: &AppHandle, tab: &str) -> Result<(), String> {
         let window = app.get_window("main").ok_or("main window is gone")?;
         let bounds = super::content_bounds(&window)?;
         let wv = window
-            .add_child(super::tab_builder(app, tab, &page.account, url)?, bounds.position, bounds.size)
+            .add_child(super::tab_builder(app, tab, &page.account, WebviewUrl::External(url))?, bounds.position, bounds.size)
             .map_err(|e| e.to_string())?;
+        super::configure_webview(&wv);
         let _ = wv.hide();
     }
     if let Ok(mut pages) = app.state::<AppState>().pages.lock() {
@@ -366,6 +403,24 @@ pub(crate) async fn open_tab(
     show: bool,
 ) -> Result<String, String> {
     open(&app, &account_id, web_url(&url)?, false, show, None)
+}
+
+#[tauri::command]
+pub(crate) async fn open_new_tab(
+    app: AppHandle,
+    account_id: Option<String>,
+) -> Result<String, String> {
+    let account = match account_id {
+        Some(id) if !id.trim().is_empty() => super::sanitize_id(&id),
+        _ => app
+            .state::<AppState>()
+            .active_id
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone()
+            .ok_or_else(|| "no active account".to_string())?,
+    };
+    open_blank(&app, &account)
 }
 
 #[tauri::command]
