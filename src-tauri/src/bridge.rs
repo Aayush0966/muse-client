@@ -714,10 +714,11 @@ fn agent_action(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Er
                 if !call_args.is_object() {
                     call_args = json!({});
                 }
+                // (For /navigate, a tab_id only names the account, so an explicit
+                // account_id wins.)
+                let opens = matches!(step.call.as_str(), "navigate" | "open_tab");
                 if let (Some(t), None) = (&tab, call_args.get("tab_id")) {
-                    if !matches!(step.call.as_str(), "navigate" | "open_tab") {
-                        call_args["tab_id"] = json!(t);
-                    } else if call_args.get("account_id").is_none() {
+                    if !opens || call_args.get("account_id").is_none() {
                         call_args["tab_id"] = json!(t);
                     }
                 }

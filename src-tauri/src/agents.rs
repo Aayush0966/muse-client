@@ -175,6 +175,7 @@ pub(crate) fn note_set(app: &AppHandle, key: &str, value: &str, by: Option<&str>
     })??;
     persist(app);
     super::bridge::publish("note", json!({"key": key, "by": by}));
+    let _ = app.emit_handoff();
     Ok(())
 }
 
@@ -183,6 +184,7 @@ pub(crate) fn note_delete(app: &AppHandle, key: &str) -> Result<bool, String> {
     if removed {
         persist(app);
         super::bridge::publish("note", json!({"key": key, "deleted": true}));
+        let _ = app.emit_handoff();
     }
     Ok(removed)
 }
