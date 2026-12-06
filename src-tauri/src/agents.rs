@@ -365,7 +365,7 @@ pub(crate) fn plugins(app: &AppHandle) -> (Vec<Plugin>, Vec<String>) {
             .map_err(|e| e.to_string())
             .and_then(|t| serde_json::from_str::<Plugin>(&t).map_err(|e| e.to_string()))
         {
-            Ok(p) if p.steps.is_empty() == p.command.is_none() => found.push(p),
+            Ok(p) if p.steps.is_empty() != p.command.is_none() => found.push(p),
             Ok(_) => errors.push(format!("{name}: give either \"steps\" or \"command\"")),
             Err(e) => errors.push(format!("{name}: {e}")),
         }
