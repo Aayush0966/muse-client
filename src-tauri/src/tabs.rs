@@ -207,6 +207,20 @@ pub(crate) fn finish_action(app: &AppHandle, id: &str) {
     changed(app);
 }
 
+/// Call a specific Muse (`agent`) to work on tab `id`: clears takeover,
+/// sets `muse_here` and `last_used` on `id`, and touches sleep timer.
+pub(crate) fn summon(app: &AppHandle, id: &str, agent: &str) {
+    with(app, |inner| {
+        let tab = inner.tabs.entry(id.to_string()).or_default();
+        tab.takeover = false;
+        tab.attention = None;
+        tab.last_used = Some(Instant::now());
+        inner.muse_tabs.insert(agent.to_string(), id.to_string());
+    });
+    super::pages::touch(app, &[id.to_string()]);
+    changed(app);
+}
+
 /// Refuses to open a new tab while the user has paused every tab.
 pub(crate) fn may_open(app: &AppHandle) -> Result<(), &'static str> {
     match with(app, |inner| inner.all_paused) {

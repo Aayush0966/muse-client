@@ -354,6 +354,7 @@ pub(crate) fn tab_builder(
     let dir = profile_dir(app, account)?;
     let builder = WebviewBuilder::new(webview_label(id), url)
         .data_directory(dir)
+        .general_autofill_enabled(true)
         // Tabs panel: page titles and loads (tabs.rs).
         .on_document_title_changed(|wv, title| {
             tabs::title_changed(wv.app_handle(), wv.label(), title)
@@ -790,6 +791,7 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             tab_session::gadget_session,
             bridge::bridge_status,
+            bridge::call_muse_to_tab,
             tabs::get_tabs_status,
             tabs::take_over_tab,
             tabs::release_tab,

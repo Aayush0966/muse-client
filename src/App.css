@@ -203,6 +203,12 @@ body {
 }
 .tab-take:hover { background: #262626; color: #fff; }
 .tab-take.done { border-color: #e0a030; color: #e0a030; }
+.tab-call {
+  flex: 0 0 auto;
+  background: #182330; color: #7dbbff; border: 1px solid #28415c;
+  border-radius: 6px; padding: 3px 6px; font-size: 11px; cursor: pointer;
+}
+.tab-call:hover { background: #213247; color: #fff; }
 
 /* Page tabs nested under their account's chat */
 .tab-group { display: flex; flex-direction: column; gap: 2px; }
@@ -216,7 +222,8 @@ body {
   border-bottom-left-radius: 4px;
 }
 .tab-row.page .tab-title { font-size: 12px; }
-.tab-row.page .tab-take { padding: 2px 5px; font-size: 10px; }
+.tab-row.page .tab-take,
+.tab-row.page .tab-call { padding: 2px 5px; font-size: 10px; }
 .tab-row.attention { border-left-color: #e0a030; }
 .tab-new {
   font-size: 9px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
@@ -270,6 +277,31 @@ body {
   font-size: 16px; line-height: 1; padding: 4px 8px; border-radius: 6px;
 }
 .strip-add:hover { color: #fff; background: #222; }
+.strip-call {
+  flex: 0 0 auto; align-self: center; margin-left: auto;
+  background: #182330; color: #7dbbff; border: 1px solid #28415c;
+  border-radius: 6px; padding: 3px 8px; font-size: 11px; cursor: pointer; white-space: nowrap;
+}
+.strip-call:hover { background: #213247; color: #fff; }
+
+/* Call Muse dialog */
+.call-box { display: flex; flex-direction: column; gap: 10px; width: 420px; }
+.call-head { font-size: 14px; font-weight: 600; color: #fff; }
+.call-target {
+  font-size: 12px; color: #999; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.call-accounts { display: flex; flex-wrap: wrap; gap: 6px; }
+.call-account {
+  background: #232323; color: #ccc; border: 1px solid #333;
+  border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer;
+}
+.call-account:hover { background: #2b2b2b; color: #fff; }
+.call-account.active {
+  background: rgba(79, 163, 255, 0.16); color: #7dbbff; border-color: #4fa3ff;
+}
+.call-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.call-submit { background: #1e334a; border-color: #355c85; color: #cce5ff; }
+.call-submit:hover { background: #274463; color: #fff; }
 
 /* Sleeping tabs, claims and the Agents panel. */
 .tab-row.asleep .tab-title,
