@@ -18,6 +18,7 @@ use tauri::{AppHandle, Emitter, Manager};
 /// A tab shows "Muse is working" this long after the last bridge action.
 const WORKING_FOR: Duration = Duration::from_secs(5);
 pub(crate) const TAKEOVER_ERROR: &str = "tab is in user takeover";
+pub(crate) const CLAIMED_ERROR: &str = "tab is claimed by the other Muse";
 const CHANGED_EVENT: &str = "tabs://changed";
 
 #[derive(Default)]
@@ -30,6 +31,10 @@ struct Tab {
     by_muse: bool,
     unseen: bool,
     attention: Option<String>,
+    /// A chat's title changed while nobody was looking at it.
+    unread: bool,
+    /// The agent (account id) that claimed this tab (agents.rs).
+    claimed_by: Option<String>,
 }
 
 #[derive(Default)]
@@ -67,10 +72,33 @@ pub(crate) struct TabStatus {
     unseen: bool,
     /// "Muse needs you" message, until the user opens the tab.
     attention: Option<String>,
+    /// A page tab sleeping to save memory; it wakes when used.
+    asleep: bool,
+    /// The chat changed while the user was not looking (tray dot).
+    unread: bool,
+    /// The agent (account id) that claimed the tab, if any.
+    claimed_by: Option<String>,
 }
 
-fn changed(app: &AppHandle) {
+pub(crate) fn changed(app: &AppHandle) {
     let _ = app.emit(CHANGED_EVENT, ());
+    super::tray::refresh(app, needs_user(app));
+}
+
+/// Something in a tab is waiting for the user: a new tab Muse opened, a
+/// "Muse needs you" request, or a chat that changed out of sight.
+pub(crate) fn needs_user(app: &AppHandle) -> bool {
+    with(app, |inner| {
+        inner
+            .tabs
+            .values()
+            .any(|t| t.unread || t.attention.is_some() || t.unseen)
+    })
+    .unwrap_or(false)
+}
+
+fn event(kind: &str, data: serde_json::Value) {
+    super::bridge::publish(kind, data);
 }
 
 fn with<T>(app: &AppHandle, f: impl FnOnce(&mut Inner) -> T) -> Option<T> {
@@ -82,23 +110,75 @@ fn with<T>(app: &AppHandle, f: impl FnOnce(&mut Inner) -> T) -> Option<T> {
 /// Called by the bridge before it acts on `id`: refuses while the user has
 /// the tab, otherwise records the action. Check and record happen under
 /// one lock, so a takeover cannot slip in between them.
-pub(crate) fn begin_action(app: &AppHandle, id: &str) -> Result<(), &'static str> {
-    let allowed = with(app, |inner| {
+pub(crate) fn begin_action(
+    app: &AppHandle,
+    id: &str,
+    agent: Option<&str>,
+) -> Result<(), &'static str> {
+    let verdict = with(app, |inner| {
         let tab = inner.tabs.entry(id.to_string()).or_default();
         if tab.takeover {
-            return false;
+            return Err(TAKEOVER_ERROR);
+        }
+        if tab.claimed_by.as_deref().is_some_and(|owner| Some(owner) != agent) {
+            return Err(CLAIMED_ERROR);
         }
         tab.last_action = Some(Instant::now());
         tab.last_used = tab.last_action;
         inner.muse_tab = Some(id.to_string());
-        true
+        Ok(())
     })
     .ok_or("could not read tab state")?;
-    if !allowed {
-        return Err(TAKEOVER_ERROR);
-    }
+    verdict?;
+    super::pages::touch(app, &[id.to_string()]);
     changed(app);
     Ok(())
+}
+
+/// Claim a tab for one agent, so the other Muse's actions on it get 409.
+/// Returns the current owner when someone else holds it.
+pub(crate) fn claim(app: &AppHandle, id: &str, agent: &str) -> Result<(), String> {
+    let result = with(app, |inner| {
+        let tab = inner.tabs.entry(id.to_string()).or_default();
+        match &tab.claimed_by {
+            Some(owner) if owner != agent => Err(owner.clone()),
+            _ => {
+                tab.claimed_by = Some(agent.to_string());
+                Ok(())
+            }
+        }
+    })
+    .ok_or_else(|| "could not read tab state".to_string())?;
+    if result.is_ok() {
+        event("claimed", serde_json::json!({"tab_id": id, "agent": agent}));
+        changed(app);
+    }
+    result.map_err(|owner| format!("tab {id} is claimed by {owner}"))
+}
+
+/// Release a claim. Only its owner can, unless `force` (the user).
+pub(crate) fn unclaim(app: &AppHandle, id: &str, agent: Option<&str>) -> Result<(), String> {
+    let ok = with(app, |inner| match inner.tabs.get_mut(id) {
+        Some(tab) if agent.is_none() || tab.claimed_by.as_deref() == agent => {
+            tab.claimed_by = None;
+            true
+        }
+        Some(tab) => tab.claimed_by.is_none(),
+        None => true,
+    })
+    .unwrap_or(false);
+    if !ok {
+        return Err(format!("tab {id} is claimed by another agent"));
+    }
+    event("released", serde_json::json!({"tab_id": id}));
+    changed(app);
+    Ok(())
+}
+
+/// A page tab went to sleep or woke up (pages.rs).
+pub(crate) fn slept(app: &AppHandle, id: &str, asleep: bool) {
+    event(if asleep { "tab_asleep" } else { "tab_woke" }, serde_json::json!({"tab_id": id}));
+    changed(app);
 }
 
 /// Called by the bridge after an action on `id` succeeded, so a slow
@@ -122,12 +202,16 @@ pub(crate) fn may_open(app: &AppHandle) -> Result<(), &'static str> {
 }
 
 /// A new page tab: `unseen` marks one opened in the background.
-pub(crate) fn page_opened(app: &AppHandle, id: &str, by_muse: bool, unseen: bool) {
+pub(crate) fn page_opened(app: &AppHandle, id: &str, account: &str, by_muse: bool, unseen: bool) {
     with(app, |inner| {
         let tab = inner.tabs.entry(id.to_string()).or_default();
         tab.by_muse = by_muse;
         tab.unseen = unseen;
     });
+    event(
+        "tab_opened",
+        serde_json::json!({"tab_id": id, "account_id": account, "by_muse": by_muse}),
+    );
     changed(app);
 }
 
@@ -137,9 +221,24 @@ pub(crate) fn seen(app: &AppHandle, id: &str) {
         if let Some(tab) = inner.tabs.get_mut(id) {
             tab.unseen = false;
             tab.attention = None;
+            tab.unread = false;
         }
     });
     changed(app);
+}
+
+/// The window came to the front: whatever is on screen has been seen.
+pub(crate) fn seen_on_screen(app: &AppHandle) {
+    let visible: Vec<String> = app
+        .state::<super::AppState>()
+        .visible_ids
+        .lock()
+        .map(|v| v.clone())
+        .unwrap_or_default();
+    for account in visible {
+        let tab = super::pages::shown_tab(app, &account);
+        seen(app, &tab);
+    }
 }
 
 pub(crate) fn forget(app: &AppHandle, id: &str) {
@@ -149,14 +248,16 @@ pub(crate) fn forget(app: &AppHandle, id: &str) {
             inner.muse_tab = None;
         }
     });
+    event("tab_closed", serde_json::json!({"tab_id": id}));
     changed(app);
 }
 
 /// Muse asks the user to look at a tab.
 pub(crate) fn request_attention(app: &AppHandle, id: &str, message: String) {
     with(app, |inner| {
-        inner.tabs.entry(id.to_string()).or_default().attention = Some(message);
+        inner.tabs.entry(id.to_string()).or_default().attention = Some(message.clone());
     });
+    event("attention", serde_json::json!({"tab_id": id, "message": message}));
     changed(app);
 }
 
@@ -202,13 +303,48 @@ pub(crate) fn takeover_ids(app: &AppHandle) -> Vec<String> {
 pub(crate) fn title_changed(app: &AppHandle, label: &str, title: String) {
     // Labels are "muse-<tab id>" (lib.rs webview_label).
     let Some(id) = label.strip_prefix("muse-") else { return };
-    with(app, |inner| {
-        inner.tabs.entry(id.to_string()).or_default().title = Some(title);
-    });
+    // A chat whose title changes while it's out of sight (or the window is
+    // in the background) has something new: that lights the tray dot.
+    let chat = !super::pages::is_page_id(id);
+    let out_of_sight = chat && {
+        let visible = app
+            .state::<super::AppState>()
+            .visible_ids
+            .lock()
+            .map(|v| v.contains(&id.to_string()))
+            .unwrap_or(false);
+        let focused = app
+            .get_window("main")
+            .and_then(|w| w.is_focused().ok())
+            .unwrap_or(false);
+        !visible || !focused || super::pages::shown_tab(app, id) != id
+    };
+    let newly_unread = with(app, |inner| {
+        let tab = inner.tabs.entry(id.to_string()).or_default();
+        let had_title = tab.title.is_some();
+        let different = tab.title.as_deref() != Some(title.as_str());
+        tab.title = Some(title.clone());
+        let unread = had_title && different && out_of_sight && !tab.unread;
+        if unread {
+            tab.unread = true;
+        }
+        unread
+    })
+    .unwrap_or(false);
+    event("tab_title", serde_json::json!({"tab_id": id, "title": title}));
+    if newly_unread {
+        event("unread", serde_json::json!({"tab_id": id}));
+    }
     changed(app);
 }
 
-pub(crate) fn page_loaded(app: &AppHandle) {
+pub(crate) fn page_loaded(app: &AppHandle, label: &str, url: &str) {
+    if let Some(id) = label.strip_prefix("muse-") {
+        event("tab_loaded", serde_json::json!({"tab_id": id, "url": url}));
+        if super::pages::is_page_id(id) {
+            super::pages::save(app);
+        }
+    }
     changed(app);
 }
 
@@ -234,13 +370,20 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
         }
     }
     // Read URLs before taking the tabs lock (no lock is held across calls).
+    let asleep: Vec<Option<String>> = list
+        .iter()
+        .map(|(id, ..)| pages.iter().find(|p| p.id == *id).and_then(|p| p.asleep.clone()))
+        .collect();
     let urls: Vec<String> = list
         .iter()
-        .map(|(id, ..)| {
-            super::webview_for(&app, id)
-                .and_then(|wv| wv.url().map_err(|e| e.to_string()))
-                .map(|u| u.to_string())
-                .unwrap_or_default()
+        .zip(&asleep)
+        .map(|((id, ..), sleeping)| {
+            sleeping.clone().unwrap_or_else(|| {
+                super::webview_for(&app, id)
+                    .and_then(|wv| wv.url().map_err(|e| e.to_string()))
+                    .map(|u| u.to_string())
+                    .unwrap_or_default()
+            })
         })
         .collect();
     let now = Instant::now();
@@ -252,7 +395,8 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
         }
         list.iter()
             .zip(urls)
-            .map(|((id, account, kind, shown), url)| {
+            .zip(asleep)
+            .map(|(((id, account, kind, shown), url), sleeping)| {
                 let tab = inner.tabs.get(id);
                 let left = tab
                     .and_then(|t| t.last_action)
@@ -274,6 +418,9 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
                     by_muse: tab.is_some_and(|t| t.by_muse),
                     unseen: tab.is_some_and(|t| t.unseen),
                     attention: tab.and_then(|t| t.attention.clone()),
+                    asleep: sleeping.is_some(),
+                    unread: tab.is_some_and(|t| t.unread),
+                    claimed_by: tab.and_then(|t| t.claimed_by.clone()),
                 }
             })
             .collect()
@@ -293,6 +440,9 @@ fn set_takeover(app: &AppHandle, ids: &[String], on: bool) {
             }
         }
     });
+    for id in ids {
+        event(if on { "takeover" } else { "handed_back" }, serde_json::json!({"tab_id": id}));
+    }
     changed(app);
 }
 

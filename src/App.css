@@ -246,3 +246,21 @@ body {
   font-size: 14px; line-height: 1; padding: 1px 4px; border-radius: 4px;
 }
 .strip-close:hover { color: #fff; background: #333; }
+
+/* Sleeping tabs, claims and the Agents panel. */
+.tab-row.asleep .tab-title,
+.strip-tab.asleep .strip-label { opacity: 0.55; }
+.tab-status.asleep .tab-dot { background: #6b7280; }
+.tab-status.unread .tab-dot { background: #e5484d; }
+.tab-status.claimed .tab-dot { background: #a78bfa; }
+.agent-inbox { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; padding: 4px 0; color: #fbbf24; }
+.plugin-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 3px 0; font-size: 12px; }
+.plugin-name { display: flex; flex-direction: column; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.plugin-kind { font-size: 10px; opacity: 0.6; }
+.plugin-toggles { display: flex; gap: 6px; flex-shrink: 0; }
+.plugin-toggles label { display: flex; align-items: center; gap: 2px; font-size: 11px; }
+.error-note { color: #f87171; }
+.note-row { display: flex; flex-direction: column; padding: 4px 0; border-top: 1px solid rgba(255,255,255,0.06); font-size: 11px; }
+.note-key { font-weight: 600; }
+.note-meta { opacity: 0.55; font-size: 10px; }
+.note-value { opacity: 0.8; white-space: pre-wrap; word-break: break-word; }

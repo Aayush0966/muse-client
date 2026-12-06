@@ -1,8 +1,9 @@
 // Opt-in, authenticated localhost bridge for Muse webview actions (BRIDGE.md).
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -13,6 +14,28 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const EVAL_TIMEOUT: Duration = Duration::from_secs(5);
 const PAGE_JS: &str = include_str!("bridge.js");
+/// Requests served at once (each on its own thread), so a long /wait no
+/// longer holds up the other agent.
+const MAX_CONNECTIONS: usize = 16;
+/// Open /events streams at once.
+const MAX_SUBSCRIBERS: usize = 8;
+const EVENT_PING: Duration = Duration::from_secs(15);
+
+static CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+static EVENT_ID: AtomicU64 = AtomicU64::new(0);
+static SUBSCRIBERS: Mutex<Vec<mpsc::SyncSender<String>>> = Mutex::new(Vec::new());
+
+/// Send an event to every /events stream. Never blocks: a stream that has
+/// fallen 256 events behind, or closed, is dropped.
+pub(crate) fn publish(kind: &str, data: Value) {
+    let Ok(mut subs) = SUBSCRIBERS.lock() else { return };
+    if subs.is_empty() {
+        return;
+    }
+    let id = EVENT_ID.fetch_add(1, Ordering::Relaxed) + 1;
+    let frame = format!("id: {id}\nevent: {kind}\ndata: {data}\n\n");
+    subs.retain(|tx| tx.try_send(frame.clone()).is_ok());
+}
 
 /// "listening on 127.0.0.1:8899" or "off: <reason>", set once at startup.
 static STATUS: OnceLock<String> = OnceLock::new();
@@ -56,8 +79,25 @@ pub(crate) fn start(app: AppHandle) {
         .name("muse-bridge".into())
         .spawn(move || {
             for stream in listener.incoming() {
-                if let Ok(stream) = stream {
-                    let _ = serve(&app, stream, &token, port);
+                let Ok(mut stream) = stream else { continue };
+                if CONNECTIONS.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+                    let _ = respond(
+                        &mut stream,
+                        503,
+                        &json!({"ok": false, "error": "bridge is busy; retry"}),
+                    );
+                    continue;
+                }
+                let (app, token) = (app.clone(), token.clone());
+                let spawned = std::thread::Builder::new()
+                    .name("muse-bridge-conn".into())
+                    .spawn(move || {
+                        let _ = serve(&app, stream, &token, port);
+                        CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+                    });
+                if spawned.is_err() {
+                    CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
                 }
             }
         });
@@ -162,7 +202,8 @@ fn reject_browser(req: &Request, port: u16) -> Result<(), String> {
         return Err(format!("Host must be 127.0.0.1:{port}"));
     }
     let ctype = req.header("content-type").unwrap_or("");
-    if !ctype.to_ascii_lowercase().starts_with("application/json") {
+    let stream = req.method == "GET" && req.path == "/events";
+    if !stream && !ctype.to_ascii_lowercase().starts_with("application/json") {
         return Err("Content-Type: application/json is required".into());
     }
     Ok(())
@@ -177,6 +218,7 @@ fn respond(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let body = body.to_string();
@@ -195,6 +237,44 @@ fn token_matches(value: &str, expected: &str) -> bool {
     value.bytes().zip(expected.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
+/// GET /events: a Server-Sent Events stream of what happens in the app
+/// (tabs opening, loading, titles, takeovers, handoffs, notes...), so agents
+/// wait for changes instead of polling /list_tabs.
+fn stream_events(app: &AppHandle, mut stream: TcpStream) -> std::io::Result<()> {
+    let (tx, rx) = mpsc::sync_channel::<String>(256);
+    {
+        let mut subs = SUBSCRIBERS.lock().map_err(|_| std::io::Error::other("lock"))?;
+        if subs.len() >= MAX_SUBSCRIBERS {
+            drop(subs);
+            return respond(&mut stream, 503, &json!({"ok": false, "error": "too many event streams"}));
+        }
+        subs.push(tx);
+    }
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
+    )?;
+    // Start with where things stand, so a client never has to poll.
+    let tabs = tauri::async_runtime::block_on(super::tabs::get_tabs_status(app.clone()))
+        .map(|t| json!(t))
+        .unwrap_or(json!([]));
+    write!(
+        stream,
+        "event: hello\ndata: {}\n\n",
+        json!({"tabs": tabs, "account_ids": known_ids(app), "visible_ids": visible_ids(app)})
+    )?;
+    stream.flush()?;
+    loop {
+        match rx.recv_timeout(EVENT_PING) {
+            Ok(frame) => stream.write_all(frame.as_bytes())?,
+            Err(mpsc::RecvTimeoutError::Timeout) => stream.write_all(b": ping\n\n")?,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+        stream.flush()?;
+    }
+}
+
 fn serve(app: &AppHandle, mut stream: TcpStream, token: &str, port: u16) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -210,6 +290,8 @@ fn serve(app: &AppHandle, mut stream: TcpStream, token: &str, port: u16) -> std:
                 .is_some_and(|value| token_matches(value, token))
             {
                 fail(403, "bridge authentication required".into())
+            } else if req.method == "GET" && req.path == "/events" {
+                return stream_events(app, stream);
             } else if req.method != "POST" {
                 fail(405, "use POST".into())
             } else {
@@ -226,6 +308,7 @@ fn serve(app: &AppHandle, mut stream: TcpStream, token: &str, port: u16) -> std:
                         Err(Error::NotFound(m)) => fail(404, m),
                         Err(Error::Bad(m)) => fail(400, m),
                         Err(Error::Takeover) => fail(409, super::tabs::TAKEOVER_ERROR.into()),
+                        Err(Error::Conflict(m)) => fail(409, m),
                     },
                 }
             }
@@ -241,6 +324,8 @@ enum Error {
     Bad(String),
     /// The user has taken the tab over in the sidebar (tabs.rs).
     Takeover,
+    /// Another agent claimed the tab, or a similar clash.
+    Conflict(String),
 }
 
 impl From<String> for Error {
@@ -326,8 +411,15 @@ fn target_tab(app: &AppHandle, args: &Value) -> Result<(String, String), Error> 
 fn takeover_error(e: &'static str) -> Error {
     match e {
         super::tabs::TAKEOVER_ERROR => Error::Takeover,
+        super::tabs::CLAIMED_ERROR => Error::Conflict(e.into()),
         other => Error::Bad(other.into()),
     }
+}
+
+/// The calling agent: the account id of the Muse making the request, so
+/// claims and plugin toggles apply to it. Optional.
+fn agent_of(args: &Value) -> Option<String> {
+    opt_str(args, "agent").map(super::sanitize_id)
 }
 
 /// /navigate and /open_tab: open `url` in a NEW page tab of the target
@@ -353,7 +445,7 @@ fn open_below(app: &AppHandle, account: &str, url: url::Url) -> Result<Value, Er
     let show = !super::tabs::in_takeover(app, &below);
     let tab = super::pages::open(app, account, url.clone(), true, show, Some(&below))?;
     // Muse is here now: the marker moves to the new tab.
-    super::tabs::begin_action(app, &tab).map_err(takeover_error)?;
+    super::tabs::begin_action(app, &tab, None).map_err(takeover_error)?;
     super::tabs::finish_action(app, &tab);
     Ok(json!({
         "tab_id": tab,
@@ -369,6 +461,8 @@ fn open_below(app: &AppHandle, account: &str, url: url::Url) -> Result<Value, Er
 /// and return the object it produces. Only fixed operations exist; no
 /// caller-supplied script is ever evaluated.
 fn page(app: &AppHandle, id: &str, data: Value) -> Result<Value, Error> {
+    // An account not opened yet, or a sleeping tab, comes to life first.
+    super::ensure_tab(app, id).map_err(Error::NotFound)?;
     let wv = super::webview_for(app, id).map_err(Error::NotFound)?;
     let (tx, rx) = mpsc::sync_channel(1);
     wv.eval_with_callback(format!("({PAGE_JS})({data})"), move |raw| {
@@ -399,7 +493,7 @@ fn block<T>(f: impl std::future::Future<Output = Result<T, String>>) -> Result<T
 /// that tab over, and they light the tab's "Muse is working" indicator.
 /// (/navigate is not one: it always opens a new tab, see open_new_tab.)
 const TAB_ACTIONS: &[&str] = &[
-    "back", "forward", "reload", "read_tab", "click", "type", "scroll", "wait",
+    "back", "forward", "reload", "read_tab", "click", "type", "scroll", "wait", "screenshot",
 ];
 
 fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error> {
@@ -413,7 +507,7 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error>
         // Resolve the tab once and act on exactly that id, so the takeover
         // check cannot pass for one tab while the action lands on another.
         let (tab, account) = target_tab(app, args)?;
-        super::tabs::begin_action(app, &tab).map_err(takeover_error)?;
+        super::tabs::begin_action(app, &tab, agent_of(args).as_deref()).map_err(takeover_error)?;
         let result = act_on_tab(app, action, args, &tab, &account);
         if result.is_ok() {
             super::tabs::finish_action(app, &tab);
@@ -441,20 +535,17 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error>
             let message: String = str_arg(args, "message")?.chars().take(300).collect();
             let (tab, account) = target_tab(app, args)?;
             super::tabs::request_attention(app, &tab, message.clone());
-            // Desktop notification, best effort and off the bridge thread.
-            std::thread::spawn(move || {
-                let _ = std::process::Command::new("notify-send")
-                    .args(["--app-name=Muse", "Muse needs you", &message])
-                    .status();
-            });
+            // Desktop notification on any OS, best effort.
+            let _ = super::notify_user(app, "Muse needs you", &message);
             Ok(json!({"tab_id": tab, "account_id": account}))
         }
         "get_active_tab" => {
             let id = active_id(app).ok_or_else(|| Error::NotFound("no active account".into()))?;
-            let wv = super::webview_for(app, &id).map_err(Error::NotFound)?;
-            let url = wv.url().map(|u| u.to_string()).unwrap_or_default();
-            let title = page(app, &id, json!({"op": "info"}))
-                .ok()
+            // An account that was never opened has no page yet; don't load it just to look.
+            let wv = super::webview_for(app, &id).ok();
+            let url = wv.as_ref().and_then(|wv| wv.url().ok()).map(|u| u.to_string()).unwrap_or_default();
+            let title = wv
+                .and_then(|_| page(app, &id, json!({"op": "info"})).ok())
                 .and_then(|v| v["title"].as_str().map(String::from));
             Ok(json!({
                 "account_id": id,
@@ -495,7 +586,225 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error>
             let _ = app.emit("bridge://visible-accounts", &ids);
             Ok(json!({"visible_ids": visible_ids(app)}))
         }
+        _ => agent_action(app, action, args),
+    }
+}
+
+/// Endpoints for two agents working side by side (agents.rs).
+fn agent_action(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error> {
+    let agent = agent_of(args);
+    let account_arg = |key: &str| -> Result<String, Error> {
+        let id = super::sanitize_id(str_arg(args, key)?);
+        if known_ids(app).contains(&id) {
+            Ok(id)
+        } else {
+            Err(Error::NotFound(format!("account {id} does not exist")))
+        }
+    };
+    match action {
+        "accounts" => {
+            let visible = visible_ids(app);
+            let active = active_id(app);
+            let accounts: Vec<Value> = known_ids(app)
+                .into_iter()
+                .map(|id| {
+                    json!({
+                        "account_id": id,
+                        "label": super::account_label(app, &id),
+                        "loaded": super::webview_for(app, &id).is_ok(),
+                        "visible": visible.contains(&id),
+                        "active": active.as_deref() == Some(id.as_str()),
+                    })
+                })
+                .collect();
+            Ok(json!({"accounts": accounts}))
+        }
+        "handoff" => {
+            let to = account_arg("to_account_id")?;
+            let message = str_arg(args, "message")?;
+            let item = super::agents::handoff(app, agent.as_deref(), &to, message)?;
+            let mut delivered = false;
+            if opt_str(args, "deliver") == Some("chat") {
+                if super::tabs::in_takeover(app, &to) {
+                    return Err(Error::Takeover);
+                }
+                let from = agent
+                    .as_deref()
+                    .map(|a| super::account_label(app, a))
+                    .unwrap_or_else(|| "the other Muse".into());
+                let text = format!("[Handoff from {from}] {message}");
+                page(app, &to, json!({"op": "compose", "text": text, "submit": true}))?;
+                delivered = true;
+            }
+            Ok(json!({"id": item.id, "to_account_id": to, "delivered_to_chat": delivered}))
+        }
+        "inbox" => {
+            let account = match opt_str(args, "account_id") {
+                Some(_) => account_arg("account_id")?,
+                None => agent.clone().ok_or_else(|| Error::Bad("give \"account_id\" or \"agent\"".into()))?,
+            };
+            let take = args.get("take").and_then(Value::as_bool).unwrap_or(false);
+            Ok(json!({"account_id": account, "messages": super::agents::inbox(app, &account, take)?}))
+        }
+        "notes" => Ok(json!({"notes": super::agents::notes(app)?})),
+        "note_get" => {
+            let key = str_arg(args, "key")?;
+            let notes = super::agents::notes(app)?;
+            let note = notes.get(key).ok_or_else(|| Error::NotFound(format!("no note {key}")))?;
+            Ok(json!({"key": key, "value": note.value, "by": note.by, "at": note.at}))
+        }
+        "note_set" => {
+            let key = str_arg(args, "key")?;
+            super::agents::note_set(app, key, str_arg(args, "value")?, agent.as_deref())?;
+            Ok(json!({"key": key, "saved": true}))
+        }
+        "note_delete" => {
+            let key = str_arg(args, "key")?;
+            Ok(json!({"key": key, "deleted": super::agents::note_delete(app, key)?}))
+        }
+        "claim" | "release_claim" => {
+            let tab = super::sanitize_id(str_arg(args, "tab_id")?);
+            super::pages::account_of(app, &tab).ok_or_else(|| Error::NotFound(format!("no tab {tab}")))?;
+            let agent = agent.ok_or_else(|| Error::Bad("give \"agent\": your account id".into()))?;
+            if action == "claim" {
+                super::tabs::claim(app, &tab, &agent).map_err(Error::Conflict)?;
+            } else {
+                super::tabs::unclaim(app, &tab, Some(&agent)).map_err(Error::Conflict)?;
+            }
+            Ok(json!({"tab_id": tab, "agent": agent, "claimed": action == "claim"}))
+        }
+        "plugins" => {
+            let (list, errors) = super::agents::plugins(app);
+            let plugins: Vec<Value> = list
+                .iter()
+                .map(|p| {
+                    json!({
+                        "name": p.name,
+                        "description": p.description,
+                        "params": p.params,
+                        "kind": if p.command.is_some() { "command" } else { "steps" },
+                        "enabled": super::agents::plugin_enabled(app, agent.as_deref(), &p.name),
+                    })
+                })
+                .collect();
+            Ok(json!({"plugins": plugins, "errors": errors}))
+        }
+        "run_plugin" => {
+            let name = str_arg(args, "name")?;
+            let plugin = super::agents::find_plugin(app, name).map_err(Error::NotFound)?;
+            if !super::agents::plugin_enabled(app, agent.as_deref(), name) {
+                return Err(Error::Bad(format!("plugin {name} is turned off for this account")));
+            }
+            let params = args.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
+            super::agents::check_params(&plugin, &params)?;
+            publish("plugin", json!({"name": name, "agent": agent}));
+            if let Some(spec) = &plugin.command {
+                let output = super::agents::run_command_plugin(spec, &params)?;
+                return Ok(json!({"name": name, "output": output}));
+            }
+            // A macro: each step is a bridge call. The tab a step lands in
+            // carries on to the next step unless that step names its own.
+            let mut results = Vec::new();
+            let mut tab: Option<String> = opt_str(args, "tab_id").map(String::from);
+            for (i, step) in plugin.steps.iter().enumerate() {
+                if matches!(step.call.as_str(), "run_plugin" | "handoff" | "note_delete") {
+                    return Err(Error::Bad(format!("step {i}: /{} is not allowed in a plugin", step.call)));
+                }
+                let mut call_args = super::agents::fill(&step.args, &params);
+                if !call_args.is_object() {
+                    call_args = json!({});
+                }
+                // (For /navigate, a tab_id only names the account, so an explicit
+                // account_id wins.)
+                let opens = matches!(step.call.as_str(), "navigate" | "open_tab");
+                if let (Some(t), None) = (&tab, call_args.get("tab_id")) {
+                    if !opens || call_args.get("account_id").is_none() {
+                        call_args["tab_id"] = json!(t);
+                    }
+                }
+                if let Some(a) = &agent {
+                    call_args["agent"] = json!(a);
+                }
+                let result = dispatch(app, &step.call, &call_args).map_err(|e| match e {
+                    Error::Bad(m) => Error::Bad(format!("step {i} (/{}): {m}", step.call)),
+                    other => other,
+                })?;
+                if let Some(t) = result.get("tab_id").and_then(Value::as_str) {
+                    tab = Some(t.to_string());
+                }
+                results.push(json!({"call": step.call, "result": result}));
+            }
+            Ok(json!({"name": name, "steps": results, "tab_id": tab}))
+        }
+        "skills" => Ok(json!({"skills": super::agents::skills_for(app, agent.as_deref())?})),
+        "skill" => {
+            let name = str_arg(args, "name")?;
+            Ok(json!({"name": name, "content": super::agents::skill_text(app, name).map_err(Error::NotFound)?}))
+        }
         _ => Err(Error::NotFound(format!("unknown endpoint /{action}"))),
+    }
+}
+
+/// The visible part of a tab as PNG, from WebKitGTK's snapshot API.
+#[cfg(target_os = "linux")]
+fn snapshot(wv: &tauri::Webview) -> Result<Vec<u8>, Error> {
+    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
+    wv.with_webview(move |platform| {
+        use webkit2gtk::{SnapshotOptions, SnapshotRegion, WebViewExt};
+        let tx2 = tx.clone();
+        platform.inner().snapshot(
+            SnapshotRegion::Visible,
+            SnapshotOptions::NONE,
+            None::<&webkit2gtk::gio::Cancellable>,
+            move |result| {
+                let png = result.map_err(|e| e.to_string()).and_then(|surface| {
+                    let image = cairo::ImageSurface::try_from(surface)
+                        .map_err(|_| "snapshot is not an image".to_string())?;
+                    let mut out = Vec::new();
+                    image.write_to_png(&mut out).map_err(|e| e.to_string())?;
+                    Ok(out)
+                });
+                let _ = tx2.try_send(png);
+            },
+        );
+    })
+    .map_err(|e| Error::Bad(format!("screenshot failed: {e}")))?;
+    rx.recv_timeout(Duration::from_secs(10))
+        .map_err(|_| Error::Bad("screenshot timed out (is the tab still loading?)".into()))?
+        .map_err(|e| Error::Bad(format!("screenshot failed: {e}")))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn snapshot(_wv: &tauri::Webview) -> Result<Vec<u8>, Error> {
+    Err(Error::Bad("screenshots are only supported on Linux for now".into()))
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(super::base64(b""), "");
+        assert_eq!(super::base64(b"f"), "Zg==");
+        assert_eq!(super::base64(b"fo"), "Zm8=");
+        assert_eq!(super::base64(b"foo"), "Zm9v");
+        assert_eq!(super::base64(b"foobar"), "Zm9vYmFy");
     }
 }
 
@@ -507,6 +816,8 @@ fn act_on_tab(
     account: &str,
 ) -> Result<Value, Error> {
     let a = app.clone();
+    // A sleeping tab, or an account never opened, comes to life first.
+    super::ensure_tab(app, target).map_err(Error::NotFound)?;
     // A chat tab: the user's conversation, which the bridge never moves off.
     let chat = !super::pages::is_page_id(target);
     match action {
@@ -613,6 +924,13 @@ fn act_on_tab(
                 json!({"op": "scroll", "pixels": pixels, "up": direction == "up", "to": to}),
             )?;
             Ok(v)
+        }
+        "screenshot" => {
+            let id = target.to_string();
+            super::ensure_tab(app, &id).map_err(Error::NotFound)?;
+            let wv = super::webview_for(app, &id).map_err(Error::NotFound)?;
+            let png = snapshot(&wv)?;
+            Ok(json!({"format": "png", "bytes": png.len(), "base64": base64(&png)}))
         }
         _ => Err(Error::NotFound(format!("unknown endpoint /{action}"))),
     }
