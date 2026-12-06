@@ -13,14 +13,15 @@ can drive the Muse webviews with `curl`.
   Treat the token as access to your Muse webviews, including signed-in pages.
   Keep it private and do not publish or forward the port.
 - **Scope:** shell, file access and OS notifications are not exposed through HTTP.
-- **Cost:** one thread blocked in `accept()`, so no CPU when idle. It adds no
-  dependencies and does no polling. Requests are handled one at a time.
+- **Cost:** one thread blocked in `accept()`, so no CPU when idle. Each
+  request runs on its own short-lived thread (at most 16 at once; more get
+  503), so one agent's long `/wait` doesn't hold up the other.
 
 ## Request rules
 
 Every request must send an Authorization: Bearer header containing the bridge token, and must:
 
-- be `POST`,
+- be `POST` (the one exception is `GET /events`, see [Event stream](#event-stream)),
 - send `Content-Type: application/json`,
 - send `Host: 127.0.0.1:8899` or `localhost:8899` (curl does this already),
 - **not** send `Origin` or any `Sec-Fetch-*` header.
@@ -46,8 +47,9 @@ HTTP status codes:
 | 403 | Rejected by the rules above |
 | 404 | Unknown endpoint, unknown account, or no active account |
 | 405 | Method other than POST |
-| 409 | The tab is in user takeover (see [User takeover](#user-takeover)) |
+| 409 | The tab is in user takeover (see [User takeover](#user-takeover)), or claimed by the other agent |
 | 413 | Body too large |
+| 503 | Too many requests or event streams at once; retry |
 
 ## Tabs
 
@@ -108,6 +110,10 @@ field. Every response is wrapped as `{"ok":true,"result":...}`.
 | `/scroll` | `{"direction"?: "down"\|"up"\|"top"\|"bottom", "pixels"?: 600, "tab_id"?, "account_id"?}` | `{"tab_id", "account_id", "scroll_y", "scroll_height"}` |
 | `/back`, `/forward`, `/reload` | `{"tab_id"?, "account_id"?}`; page tabs only (400 on a chat tab) | `{"tab_id", "account_id"}` |
 | `/set_visible_accounts` | `{"ids": ["<id>"]}` for single view, or `{"ids": ["<id>", "<id>"]}` for split view | `{"visible_ids": [...]}` |
+| `/screenshot` | `{"tab_id"?, "account_id"?}` | `{"tab_id", "account_id", "format": "png", "bytes", "base64"}`: the tab's visible area. Linux only for now. |
+
+Every tab endpoint also accepts `"agent": "<your account id>"`; see
+[Two agents](#two-agents).
 
 ### Endpoint details
 
@@ -145,6 +151,120 @@ field. Every response is wrapped as `{"ok":true,"result":...}`.
   split toggle). In split view the shell always places the next account in the
   list beside the active one. If you ask for a different second account, the
   shell may replace it.
+## Memory: loading and sleeping
+
+- An account's chat webview is created the first time it is shown or the
+  bridge acts in it. `/accounts` says which are `loaded`.
+- A page tab that is hidden and unused for 10 minutes **sleeps**: its webview
+  is closed and only its URL is kept (`"asleep": true` in `/list_tabs`). Any
+  action on it, or showing it, wakes it at the same URL first, so you can
+  ignore sleep entirely; a woken page has reloaded, so `/wait` before reading.
+- Page tabs are saved and come back (asleep) after a restart.
+
+## Event stream
+
+`GET /events` (same token, no body) is a Server-Sent Events stream. Use it
+instead of calling `/list_tabs` in a loop:
+
+```sh
+curl -sN http://127.0.0.1:8899/events -H "Authorization: Bearer $MUSE_CLIENT_BRIDGE_TOKEN"
+```
+
+The first event is `hello` with `{"tabs", "account_ids", "visible_ids"}`.
+After that, each event has an `id`, a name and JSON `data`:
+
+| Event | `data` |
+|-------|--------|
+| `tab_opened` | `{"tab_id", "account_id", "by_muse"}` |
+| `tab_closed` | `{"tab_id"}` |
+| `tab_loaded` | `{"tab_id", "url"}`: a page finished loading |
+| `tab_title` | `{"tab_id", "title"}` |
+| `tab_asleep`, `tab_woke` | `{"tab_id"}` |
+| `unread` | `{"tab_id"}`: a chat changed while out of sight |
+| `attention` | `{"tab_id", "message"}` |
+| `takeover`, `handed_back` | `{"tab_id"}`: the user took a tab over, or pressed Done |
+| `claimed`, `released` | `{"tab_id", "agent"?}` |
+| `handoff` | `{"id", "from", "to", "preview"}` |
+| `note` | `{"key", "by"?, "deleted"?}` |
+| `plugin` | `{"name", "agent"}` |
+
+A `: ping` comment every 15 seconds keeps the connection alive. At most 8
+streams are open at once. A stream that falls 256 events behind is closed;
+reconnect and read `hello` again.
+
+## Two agents
+
+Each Muse account can run its own agent. They share this bridge, so these
+endpoints help them cooperate instead of colliding. Identify yourself with
+`"agent": "<your account id>"` (from `/accounts`).
+
+| Path | Request | `result` |
+|------|---------|----------|
+| `/accounts` | `{}` | `{"accounts": [{"account_id", "label", "loaded", "visible", "active"}]}` |
+| `/handoff` | `{"to_account_id", "message", "agent"?, "deliver"?: "inbox"\|"chat"}` | `{"id", "to_account_id", "delivered_to_chat"}` |
+| `/inbox` | `{"agent"}` or `{"account_id"}`, `"take"?: false` | `{"account_id", "messages": [{"id", "from", "to", "message", "at"}]}` |
+| `/notes` | `{}` | `{"notes": {"<key>": {"value", "by", "at"}}}` |
+| `/note_get` | `{"key"}` | `{"key", "value", "by", "at"}` |
+| `/note_set` | `{"key", "value", "agent"?}` (key up to 100 chars, value up to 64 KiB, 500 notes) | `{"key", "saved": true}` |
+| `/note_delete` | `{"key"}` | `{"key", "deleted"}` |
+| `/claim` | `{"tab_id", "agent"}` | `{"tab_id", "agent", "claimed": true}`; 409 if the other agent holds it |
+| `/release_claim` | `{"tab_id", "agent"}` | `{"tab_id", "agent", "claimed": false}` |
+| `/plugins` | `{"agent"?}` | `{"plugins": [{"name", "description", "params", "kind", "enabled"}], "errors"}` |
+| `/run_plugin` | `{"name", "params"?: {}, "agent"?, "tab_id"?}` | steps: `{"name", "steps": [{"call", "result"}], "tab_id"}`; command: `{"name", "output"}` |
+| `/skills` | `{"agent"?}` | `{"skills": [{"name", "enabled", "content"}]}`: `content` is the skill's Markdown when enabled for you |
+| `/skill` | `{"name"}` | `{"name", "content"}` |
+
+- **Handoff:** the message goes into the other account's inbox and a
+  `handoff` event fires, so an agent watching `/events` picks it up at once.
+  With `"deliver": "chat"` it is also typed into the other account's Muse
+  chat as "[Handoff from <label>] …" and sent (409 if the user has taken
+  that chat over).
+- **Claims:** while a tab is claimed, tab actions from any other agent (or
+  with no `agent`) get 409 `tab is claimed by the other Muse`. Claims live in
+  memory and clear on restart. The sidebar shows who holds each tab.
+- **Notes:** a shared notepad that survives restarts (`agents.json` in the
+  app data folder). The sidebar's Agents panel lists them.
+
+### Plugins
+
+A plugin is a JSON file in the plugins folder (sidebar → Agents → Plugins
+folder). Two kinds:
+
+```json
+{"name": "research-page", "description": "Open, wait, read.",
+ "params": {"url": "The page to read"},
+ "steps": [
+   {"call": "navigate", "args": {"url": "{{url}}"}},
+   {"call": "wait", "args": {"timeout_ms": 15000}},
+   {"call": "read_tab", "args": {"max_chars": 12000, "links": true}}
+ ]}
+```
+
+```json
+{"name": "git-status", "description": "git status of a repo",
+ "params": {"repo": "Path to the repository"},
+ "command": {"program": "git", "args": ["-C", "{{repo}}", "status", "--short"], "timeout_secs": 20}}
+```
+
+- **Steps** are bridge calls run in order with `{{param}}` filled in. The tab
+  a step lands in carries on to the next step. `/run_plugin`, `/handoff`
+  and `/note_delete` are not allowed inside a plugin; at most 30 steps.
+- **Command** plugins run exactly the program written in the file, with the
+  arguments filled in (no shell). This is the only way the bridge runs a
+  program: an agent can't run anything you didn't put in a plugin file.
+  They stop after `timeout_secs` (default 60) and output is cut at 1 MiB.
+- Every param listed in `params` is required. Each plugin can be turned off
+  per account in the sidebar; `/run_plugin` with that account as `agent`
+  is then refused.
+- Two examples are created the first time Muse starts.
+
+### Skills
+
+A skill is a Markdown file in the skills folder (`pair-work.md` is created as
+an example). The sidebar's per-account skill toggles decide which ones each
+agent gets: `/skills` with `"agent"` returns every skill, with `content`
+for the ones that account uses.
+
 ## User takeover
 
 The sidebar's **Tabs** panel shows each account's chat and page tabs, which one Muse used
@@ -186,6 +306,13 @@ curl -s http://127.0.0.1:8899/navigate \
   -H 'Content-Type: application/json' \
   -d '{"url":"https://example.com"}'
 # {"ok":true,"result":{"tab_id":"page-1","account_id":"…","url":"https://example.com/","opened":true,"below_tab_id":"…","shown":true}}
+
+# Watch what happens instead of polling (Ctrl+C to stop)
+curl -sN http://127.0.0.1:8899/events -H "Authorization: Bearer $MUSE_CLIENT_BRIDGE_TOKEN"
+
+# See a tab, not just read it
+curl -s http://127.0.0.1:8899/screenshot -H "Authorization: Bearer $MUSE_CLIENT_BRIDGE_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"tab_id":"page-1"}' | jq -r .result.base64 | base64 -d > tab.png
 
 # Wait for it to load, then read it with its links
 curl -s http://127.0.0.1:8899/wait -H "Authorization: Bearer $MUSE_CLIENT_BRIDGE_TOKEN" \

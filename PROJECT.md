@@ -89,3 +89,21 @@ Very, very minimal and very simple. It should not take much RAM or resources. A 
 - Phase 4 DONE (2026-12-05): keyboard shortcuts (Ctrl+1..9, Ctrl+K quick switcher), system tray (Show/Quit), update check (GitHub releases), file attach (drag-drop). Voice input skipped — needs a heavy speech-to-text engine.
 - Rust is UNCOMPILED (no cargo check, per the no-heavy-tests instruction). Run `cargo check` or `npm run tauri dev` before trusting the Rust side.
 - Third-party Muse Desktop app (xusofty-cyber/muse-ai-Desktop) was installed and removed on 2026-12-05 — we're building our own instead.
+
+## Status (December 2026)
+
+Built and checked with `cargo check`, `cargo test` and `tsc`:
+
+- **Lighter:** accounts load on first use; idle page tabs sleep after 10
+  minutes and wake on demand; page tabs come back after a restart.
+- **Smoother:** commands run asynchronously with a timeout and output cap;
+  the bridge serves requests in parallel; the shell is split into small
+  components (`src/components`).
+- **Desktop:** cross-platform notifications, a tray icon that toggles the
+  window and shows a red dot when something is waiting, Ctrl+Shift+M to
+  show or hide from anywhere, and a CSP for the shell.
+- **Bridge:** `/events` stream, `/screenshot` (Linux), and the two-agent
+  endpoints: handoff and inbox, shared notes, tab claims, plugins and
+  skills (see BRIDGE.md).
+
+Still open: screenshots on macOS and Windows, voice input, auto-update.
