@@ -5,7 +5,11 @@ can drive the Muse webviews with `curl`.
 
 - **Address:** `http://127.0.0.1:8899`. The bridge binds to 127.0.0.1 only. Set MUSE_CLIENT_BRIDGE_PORT to choose another port (1024–65535), and use that port in the examples.
 - **Reach it:** only from the laptop itself, so in practice over SSH
-  (`ssh laptop 'curl ...'`, or `ssh -L 8899:127.0.0.1:8899 laptop`).
+  (`ssh laptop 'curl ...'`, or `ssh -L 8899:127.0.0.1:8899 laptop`). If you
+  forward the bridge through a tunnel, pass `--http-host-header localhost:8899`
+  (or set `MUSE_CLIENT_BRIDGE_HOSTS=my-tunnel.example.com` as a comma-separated
+  allowlist), and in Python set an explicit `User-Agent` header so Cloudflare
+  does not return Error 1010 on `Python-urllib/*`.
 - **Auth and lifecycle:** start Muse with a randomly generated 64-character
   hexadecimal MUSE_CLIENT_BRIDGE_TOKEN. The bridge is off without it.
   Requests must send the same token as a Bearer credential.
@@ -22,9 +26,10 @@ can drive the Muse webviews with `curl`.
 Every request must send an Authorization: Bearer header containing the bridge token, and must:
 
 - be `POST` (the one exception is `GET /events`, see [Event stream](#event-stream)),
-- send `Content-Type: application/json`,
-- send `Host: 127.0.0.1:8899` or `localhost:8899` (curl does this already),
+- send `Content-Type: application/json` when sending a JSON body (empty POST bodies also work without it),
+- send `Host: 127.0.0.1:8899` / `localhost:8899` (or `127.0.0.1` / `localhost` / a host in `MUSE_CLIENT_BRIDGE_HOSTS`),
 - **not** send `Origin` or any `Sec-Fetch-*` header.
+- Chunked request bodies (`Transfer-Encoding: chunked`) and `Expect: 100-continue` are supported.
 
 The browser-header checks are defense in depth, not authentication.
 Use the bridge only locally or from an authenticated SSH session.
@@ -58,14 +63,14 @@ account id) and any number of **page tabs** (`tab_id` like `page-3`). Page
 tabs share the account's profile, so they are signed in wherever the account
 is.
 
-**Muse never navigates an existing tab.** This is a safeguard, not a
-default: `/navigate` (with or without `tab_id`) and `/open_tab` always create
-a **new page tab** in the account, placed **directly below the tab the
-account's pane was showing** (usually the chat), and show it there. The tab
-it came from keeps its URL, scroll and state, and stays right above the new
-one, so the user can click back to it. `tab_id` only picks the account; the
-URL never loads into that tab. Each account has its own tab order: a tab is
-only ever created in the account asked for. If the user has taken over the
+**Muse never navigates a chat tab.** `/navigate` (without `in_place`) and
+`/open_tab` always create a **new page tab** in the account, placed **directly
+below the tab the account's pane was showing** (usually the chat), and show it
+there. The tab it came from keeps its URL, scroll and state, and stays right
+above the new one, so the user can click back to it. To reuse an existing
+**page** tab in place instead of creating more tabs, pass `"in_place": true`
+to `/navigate` (refused on chat tabs). Each account has its own tab order: a tab
+is only ever created in the account asked for. If the user has taken over the
 tab on screen, the new tab opens in the background (marked *new*) instead.
 
 In the chat tab, Muse also cannot leave the page: `/back`, `/forward` and
@@ -97,16 +102,20 @@ field. Every response is wrapped as `{"ok":true,"result":...}`.
 
 | Path | Request | `result` |
 |------|---------|----------|
-| `/navigate` | `{"url": "example.com", "account_id"?, "tab_id"?}`: always opens a **new page tab** directly below the tab on screen and shows it (`tab_id` only names the account). Bare domains get `https://`. | `{"tab_id", "account_id", "url", "opened": true, "below_tab_id", "shown"}` |
-| `/open_tab` | same as `/navigate` | same as `/navigate` |
+| `/navigate` | `{"url": "example.com", "account_id"?, "tab_id"?, "in_place"?: false, "wait"?: false, "wait_selector"?, "wait_text"?, "wait_idle_ms"?}`: opens a new page tab unless `"in_place": true` on an existing page tab (chat tabs are never navigated). | `{"tab_id", "account_id", "url", "opened"\|"in_place": true, ...}` |
+| `/open_tab` | same as `/navigate` (always opens a new tab) | same as `/navigate` |
 | `/list_tabs` | `{}` | `{"tabs": [{"tab_id", "kind": "chat"\|"page", "account_id", "url", "title", "working", "takeover", "muse_here", "muse_by", "muse_name", "shown", "by_muse", "unseen", "attention"}]}` |
-| `/close_tab` | `{"tab_id"}` (page tabs only) | `{"tab_id", "closed": true}` |
-| `/wait` | `{"tab_id"?, "selector"?, "text"?, "timeout_ms"?: 10000}` (max 30000) | `{"tab_id", "url", "title", "ready", "found"?, "waited_ms"}` |
+| `/close_tab` | `{"tab_id"?}` (page tabs only; omits `tab_id` to close the current page tab) | `{"tab_id", "closed": true}` |
+| `/call_muse` | `{"tab_id"?, "account_id"?, "agent"?, "message"?, "deliver"?: true}`: moves `muse_here` to the tab, releases takeover, logs handoff + `tab_called` event, and sends prompt to the Muse chat. | `{"tab_id", "account_id", "handoff_id", "delivered_to_chat", "chat_error"?}` |
+| `/wait` | `{"tab_id"?, "selector"?, "text"?, "gone_selector"?, "gone_text"?, "not_url"?, "idle_ms"?: 0, "timeout_ms"?: 10000}` (max 30000) | `{"tab_id", "url", "title", "ready", "satisfied", "waited_ms"}` |
 | `/attention` | `{"message", "tab_id"?, "account_id"?}` | `{"tab_id", "account_id"}` |
-| `/read_tab` | `{"tab_id"?, "account_id"?, "max_chars"?: 20000, "links"?: false}` (max 200000) | `{"tab_id", "account_id", "url", "title", "text", "truncated", "links"?}`. `text` is the page's visible `innerText`. |
+| `/read_tab` | `{"tab_id"?, "account_id"?, "max_chars"?: 20000, "selector"?, "links"?: false, "controls"?: false, "forms"?: false, "structure"?: false, "html"?: false}` (max 200000) | `{"tab_id", "account_id", "url", "title", "text", "truncated", "links"?, "controls"?, "fields"?, "html"?}` |
+| `/inspect` | `{"tab_id"?, "account_id"?, "selector"?, "max_chars"?: 8000, "html"?: false}` | Same as `/read_tab` with `structure: true` (`links`, `controls` with `selector` + `context`, and `fields` with `name`/`id`/`label`/`selector`/`options`). |
 | `/get_active_tab` | `{}` | `{"account_id", "shown_tab_id", "url", "title", "visible_ids": [...], "account_ids": [...], "takeover_ids": [...]}` (`url`/`title` are the chat's) |
-| `/click` | `{"selector"?: "css", "text"?: "Sign in", "tab_id"?, "account_id"?}`, one of `selector` or `text` | `{"tab_id", "account_id", "clicked": {"tag", "text"}}`; in a chat tab, a link to another page returns the `/navigate` result for a new tab instead |
-| `/type` | `{"text": "...", "selector"?, "append"?: false, "submit"?: false, "tab_id"?, "account_id"?}` | `{"tab_id", "account_id", "typed": {"tag", "text"}, "submitted"}` |
+| `/click` | `{"selector"?: "css", "text"?: "Add to Cart", "within"?, "near_text"?, "index"?: 0, "tab_id"?, "account_id"?}` | `{"tab_id", "account_id", "clicked": {"tag", "text"}, "selector", "matches"}`; in a chat tab, a link to another page returns `/navigate` |
+| `/type` | `{"text": "...", "selector"?, "label"?, "placeholder"?, "name"?, "within"?, "near_text"?, "index"?: 0, "append"?: false, "submit"?: false, "tab_id"?, "account_id"?}` | `{"tab_id", "account_id", "typed": {"tag", "text"}, "selector", "submitted"}` |
+| `/select` | `{"selector"?, "label"?, "name"?, "within"?, "near_text"?, "index"?: 0, "value"?, "option"?, "option_index"?, "tab_id"?, "account_id"?}` | `{"tab_id", "account_id", "selected": {"tag", "name", "value", "text"}, "selector"}` |
+| `/press_key` | `{"key": "Tab"\|"Enter"\|"Escape"\|..., "shift"?, "ctrl"?, "alt"?, "meta"?, "selector"?, "text"?, "within"?, "near_text"?, "index"?, "tab_id"?, "account_id"?}` | `{"tab_id", "account_id", "pressed", "target", "focused"?}` |
 | `/scroll` | `{"direction"?: "down"\|"up"\|"top"\|"bottom", "pixels"?: 600, "tab_id"?, "account_id"?}` | `{"tab_id", "account_id", "scroll_y", "scroll_height"}` |
 | `/back`, `/forward`, `/reload` | `{"tab_id"?, "account_id"?}`; page tabs only (400 on a chat tab) | `{"tab_id", "account_id"}` |
 | `/set_visible_accounts` | `{"ids": ["<id>"]}` for single view, or `{"ids": ["<id>", "<id>"]}` for split view | `{"visible_ids": [...]}` |
@@ -117,24 +126,38 @@ Every tab endpoint also accepts `"agent": "<your account id>"`; see
 
 ### Endpoint details
 
-- **click:** `selector` uses `document.querySelector`. `text` matches visible
-  links, buttons, tabs, menu items and labels: an exact match on visible text,
-  `aria-label` or value wins, otherwise the first one containing the text.
-  Matching ignores case.
-- **type:** targets the `selector` element if given, otherwise the focused
-  element. It works on `input`, `textarea` and `contenteditable` elements. It
-  replaces the existing value unless `append` is true. With `submit: true` it
-  also presses Enter and submits the element's form.
-- **scroll:** `pixels` scrolls by that many pixels. Positive scrolls down, and
-  `direction: "up"` makes it negative. With no `pixels`, it scrolls 80% of the
-  viewport. `top` and `bottom` jump to either end of the page.
-- **wait:** polls every 300 ms until the page has finished loading and, if
-  given, `selector` matches an element or `text` appears in the page. Use it
-  after `/navigate` or a click that loads a page, instead of sleeping. It
-  times out with 400. The bridge handles one request at a time, so a long
-  wait delays other calls.
-- **read_tab links:** with `"links": true`, also returns up to 200 visible
-  links as `[{"text", "href"}]`.
+- **click:** `selector` matches all **visible** elements matching the CSS
+  selector (`querySelectorAll`). `text` matches visible links, buttons, tabs,
+  menu items, options, switches and labels (exact match wins first, then
+  substring). Use `"near_text": "lowkeybuilds.dev"` to pick the match inside
+  the tightest container with that text, `"within": "<css>"` to scope inside a
+  modal/section, or `"index": 1` (0-based) for the Nth match.
+- **type:** targets `selector`, `label` / `placeholder` / `name` / `field`, or
+  the focused element, with the same `within` / `near_text` / `index` options.
+  Works on `<input>` (text, email, search, url, tel, number, password, etc.),
+  `<textarea>` and `contenteditable` elements (also unwraps `<label>`).
+  Replaces the value unless `append` is true; `submit: true` presses Enter and
+  submits the form.
+- **select:** picks an option on a `<select>` element by `"value"`, `"option"`
+  text, or `"option_index"`, dispatching `input` and `change` events.
+- **press_key:** sends `keydown` / `keypress` / `keyup` (`Tab`, `Enter`,
+  `Escape`, `Space`, `ArrowDown`, `ArrowUp`, `Backspace`, etc.) with optional
+  `shift`/`ctrl`/`alt`/`meta`. `Tab`/`Shift+Tab` moves focus to the next/prev
+  visible tabbable control and returns it; `Enter` submits forms or activates
+  buttons.
+- **wait:** polls every 250 ms until the page has finished loading and all
+  requested conditions pass (`selector`, `text`, `gone_selector`, `gone_text`,
+  `not_url`, and `idle_ms` for async search results to settle).
+- **read_tab / inspect:** `links: true` returns visible links; `controls: true`
+  returns visible buttons/actions with `selector` and surrounding `context`;
+  `forms: true` returns visible form fields (`name`, `id`, `label`, `placeholder`,
+  `selector`, redacted password state, `<select>` options); `structure: true`
+  enables all three; `html: true` returns HTML; `selector` scopes to a
+  container. `/inspect` enables `structure: true` by default.
+- **call_muse:** brings a Muse agent to a tab (releases takeover, sets
+  `muse_here` and `last_used`, records a handoff, emits `tab_called`, and
+  submits the prompt in that Muse's chat). Also available in the UI via
+  **Call Muse** in the tab strip or **Call** in the sidebar Tabs panel.
 - **attention:** "Muse needs you". Marks the tab in amber in the sidebar and
   tab strip with the message (up to 300 characters) and sends a desktop
   notification. It clears when the user opens the tab or takes it over. Use

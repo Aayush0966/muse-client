@@ -33,6 +33,7 @@ export function TabRow({
   museNameOf,
   onOpen,
   onTakeover,
+  onCall,
   onClose,
 }: {
   tab: TabStatus | undefined;
@@ -42,6 +43,7 @@ export function TabRow({
   museNameOf: (id: string) => string | null | undefined;
   onOpen: () => void;
   onTakeover: (t: TabStatus, on: boolean) => void;
+  onCall: (t: TabStatus) => void;
   onClose: (tabId: string) => void;
 }) {
   const page = tab?.kind === "page";
@@ -98,6 +100,18 @@ export function TabRow({
       <span className="tab-actions">
         {tab && (
           <button
+            className="tab-call"
+            onClick={(e) => {
+              e.stopPropagation();
+              onCall(tab);
+            }}
+            title="Call a Muse to this tab"
+          >
+            Call
+          </button>
+        )}
+        {tab && (
+          <button
             className={`tab-take${tab.takeover ? " done" : ""}`}
             onClick={(e) => {
               e.stopPropagation();
@@ -134,6 +148,7 @@ export function PaneStrip({
   onOpen,
   onClose,
   onNewTab,
+  onCallMuse,
 }: {
   account: Account;
   tabs: (TabStatus | undefined)[];
@@ -142,7 +157,9 @@ export function PaneStrip({
   onOpen: (tabId: string) => void;
   onClose: (tabId: string) => void;
   onNewTab: () => void;
+  onCallMuse: (tabId: string) => void;
 }) {
+  const shownTabId = tabs.find((t) => t?.shown)?.tab_id ?? account.id;
   return (
     <div className="pane-strip">
       {tabs.map((t, i) => {
@@ -217,6 +234,13 @@ export function PaneStrip({
       })}
       <button className="strip-add" onClick={onNewTab} title="New tab (Ctrl+Tab)">
         +
+      </button>
+      <button
+        className="strip-call"
+        onClick={() => onCallMuse(shownTabId)}
+        title="Call a Muse to work on this tab"
+      >
+        Call Muse
       </button>
     </div>
   );

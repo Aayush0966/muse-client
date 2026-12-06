@@ -16,7 +16,7 @@ const EVAL_TIMEOUT: Duration = Duration::from_secs(5);
 const PAGE_JS: &str = include_str!("bridge.js");
 /// Requests served at once (each on its own thread), so a long /wait no
 /// longer holds up the other agent.
-const MAX_CONNECTIONS: usize = 16;
+const MAX_CONNECTIONS: usize = 32;
 /// Open /events streams at once.
 const MAX_SUBSCRIBERS: usize = 8;
 const EVENT_PING: Duration = Duration::from_secs(15);
@@ -131,9 +131,57 @@ impl Request {
     }
 }
 
-fn read_request(stream: &TcpStream) -> Result<Request, (u16, String)> {
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, String)> {
     let bad = |m: &str| (400, m.to_string());
-    let mut reader = BufReader::new(stream);
+    let mut out = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .by_ref()
+            .take(128)
+            .read_line(&mut line)
+            .map_err(|e| bad(&format!("read error: {e}")))?;
+        if n == 0 || !line.ends_with('\n') {
+            return Err(bad("incomplete chunk header"));
+        }
+        let hex = line.trim().split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16).map_err(|_| bad("bad chunk size"))?;
+        if size == 0 {
+            loop {
+                line.clear();
+                let n = reader
+                    .by_ref()
+                    .take(1024)
+                    .read_line(&mut line)
+                    .map_err(|e| bad(&format!("read error: {e}")))?;
+                if n == 0 || line == "\n" || line == "\r\n" {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        if out.len().saturating_add(size) > MAX_BODY_BYTES {
+            return Err((413, "body too large".into()));
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        reader
+            .read_exact(&mut out[start..])
+            .map_err(|e| bad(&format!("short chunk body: {e}")))?;
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|e| bad(&format!("bad chunk terminator: {e}")))?;
+        if &crlf != b"\r\n" {
+            return Err(bad("missing CRLF after chunk"));
+        }
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Result<Request, (u16, String)> {
+    let bad = |m: &str| (400, m.to_string());
+    let mut reader = BufReader::new(&*stream);
     let mut head_len = 0usize;
     let mut line = String::new();
 
@@ -169,27 +217,66 @@ fn read_request(stream: &TcpStream) -> Result<Request, (u16, String)> {
         }
     }
 
-    let len: usize = headers
+    if headers
         .iter()
-        .find(|(k, _)| k == "content-length")
-        .map(|(_, v)| v.parse().map_err(|_| bad("bad Content-Length")))
-        .transpose()?
-        .unwrap_or(0);
-    if headers.iter().any(|(k, _)| k == "transfer-encoding") {
-        return Err(bad("chunked bodies are not supported; send Content-Length"));
+        .any(|(k, v)| k == "expect" && v.eq_ignore_ascii_case("100-continue"))
+    {
+        let mut out: &TcpStream = *reader.get_ref();
+        let _ = out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = out.flush();
     }
-    if len > MAX_BODY_BYTES {
-        return Err((413, "body too large".into()));
-    }
-    let mut body = vec![0; len];
-    reader
-        .read_exact(&mut body)
-        .map_err(|e| bad(&format!("short body: {e}")))?;
+
+    let is_chunked = headers
+        .iter()
+        .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
+    let body = if is_chunked {
+        read_chunked_body(&mut reader)?
+    } else {
+        let len: usize = headers
+            .iter()
+            .find(|(k, _)| k == "content-length")
+            .map(|(_, v)| v.parse().map_err(|_| bad("bad Content-Length")))
+            .transpose()?
+            .unwrap_or(0);
+        if len > MAX_BODY_BYTES {
+            return Err((413, "body too large".into()));
+        }
+        let mut body = vec![0; len];
+        reader
+            .read_exact(&mut body)
+            .map_err(|e| bad(&format!("short body: {e}")))?;
+        body
+    };
 
     Ok(Request { method, path, headers, body })
 }
 
-/// Refuse requests that a web page (rather than curl over SSH) could send.
+fn allowed_host(host: &str, port: u16) -> bool {
+    let ok_default = [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+        format!("[::1]:{port}"),
+        "[::1]".to_string(),
+    ];
+    if ok_default.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+        return true;
+    }
+    if let Ok(extra) = std::env::var("MUSE_CLIENT_BRIDGE_HOSTS") {
+        if extra
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|h| h.eq_ignore_ascii_case(host))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Refuse requests that a web page (rather than curl/tunnels) could send.
 fn reject_browser(req: &Request, port: u16) -> Result<(), String> {
     if req.header("origin").is_some()
         || req.headers.iter().any(|(k, _)| k.starts_with("sec-fetch-"))
@@ -197,13 +284,13 @@ fn reject_browser(req: &Request, port: u16) -> Result<(), String> {
         return Err("browser requests are not allowed".into());
     }
     let host = req.header("host").unwrap_or("");
-    let ok_host = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
-    if !ok_host.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+    if !allowed_host(host, port) {
         return Err(format!("Host must be 127.0.0.1:{port}"));
     }
     let ctype = req.header("content-type").unwrap_or("");
     let stream = req.method == "GET" && req.path == "/events";
-    if !stream && !ctype.to_ascii_lowercase().starts_with("application/json") {
+    let empty_body = req.body.iter().all(u8::is_ascii_whitespace);
+    if !stream && !empty_body && !ctype.to_ascii_lowercase().starts_with("application/json") {
         return Err("Content-Type: application/json is required".into());
     }
     Ok(())
@@ -227,7 +314,9 @@ fn respond(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )?;
-    stream.flush()
+    stream.flush()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(())
 }
 
 fn token_matches(value: &str, expected: &str) -> bool {
@@ -276,11 +365,11 @@ fn stream_events(app: &AppHandle, mut stream: TcpStream) -> std::io::Result<()> 
 }
 
 fn serve(app: &AppHandle, mut stream: TcpStream, token: &str, port: u16) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(35)))?;
     let fail = |code: u16, msg: String| (code, json!({"ok": false, "error": msg}));
 
-    let (code, body) = match read_request(&stream) {
+    let (code, body) = match read_request(&mut stream) {
         Err((code, msg)) => fail(code, msg),
         Ok(req) => {
             if let Err(msg) = reject_browser(&req, port) {
@@ -423,15 +512,50 @@ fn agent_of(args: &Value) -> Option<String> {
 }
 
 /// /navigate and /open_tab: open `url` in a NEW page tab of the target
-/// account (`tab_id` only names the account). This is the bridge's only way
-/// to load a URL: it never loads one into an existing tab.
-fn open_new_tab(app: &AppHandle, args: &Value) -> Result<Value, Error> {
+/// account (`tab_id` only names the account), unless `/navigate` sets
+/// `"in_place": true` on an existing **page** tab (the chat tab is never navigated).
+fn open_new_tab(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error> {
+    let url = super::pages::web_url(str_arg(args, "url")?)?;
+    let agent = agent_of(args);
+    if action == "navigate" && args.get("in_place").and_then(Value::as_bool) == Some(true) {
+        let (tab, account) = target_tab(app, args)?;
+        if !super::pages::is_page_id(&tab) {
+            return Err(Error::Bad(
+                "the chat tab is never navigated by Muse; use a page tab".into(),
+            ));
+        }
+        super::tabs::begin_action(app, &tab, agent.as_deref()).map_err(takeover_error)?;
+        super::ensure_tab(app, &tab).map_err(Error::NotFound)?;
+        let prev_url = super::webview_for(app, &tab)
+            .ok()
+            .and_then(|wv| wv.url().ok())
+            .map(|u| u.to_string());
+        block(super::browser_navigate(app.clone(), tab.clone(), url.to_string()))?;
+        super::tabs::finish_action(app, &tab);
+        let mut out = json!({
+            "tab_id": tab,
+            "account_id": account,
+            "url": url.to_string(),
+            "in_place": true,
+        });
+        if wants_wait(args) {
+            let not_url = prev_url.filter(|u| u != url.as_str());
+            out["waited"] = wait_tab(app, &tab, args, not_url.as_deref())?;
+        }
+        return Ok(out);
+    }
     let account = match opt_str(args, "tab_id") {
         Some(_) => target_tab(app, args)?.1,
         None => target_account(app, args)?,
     };
-    let url = super::pages::web_url(str_arg(args, "url")?)?;
-    open_below(app, &account, url)
+    open_below(app, &account, url, agent, args)
+}
+
+fn wants_wait(args: &Value) -> bool {
+    args.get("wait").and_then(Value::as_bool) == Some(true)
+        || opt_str(args, "wait_selector").is_some()
+        || opt_str(args, "wait_text").is_some()
+        || args.get("wait_idle_ms").and_then(Value::as_u64).is_some()
 }
 
 /// Safeguard for every site Muse opens: create a new tab directly below the
@@ -439,22 +563,123 @@ fn open_new_tab(app: &AppHandle, args: &Value) -> Result<Value, Error> {
 /// The tab it was opened from is not navigated, reloaded or closed; it stays
 /// right above. If the user has taken that tab over, the new tab opens in the
 /// background instead, so the tab they are working in stays on screen.
-fn open_below(app: &AppHandle, account: &str, url: url::Url) -> Result<Value, Error> {
+fn open_below(
+    app: &AppHandle,
+    account: &str,
+    url: url::Url,
+    agent: Option<String>,
+    args: &Value,
+) -> Result<Value, Error> {
     super::tabs::may_open(app).map_err(takeover_error)?;
     let below = super::pages::shown_tab(app, account);
     let show = !super::tabs::in_takeover(app, &below);
     let tab = super::pages::open(app, account, url.clone(), true, show, Some(&below))?;
     // Muse is here now: the marker moves to the new tab.
-    super::tabs::begin_action(app, &tab, None).map_err(takeover_error)?;
+    super::tabs::begin_action(app, &tab, agent.as_deref()).map_err(takeover_error)?;
     super::tabs::finish_action(app, &tab);
-    Ok(json!({
+    let mut out = json!({
         "tab_id": tab,
         "account_id": account,
         "url": url.to_string(),
         "opened": true,
         "below_tab_id": below,
         "shown": show,
+    });
+    if wants_wait(args) {
+        out["waited"] = wait_tab(app, &tab, args, None)?;
+    }
+    Ok(out)
+}
+
+fn summon_muse(
+    app: &AppHandle,
+    tab: &str,
+    agent: &str,
+    message: Option<String>,
+    deliver_chat: bool,
+) -> Result<Value, Error> {
+    if !known_ids(app).contains(&agent.to_string()) {
+        return Err(Error::NotFound(format!("account {agent} does not exist")));
+    }
+    super::pages::account_of(app, tab).ok_or_else(|| Error::NotFound(format!("no tab {tab}")))?;
+    super::ensure_tab(app, tab).map_err(Error::NotFound)?;
+    super::tabs::summon(app, tab, agent);
+
+    let url = super::webview_for(app, tab)
+        .ok()
+        .and_then(|wv| wv.url().ok())
+        .map(|u| u.to_string())
+        .unwrap_or_default();
+    let title = page(app, tab, json!({"op": "info"}))
+        .ok()
+        .and_then(|v| v["title"].as_str().map(String::from))
+        .unwrap_or_default();
+
+    let note = message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let label = if title.is_empty() {
+        if url.is_empty() { tab.to_string() } else { url.clone() }
+    } else if url.is_empty() {
+        title.clone()
+    } else {
+        format!("{title} — {url}")
+    };
+    let prompt = match &note {
+        Some(m) => format!("[Called to tab {tab} ({label})] {m}"),
+        None => format!("[Called to tab {tab} ({label})] Please look at this tab and help here."),
+    };
+    let item = super::agents::handoff(app, None, agent, &prompt)?;
+    publish(
+        "tab_called",
+        json!({
+            "tab_id": tab,
+            "account_id": agent,
+            "url": url,
+            "title": title,
+            "message": note,
+        }),
+    );
+
+    let mut delivered_to_chat = false;
+    let mut chat_error: Option<String> = None;
+    if deliver_chat && !super::tabs::in_takeover(app, agent) {
+        match page(app, agent, json!({"op": "compose", "text": prompt, "submit": true})) {
+            Ok(_) => delivered_to_chat = true,
+            Err(Error::Bad(e)) | Err(Error::NotFound(e)) | Err(Error::Conflict(e)) => {
+                chat_error = Some(e);
+            }
+            Err(Error::Takeover) => {}
+        }
+    }
+
+    Ok(json!({
+        "tab_id": tab,
+        "account_id": agent,
+        "handoff_id": item.id,
+        "delivered_to_chat": delivered_to_chat,
+        "chat_error": chat_error,
     }))
+}
+
+#[tauri::command]
+pub(crate) async fn call_muse_to_tab(
+    app: AppHandle,
+    tab_id: String,
+    account_id: String,
+    message: Option<String>,
+) -> Result<Value, String> {
+    let tab = super::sanitize_id(&tab_id);
+    let account = super::sanitize_id(&account_id);
+    tauri::async_runtime::spawn_blocking(move || summon_muse(&app, &tab, &account, message, true))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| match e {
+            Error::NotFound(m) | Error::Bad(m) | Error::Conflict(m) => m,
+            Error::Takeover => super::tabs::TAKEOVER_ERROR.to_string(),
+        })
 }
 
 /// Run the bundled bridge.js helper in a webview with `data` as its argument
@@ -491,17 +716,28 @@ fn block<T>(f: impl std::future::Future<Output = Result<T, String>>) -> Result<T
 
 /// Endpoints that act on one tab. They are refused while the user has taken
 /// that tab over, and they light the tab's "Muse is working" indicator.
-/// (/navigate is not one: it always opens a new tab, see open_new_tab.)
+/// (/navigate is not one unless in_place is set: see open_new_tab.)
 const TAB_ACTIONS: &[&str] = &[
-    "back", "forward", "reload", "read_tab", "click", "type", "scroll", "wait", "screenshot",
+    "back",
+    "forward",
+    "reload",
+    "read_tab",
+    "inspect",
+    "click",
+    "type",
+    "select",
+    "press_key",
+    "key",
+    "scroll",
+    "wait",
+    "screenshot",
 ];
 
 fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error> {
-    // Safeguard: opening a website never replaces any tab, the Muse chat
-    // above all. /navigate (with or without `tab_id`) and /open_tab always
-    // create a new tab below the one on screen.
+    // Safeguard: opening a website never replaces the Muse chat.
+    // /navigate (without in_place) and /open_tab create a new tab below the one on screen.
     if action == "open_tab" || action == "navigate" {
-        return open_new_tab(app, args);
+        return open_new_tab(app, action, args);
     }
     if TAB_ACTIONS.contains(&action) {
         // Resolve the tab once and act on exactly that id, so the takeover
@@ -524,12 +760,27 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error>
             Ok(json!({"tabs": tabs}))
         }
         "close_tab" => {
-            let tab = super::sanitize_id(str_arg(args, "tab_id")?);
+            let tab = match opt_str(args, "tab_id") {
+                Some(t) => super::sanitize_id(t),
+                None => target_tab(app, args)?.0,
+            };
             if super::tabs::in_takeover(app, &tab) {
                 return Err(Error::Takeover);
             }
             super::pages::close(app, &tab).map_err(Error::Bad)?;
             Ok(json!({"tab_id": tab, "closed": true}))
+        }
+        "call_muse" => {
+            let (tab, tab_account) = target_tab(app, args)?;
+            let agent = agent_of(args)
+                .or_else(|| opt_str(args, "to_account_id").map(super::sanitize_id))
+                .unwrap_or(tab_account);
+            if !known_ids(app).contains(&agent) {
+                return Err(Error::NotFound(format!("account {agent} does not exist")));
+            }
+            let message = opt_str(args, "message").map(String::from);
+            let deliver = args.get("deliver").and_then(Value::as_bool).unwrap_or(true);
+            summon_muse(app, &tab, &agent, message, deliver)
         }
         "attention" => {
             let message: String = str_arg(args, "message")?.chars().take(300).collect();
@@ -798,6 +1049,8 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::BufReader;
+
     #[test]
     fn base64_matches_the_standard() {
         assert_eq!(super::base64(b""), "");
@@ -805,6 +1058,91 @@ mod tests {
         assert_eq!(super::base64(b"fo"), "Zm8=");
         assert_eq!(super::base64(b"foo"), "Zm9v");
         assert_eq!(super::base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn chunked_body_decodes_cleanly() {
+        let raw = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+        let mut r = BufReader::new(&raw[..]);
+        assert_eq!(super::read_chunked_body(&mut r).unwrap(), b"Wikipedia");
+    }
+
+    #[test]
+    fn host_check_allows_local_hosts() {
+        assert!(super::allowed_host("127.0.0.1:8899", 8899));
+        assert!(super::allowed_host("localhost:8899", 8899));
+        assert!(super::allowed_host("127.0.0.1", 8899));
+        assert!(super::allowed_host("localhost", 8899));
+        assert!(!super::allowed_host("evil.example", 8899));
+    }
+}
+
+fn wait_tab(
+    app: &AppHandle,
+    id: &str,
+    args: &Value,
+    not_url: Option<&str>,
+) -> Result<Value, Error> {
+    let timeout = Duration::from_millis(
+        args.get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(10_000)
+            .clamp(100, 30_000),
+    );
+    let idle_ms = args
+        .get("idle_ms")
+        .or_else(|| args.get("wait_idle_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .clamp(0, 5_000);
+    let selector = opt_str(args, "selector").or_else(|| opt_str(args, "wait_selector"));
+    let text_match = opt_str(args, "text").or_else(|| opt_str(args, "wait_text"));
+    let gone_selector = opt_str(args, "gone_selector");
+    let gone_text = opt_str(args, "gone_text");
+    let not_url = not_url.or_else(|| opt_str(args, "not_url"));
+
+    let probe = json!({
+        "op": "probe",
+        "selector": selector,
+        "text_match": text_match,
+        "gone_selector": gone_selector,
+        "gone_text": gone_text,
+        "not_url": not_url,
+    });
+    let started = std::time::Instant::now();
+    let mut last_sig: Option<(String, u64, String, String)> = None;
+    let mut stable_since = started;
+    loop {
+        // A page mid-navigation may not answer; keep polling.
+        let last = page(app, id, probe.clone());
+        if let Ok(v) = &last {
+            let sig = (
+                v["url"].as_str().unwrap_or("").to_string(),
+                v["text_len"].as_u64().unwrap_or(0),
+                v["text_head"].as_str().unwrap_or("").to_string(),
+                v["text_tail"].as_str().unwrap_or("").to_string(),
+            );
+            if last_sig.as_ref() != Some(&sig) {
+                last_sig = Some(sig);
+                stable_since = std::time::Instant::now();
+            }
+            let ready = v["ready"].as_bool() == Some(true);
+            let satisfied = v["satisfied"].as_bool() != Some(false);
+            let url_ok = v["url_changed"].as_bool() != Some(false);
+            let idle_ok = idle_ms == 0 || stable_since.elapsed() >= Duration::from_millis(idle_ms);
+            if ready && satisfied && url_ok && idle_ok {
+                let mut v = v.clone();
+                v["waited_ms"] = json!(started.elapsed().as_millis() as u64);
+                return Ok(v);
+            }
+        }
+        if started.elapsed() >= timeout {
+            return Err(match last {
+                Err(Error::Bad(e)) if e.contains("selector") => Error::Bad(e),
+                _ => Error::Bad("timed out waiting for the page".into()),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -833,45 +1171,37 @@ fn act_on_tab(
             }
             Ok(json!({}))
         }
-        "wait" => {
+        "wait" => wait_tab(app, target, args, None),
+        "read_tab" | "inspect" => {
             let id = target.to_string();
-            let timeout = Duration::from_millis(
-                args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(10_000).clamp(100, 30_000),
-            );
-            let probe = json!({
-                "op": "probe",
-                "selector": opt_str(args, "selector"),
-                "text_match": opt_str(args, "text"),
-            });
-            let started = std::time::Instant::now();
-            loop {
-                // A page mid-navigation may not answer; keep polling.
-                let last = page(app, &id, probe.clone());
-                if let Ok(v) = &last {
-                    if v["ready"].as_bool() == Some(true) && v["found"].as_bool() != Some(false) {
-                        let mut v = v.clone();
-                        v["waited_ms"] = json!(started.elapsed().as_millis() as u64);
-                        return Ok(v);
-                    }
-                }
-                if started.elapsed() >= timeout {
-                    return Err(match last {
-                        Err(Error::Bad(e)) if e.contains("selector") => Error::Bad(e),
-                        _ => Error::Bad("timed out waiting for the page".into()),
-                    });
-                }
-                std::thread::sleep(Duration::from_millis(300));
-            }
-        }
-        "read_tab" => {
-            let id = target.to_string();
+            let is_inspect = action == "inspect";
             let max = args
                 .get("max_chars")
                 .and_then(Value::as_u64)
-                .unwrap_or(20_000)
+                .unwrap_or(if is_inspect { 8_000 } else { 20_000 })
                 .clamp(1, 200_000);
-            let links = args.get("links").and_then(Value::as_bool).unwrap_or(false);
-            page(app, &id, json!({"op": "read", "max_chars": max, "links": links}))
+            let structure = args
+                .get("structure")
+                .and_then(Value::as_bool)
+                .unwrap_or(is_inspect);
+            let links = args.get("links").and_then(Value::as_bool).unwrap_or(structure);
+            let controls = args.get("controls").and_then(Value::as_bool).unwrap_or(structure);
+            let forms = args.get("forms").and_then(Value::as_bool).unwrap_or(structure);
+            let html = args.get("html").and_then(Value::as_bool).unwrap_or(false);
+            page(
+                app,
+                &id,
+                json!({
+                    "op": "read",
+                    "max_chars": max,
+                    "selector": opt_str(args, "selector"),
+                    "links": links,
+                    "controls": controls,
+                    "forms": forms,
+                    "structure": structure,
+                    "html": html,
+                }),
+            )
         }
         "click" => {
             let id = target.to_string();
@@ -883,31 +1213,92 @@ fn act_on_tab(
             let v = page(
                 app,
                 &id,
-                json!({"op": "click", "selector": selector, "text_match": text, "keep_page": chat}),
+                json!({
+                    "op": "click",
+                    "selector": selector,
+                    "text_match": text,
+                    "within": opt_str(args, "within"),
+                    "near_text": opt_str(args, "near_text"),
+                    "index": args.get("index"),
+                    "keep_page": chat,
+                }),
             )?;
             // In the chat, a link that would leave the page is not clicked;
             // it opens in a new tab below instead.
             if let Some(href) = v.get("open_url").and_then(Value::as_str) {
                 let url = super::pages::web_url(href)?;
-                return open_below(app, account, url);
+                return open_below(app, account, url, agent_of(args), args);
             }
             Ok(v)
         }
         "type" => {
             let id = target.to_string();
             let text = str_arg(args, "text")?;
+            let field_match = opt_str(args, "label")
+                .or_else(|| opt_str(args, "placeholder"))
+                .or_else(|| opt_str(args, "name"))
+                .or_else(|| opt_str(args, "field"))
+                .or_else(|| opt_str(args, "target"));
             let v = page(
                 app,
                 &id,
                 json!({
                     "op": "type",
                     "selector": opt_str(args, "selector"),
+                    "text_match": field_match,
+                    "within": opt_str(args, "within"),
+                    "near_text": opt_str(args, "near_text"),
+                    "index": args.get("index"),
                     "text": text,
                     "append": args.get("append").and_then(Value::as_bool).unwrap_or(false),
                     "submit": args.get("submit").and_then(Value::as_bool).unwrap_or(false),
                 }),
             )?;
             Ok(v)
+        }
+        "select" => {
+            let id = target.to_string();
+            let field_match = opt_str(args, "label")
+                .or_else(|| opt_str(args, "name"))
+                .or_else(|| opt_str(args, "field"))
+                .or_else(|| opt_str(args, "target"));
+            page(
+                app,
+                &id,
+                json!({
+                    "op": "select",
+                    "selector": opt_str(args, "selector"),
+                    "text_match": field_match,
+                    "within": opt_str(args, "within"),
+                    "near_text": opt_str(args, "near_text"),
+                    "index": args.get("index"),
+                    "value": args.get("value"),
+                    "option": opt_str(args, "option").or_else(|| opt_str(args, "text")),
+                    "option_index": args.get("option_index"),
+                }),
+            )
+        }
+        "press_key" | "key" => {
+            let id = target.to_string();
+            let key = str_arg(args, "key")?;
+            let target_match = opt_str(args, "label").or_else(|| opt_str(args, "text"));
+            page(
+                app,
+                &id,
+                json!({
+                    "op": "key",
+                    "key": key,
+                    "shift": args.get("shift").and_then(Value::as_bool).unwrap_or(false),
+                    "ctrl": args.get("ctrl").and_then(Value::as_bool).unwrap_or(false),
+                    "alt": args.get("alt").and_then(Value::as_bool).unwrap_or(false),
+                    "meta": args.get("meta").and_then(Value::as_bool).unwrap_or(false),
+                    "selector": opt_str(args, "selector"),
+                    "text_match": target_match,
+                    "within": opt_str(args, "within"),
+                    "near_text": opt_str(args, "near_text"),
+                    "index": args.get("index"),
+                }),
+            )
         }
         "scroll" => {
             let id = target.to_string();

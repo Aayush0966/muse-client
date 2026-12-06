@@ -69,6 +69,20 @@ export default function App() {
   const [quickOpen, setQuickOpen] = useState(false);
   const [bridgeStatus, setBridgeStatus] = useState("");
   const [tabList, setTabList] = useState<TabStatus[]>([]);
+  const [callTarget, setCallTarget] = useState<{
+    tabId: string;
+    accountId: string;
+    title: string;
+    url: string;
+  } | null>(null);
+  const [callAgent, setCallAgent] = useState("");
+  const [callNote, setCallNote] = useState("");
+  const [calling, setCalling] = useState(false);
+  const [callError, setCallError] = useState("");
+  const callInputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (callTarget) callInputRef.current?.focus();
+  }, [callTarget]);
   const [sharing, setSharing] = useState<{ available: boolean; running: boolean; origin?: string }>({
     available: false,
     running: false,
@@ -201,6 +215,37 @@ export default function App() {
     void invoke("open_new_tab", { accountId: accountId ?? activeId }).catch((e) =>
       console.error("open new tab failed", e),
     );
+  function openCallDialog(tabId: string, fallbackAccountId: string) {
+    const t = tabList.find((item) => item.tab_id === tabId);
+    const accountId = t?.account_id ?? fallbackAccountId;
+    setCallTarget({
+      tabId,
+      accountId,
+      title: t?.title || (t?.kind === "page" ? shortUrl(t.url) || "New tab" : labelOf(accountId)),
+      url: t?.url || "",
+    });
+    setCallAgent(t?.muse_by ?? accountId);
+    setCallNote("");
+    setCallError("");
+  }
+  async function submitCallMuse() {
+    if (!callTarget || calling) return;
+    setCalling(true);
+    setCallError("");
+    try {
+      await invoke("call_muse_to_tab", {
+        tabId: callTarget.tabId,
+        accountId: callAgent || callTarget.accountId,
+        message: callNote.trim() || null,
+      });
+      setCallTarget(null);
+      setCallNote("");
+    } catch (e) {
+      setCallError(String(e));
+    } finally {
+      setCalling(false);
+    }
+  }
   async function setTakeover(t: TabStatus, on: boolean) {
     try {
       await invoke(on ? "take_over_tab" : "release_tab", { tabId: t.tab_id });
@@ -243,6 +288,10 @@ export default function App() {
       const target = e.target as HTMLElement | null;
       const typing = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
       if (quickOpen) return;
+      if (callTarget) {
+        if (e.key === "Escape" && !calling) setCallTarget(null);
+        return;
+      }
       if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.key === "Tab") {
         e.preventDefault();
         openNewTab(activeId);
@@ -262,7 +311,7 @@ export default function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [quickOpen, accounts, activeId]);
+  }, [quickOpen, callTarget, calling, accounts, activeId]);
 
   function addAccount() {
     const account: Account = { id: crypto.randomUUID(), label: `Account ${accounts.length + 1}` };
@@ -343,6 +392,7 @@ export default function App() {
                       }
                     }}
                     onTakeover={(tab, on) => void setTakeover(tab, on)}
+                    onCall={(tab) => openCallDialog(tab.tab_id, a.id)}
                     onClose={closeTab}
                   />
                 );
@@ -425,6 +475,7 @@ export default function App() {
                 onOpen={(tabId) => void focusTab(tabId, id)}
                 onClose={closeTab}
                 onNewTab={() => openNewTab(id)}
+                onCallMuse={(tabId) => openCallDialog(tabId, id)}
               />
             ) : null;
           })}
@@ -433,6 +484,64 @@ export default function App() {
       </main>
 
       {quickOpen && <QuickSwitcher items={quickItems} onClose={() => setQuickOpen(false)} />}
+      {callTarget && (
+        <div className="quick-overlay" onClick={() => !calling && setCallTarget(null)}>
+          <div className="quick-box call-box" onClick={(e) => e.stopPropagation()}>
+            <div className="call-head">Call Muse to this tab</div>
+            <div className="call-target">
+              {callTarget.title}
+              {callTarget.url && shortUrl(callTarget.url) ? ` · ${shortUrl(callTarget.url)}` : ""}
+            </div>
+            <div className="call-accounts">
+              {accounts.map((a) => {
+                const name = museDisplayName(a.label, museNameOf(a.id));
+                return (
+                  <button
+                    key={a.id}
+                    type="button"
+                    className={`call-account${callAgent === a.id ? " active" : ""}`}
+                    onClick={() => setCallAgent(a.id)}
+                  >
+                    {name}
+                  </button>
+                );
+              })}
+            </div>
+            <input
+              ref={callInputRef}
+              className="text-input quick-input"
+              value={callNote}
+              onChange={(e) => setCallNote(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && !calling) setCallTarget(null);
+                else if (e.key === "Enter") void submitCallMuse();
+              }}
+              placeholder="What should Muse do on this tab? (optional)"
+            />
+            {callError && <div className="section-note error-note">{callError}</div>}
+            <div className="call-actions">
+              <button
+                type="button"
+                className="mini-button"
+                disabled={calling}
+                onClick={() => setCallTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="mini-button call-submit"
+                disabled={calling}
+                onClick={() => void submitCallMuse()}
+              >
+                {calling
+                  ? "Calling…"
+                  : `Call ${museDisplayName(labelOf(callAgent || callTarget.accountId), museNameOf(callAgent || callTarget.accountId))}`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

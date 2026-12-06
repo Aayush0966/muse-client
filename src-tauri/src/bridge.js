@@ -6,48 +6,320 @@
     return { error: "only HTTP and HTTPS pages are supported" };
   }
   const tidy = (s, n) => String(s || "").replace(/\s+/g, " ").trim().slice(0, n);
-  const visible = (e) =>
-    e.getClientRects().length > 0 && getComputedStyle(e).visibility === "visible";
+  const visible = (e) => {
+    if (!e || e.nodeType !== 1) return false;
+    const cs = getComputedStyle(e);
+    return e.getClientRects().length > 0 && cs.visibility === "visible" && cs.display !== "none";
+  };
+  const isDisabled = (e) => !!e.disabled || e.getAttribute("aria-disabled") === "true";
+  const attrEsc = (s) => String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const idEsc = (s) => (window.CSS && CSS.escape ? CSS.escape(s) : String(s).replace(/([^\w-])/g, "\\$1"));
+
+  const isPasswordField = (e) =>
+    e instanceof HTMLInputElement && (e.type || "text").toLowerCase() === "password";
+  const isEditableField = (e) => {
+    if (!e || e.nodeType !== 1) return false;
+    if (e instanceof HTMLTextAreaElement) return true;
+    if (e instanceof HTMLInputElement) {
+      const t = (e.type || "text").toLowerCase();
+      return !["hidden", "file", "checkbox", "radio", "button", "submit", "reset", "image", "range", "color"].includes(t);
+    }
+    return !!e.isContentEditable;
+  };
+
+  const labelByIds = (e) => {
+    const ids = (e.getAttribute("aria-labelledby") || "").trim().split(/\s+/).filter(Boolean);
+    if (ids.length === 0) return "";
+    return ids.map((id) => document.getElementById(id)?.innerText || "").join(" ");
+  };
+
+  const fieldLabel = (e) =>
+    tidy(
+      e.getAttribute("aria-label") ||
+        labelByIds(e) ||
+        e.labels?.[0]?.innerText ||
+        e.placeholder ||
+        e.getAttribute("title") ||
+        e.name ||
+        e.id,
+      100,
+    );
+
+  const clickLabel = (e) =>
+    tidy(
+      e.getAttribute("aria-label") ||
+        labelByIds(e) ||
+        e.getAttribute("title") ||
+        e.innerText ||
+        (e instanceof HTMLInputElement ? e.value : "") ||
+        e.querySelector("img[alt]")?.getAttribute("alt") ||
+        e.textContent,
+      120,
+    );
+
   const describe = (e) => ({
     tag: e.tagName.toLowerCase(),
-    text: tidy(e.getAttribute("aria-label") || e.innerText || e.placeholder, 100),
+    text: isEditableField(e) ? fieldLabel(e) : clickLabel(e),
   });
+
+  const isUnique = (sel, el) => {
+    try {
+      const list = document.querySelectorAll(sel);
+      return list.length === 1 && list[0] === el;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const uniqueSelector = (el) => {
+    if (!el || el === document.body) return "body";
+    if (el.id) {
+      const s = "#" + idEsc(el.id);
+      if (isUnique(s, el)) return s;
+    }
+    const tid = el.getAttribute("data-testid");
+    if (tid) {
+      const s = `${el.tagName.toLowerCase()}[data-testid="${attrEsc(tid)}"]`;
+      if (isUnique(s, el)) return s;
+    }
+    const name = el.getAttribute("name");
+    if (name && /^(input|textarea|select|button)$/i.test(el.tagName)) {
+      const typeAttr = el.tagName === "INPUT" && el.type ? `[type="${attrEsc(el.type)}"]` : "";
+      const s = `${el.tagName.toLowerCase()}${typeAttr}[name="${attrEsc(name)}"]`;
+      if (isUnique(s, el)) return s;
+    }
+    const parts = [];
+    let cur = el;
+    for (let depth = 0; cur && cur.nodeType === 1 && cur !== document.documentElement && depth < 8; depth++) {
+      if (cur !== el && cur.id) {
+        const anchor = "#" + idEsc(cur.id);
+        if (document.querySelectorAll(anchor).length === 1) {
+          parts.unshift(anchor);
+          break;
+        }
+      }
+      const tag = cur.tagName.toLowerCase();
+      let seg = tag;
+      if (cur.parentElement) {
+        const sibs = Array.from(cur.parentElement.children).filter((c) => c.tagName === cur.tagName);
+        if (sibs.length > 1) {
+          seg += `:nth-of-type(${sibs.indexOf(cur) + 1})`;
+        }
+      }
+      parts.unshift(seg);
+      const candidate = parts.join(" > ");
+      if (isUnique(candidate, el)) return candidate;
+      cur = cur.parentElement;
+    }
+    return parts.join(" > ");
+  };
+
+  const rowContext = (el, ownText) => {
+    let cur = el.parentElement;
+    let fallback = "";
+    for (let i = 0; cur && cur !== document.body && cur !== document.documentElement && i < 8; i++) {
+      if (visible(cur)) {
+        const t = tidy(cur.innerText, 300);
+        if (t && t.length > ownText.length + 2) {
+          if (t.length <= 220) return t;
+          if (!fallback) fallback = t.slice(0, 180);
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return fallback;
+  };
+
+  const nearAncestorLength = (el, wantLower) => {
+    let cur = el;
+    for (let i = 0; cur && cur !== document.body && cur !== document.documentElement && i < 12; i++) {
+      const t = tidy(cur.innerText, 3000).toLowerCase();
+      if (t.includes(wantLower)) return t.length;
+      cur = cur.parentElement;
+    }
+    return Infinity;
+  };
+
+  const collectControls = (root, limit) => {
+    const out = [];
+    const list = Array.from(
+      root.querySelectorAll(
+        "button,input[type=submit],input[type=button],input[type=reset],[role=button],[role=tab],[role=menuitem],[role=option],[role=checkbox],[role=radio],[role=switch],summary",
+      ),
+    ).filter(visible);
+    for (const el of list) {
+      if (out.length >= limit) break;
+      const text = clickLabel(el);
+      const aria = tidy(el.getAttribute("aria-label"), 100);
+      const entry = {
+        index: out.length,
+        tag: el.tagName.toLowerCase(),
+        text,
+        disabled: isDisabled(el),
+        selector: uniqueSelector(el),
+      };
+      if (el instanceof HTMLInputElement) entry.type = (el.type || "button").toLowerCase();
+      if (aria && aria !== text) entry.aria_label = aria;
+      if (el.getAttribute("role")) entry.role = el.getAttribute("role");
+      const checked = el.getAttribute("aria-checked");
+      if (checked !== null) entry.checked = checked === "true";
+      const ctx = rowContext(el, text);
+      if (ctx) entry.context = ctx;
+      out.push(entry);
+    }
+    return out;
+  };
+
+  const collectFields = (root, limit) => {
+    const out = [];
+    const list = Array.from(
+      root.querySelectorAll('input,textarea,select,[contenteditable="true"],[contenteditable=""],[role="textbox"]'),
+    ).filter((el) => {
+      if (!visible(el)) return false;
+      if (el instanceof HTMLInputElement && (el.type || "").toLowerCase() === "hidden") return false;
+      return true;
+    });
+    for (const el of list) {
+      if (out.length >= limit) break;
+      const tag = el.tagName.toLowerCase();
+      const type = el instanceof HTMLInputElement ? (el.type || "text").toLowerCase() : tag;
+      const label = tidy(el.labels?.[0]?.innerText || el.getAttribute("aria-label") || labelByIds(el), 100);
+      let val = "";
+      if (isPasswordField(el)) {
+        val = el.value ? "***" : "";
+      } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+        val = el instanceof HTMLInputElement && (type === "checkbox" || type === "radio") ? String(!!el.checked) : tidy(el.value, 200);
+      } else {
+        val = tidy(el.innerText, 200);
+      }
+      const entry = {
+        index: out.length,
+        tag,
+        type,
+        name: el.getAttribute("name") || "",
+        id: el.id || "",
+        label,
+        placeholder: tidy(el.getAttribute("placeholder"), 100),
+        autocomplete: el.getAttribute("autocomplete") || "",
+        value: val,
+        disabled: isDisabled(el),
+        required: !!el.required || el.getAttribute("aria-required") === "true",
+        selector: uniqueSelector(el),
+      };
+      if (el.form) entry.form_selector = uniqueSelector(el.form);
+      if (el instanceof HTMLSelectElement) {
+        entry.options = Array.from(el.options)
+          .slice(0, 50)
+          .map((o) => ({ value: o.value, text: tidy(o.text, 80), selected: !!o.selected }));
+      }
+      out.push(entry);
+    }
+    return out;
+  };
 
   if (a.op === "info") {
     return { url: location.href, title: document.title };
   }
 
   if (a.op === "read") {
-    const text = document.body ? document.body.innerText : "";
+    let root = document.body;
+    if (a.selector) {
+      try {
+        root = document.querySelector(a.selector);
+      } catch (_) {
+        return { error: "invalid CSS selector" };
+      }
+      if (!root) return { error: "no element matches selector" };
+    }
+    const max = Number(a.max_chars || 20000);
+    const text = root ? root.innerText : "";
     const out = {
       url: location.href,
       title: document.title,
-      text: text.slice(0, a.max_chars),
-      truncated: text.length > a.max_chars,
+      text: text.slice(0, max),
+      truncated: text.length > max,
     };
-    if (a.links) {
-      // Visible links, deduplicated by URL, so an agent can pick where to go.
+    const scope = root || document;
+    if (a.links || a.structure) {
       const seen = new Set();
       out.links = [];
-      for (const l of document.querySelectorAll("a[href]")) {
+      for (const l of scope.querySelectorAll("a[href]")) {
         if (out.links.length >= 200) break;
         if (!/^https?:/.test(l.href) || seen.has(l.href) || !visible(l)) continue;
         seen.add(l.href);
-        out.links.push({ text: tidy(l.getAttribute("aria-label") || l.innerText, 100), href: l.href });
+        out.links.push({
+          text: clickLabel(l),
+          href: l.href,
+          selector: uniqueSelector(l),
+        });
       }
+    }
+    if (a.controls || a.structure) {
+      out.controls = collectControls(scope, 200);
+    }
+    if (a.forms || a.structure) {
+      out.fields = collectFields(scope, 150);
+    }
+    if (a.html) {
+      const rawHtml = root ? (a.selector ? root.outerHTML : root.innerHTML) : "";
+      out.html = rawHtml.slice(0, max);
+      out.html_truncated = rawHtml.length > max;
     }
     return out;
   }
 
-  // For /wait: is the page loaded, and (if asked) is the element there?
+  // For /wait: is the page loaded, and (if asked) have selectors/text appeared or disappeared?
   if (a.op === "probe") {
-    const out = { url: location.href, title: document.title, ready: document.readyState === "complete" };
-    if (a.selector) {
-      try { out.found = !!document.querySelector(a.selector); } catch (_) { return { error: "invalid CSS selector" }; }
-    } else if (a.text_match) {
-      const want = tidy(a.text_match, 500).toLowerCase();
-      out.found = !!document.body && document.body.innerText.toLowerCase().includes(want);
+    const text = document.body ? document.body.innerText : "";
+    const out = {
+      url: location.href,
+      title: document.title,
+      ready: document.readyState === "complete",
+      text_len: text.length,
+      text_head: tidy(text, 120),
+      text_tail: tidy(text.slice(-120), 120),
+    };
+    if (a.not_url && location.href === a.not_url) {
+      out.url_changed = false;
+    } else if (a.not_url) {
+      out.url_changed = true;
     }
+    let ok = true;
+    if (a.selector) {
+      let matches;
+      try {
+        matches = Array.from(document.querySelectorAll(a.selector));
+      } catch (_) {
+        return { error: "invalid CSS selector" };
+      }
+      const found = matches.some(visible) || matches.length > 0;
+      out.found = found;
+      if (!found) ok = false;
+    }
+    if (a.text_match) {
+      const want = tidy(a.text_match, 500).toLowerCase();
+      const hasText = text.toLowerCase().includes(want);
+      out.found = out.found === false ? false : hasText;
+      if (!hasText) ok = false;
+    }
+    if (a.gone_selector) {
+      let goneMatches;
+      try {
+        goneMatches = Array.from(document.querySelectorAll(a.gone_selector));
+      } catch (_) {
+        return { error: "invalid gone_selector CSS selector" };
+      }
+      const stillVisible = goneMatches.some(visible);
+      out.gone = !stillVisible;
+      if (stillVisible) ok = false;
+    }
+    if (a.gone_text) {
+      const wantGone = tidy(a.gone_text, 500).toLowerCase();
+      const stillThere = text.toLowerCase().includes(wantGone);
+      out.gone = out.gone === false ? false : !stillThere;
+      if (stillThere) ok = false;
+    }
+    out.satisfied = ok;
     return out;
   }
 
@@ -58,31 +330,145 @@
     return { scroll_y: Math.round(scrollY), scroll_height: document.documentElement.scrollHeight };
   }
 
-  // Find the target element: by CSS selector, or by visible text.
-  const find = () => {
+  // Resolve an element for click / type / select / key, with within, near_text, and index support.
+  const find = (mode) => {
+    let roots = [document];
+    if (a.within) {
+      let containers;
+      try {
+        containers = Array.from(document.querySelectorAll(a.within)).filter(visible);
+      } catch (_) {
+        return { error: "invalid \"within\" CSS selector" };
+      }
+      if (containers.length === 0) return { error: "no visible container matches \"within\" selector" };
+      roots = containers;
+    }
+
+    const unwrapEditable = (el) => {
+      if (isEditableField(el)) return el;
+      if (el instanceof HTMLLabelElement && el.control && visible(el.control) && isEditableField(el.control)) {
+        return el.control;
+      }
+      const inner = el.querySelector?.(
+        'input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]),textarea,[contenteditable="true"],[contenteditable=""]',
+      );
+      return inner && visible(inner) ? inner : el;
+    };
+
+    const dedup = (arr) => Array.from(new Set(arr));
+    const fieldKeys = (e) =>
+      [
+        e.getAttribute("aria-label"),
+        labelByIds(e),
+        e.labels?.[0]?.innerText,
+        e.getAttribute("placeholder"),
+        e.getAttribute("title"),
+        e.getAttribute("name"),
+        e.id,
+      ]
+        .map((v) => tidy(v, 200).toLowerCase())
+        .filter(Boolean);
+    const rankMatches = (list, keyListFn, want) => {
+      const exact = list.filter((e) => keyListFn(e).some((k) => k === want));
+      const partial = list.filter((e) => !exact.includes(e) && keyListFn(e).some((k) => k.includes(want)));
+      return [...exact, ...partial];
+    };
+    const CLICKABLE_SEL =
+      "a,button,input[type=submit],input[type=button],input[type=reset],[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[role=checkbox],[role=radio],[role=switch],summary,label";
+    const FIELD_SEL = 'input,textarea,select,[contenteditable="true"],[contenteditable=""],[role="textbox"]';
+    const qAll = (sel) => dedup(roots.flatMap((r) => Array.from(r.querySelectorAll(sel))));
+    let candidates = [];
+
     if (a.selector) {
-      let e;
-      try { e = document.querySelector(a.selector); } catch (_) { return { error: "invalid CSS selector" }; }
-      return e ? { e } : { error: "no element matches selector" };
-    }
-    if (a.text_match) {
+      let raw = [];
+      for (const r of roots) {
+        try {
+          raw.push(...r.querySelectorAll(a.selector));
+        } catch (_) {
+          return { error: "invalid CSS selector" };
+        }
+      }
+      raw = dedup(raw);
+      if (raw.length === 0) return { error: "no element matches selector" };
+      let vis = raw.filter(visible);
+      if (mode === "type") {
+        // Handle selectors pointing at <label> or styled wrapper around an input.
+        vis = raw.map(unwrapEditable).filter(visible);
+      }
+      if (vis.length === 0) return { error: "matching element is not visible" };
+      candidates = vis;
+    } else if (a.text_match) {
       const want = tidy(a.text_match, 500).toLowerCase();
-      const all = Array.from(document.querySelectorAll(
-        "a,button,input[type=submit],input[type=button],[role=button],[role=link],[role=tab],[role=menuitem],summary,label"
-      )).filter(visible);
-      const label = (e) => tidy(e.getAttribute("aria-label") || e.innerText || e.value, 500).toLowerCase();
-      const e = all.find((x) => label(x) === want) || all.find((x) => label(x).includes(want));
-      return e ? { e } : { error: "no visible clickable element with that text" };
+      if (mode === "type") {
+        const all = qAll(FIELD_SEL).filter((e) => visible(e) && isEditableField(e));
+        candidates = rankMatches(all, fieldKeys, want);
+        if (candidates.length === 0) return { error: "no visible input matches that label or placeholder" };
+      } else if (mode === "select") {
+        const all = qAll("select").filter(visible);
+        candidates = rankMatches(all, fieldKeys, want);
+        if (candidates.length === 0) return { error: "no visible select element matches that label" };
+      } else if (mode === "key") {
+        const all = dedup([...qAll(FIELD_SEL), ...qAll(CLICKABLE_SEL)]).filter(visible);
+        candidates = rankMatches(all, (e) => [...fieldKeys(e), clickLabel(e).toLowerCase()].filter(Boolean), want);
+        if (candidates.length === 0) return { error: "no visible element matches that label or text" };
+      } else {
+        const all = qAll(CLICKABLE_SEL).filter(visible);
+        candidates = rankMatches(all, (e) => [clickLabel(e).toLowerCase()].filter(Boolean), want);
+        if (candidates.length === 0) return { error: "no visible clickable element with that text" };
+      }
+    } else {
+      const e = document.activeElement;
+      if (!e || e === document.body || e === document.documentElement) {
+        return { error: "no focused element; give a selector or text" };
+      }
+      candidates = [e];
     }
-    const e = document.activeElement;
-    return e && e !== document.body ? { e } : { error: "no focused element; give a selector" };
+
+    if (a.near_text) {
+      const near = tidy(a.near_text, 500).toLowerCase();
+      const scored = candidates
+        .map((el) => ({ el, len: nearAncestorLength(el, near) }))
+        .filter((item) => Number.isFinite(item.len));
+      if (scored.length === 0) return { error: "no matching element near that text" };
+      scored.sort((x, y) => x.len - y.len);
+      // Keep candidates sharing the tightest container size range (or sort by closeness).
+      candidates = scored.map((item) => item.el);
+    }
+
+    const idx = a.index === undefined || a.index === null ? 0 : Number(a.index);
+    if (!Number.isInteger(idx) || idx < 0) return { error: "index must be a non-negative integer" };
+    if (idx >= candidates.length) {
+      return { error: `match index ${idx} out of range (${candidates.length} match${candidates.length === 1 ? "" : "es"})` };
+    }
+    return { e: candidates[idx], match_count: candidates.length };
+  };
+
+  const submitFormOrEnter = (e) => {
+    const opts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
+    const go = e.dispatchEvent(new KeyboardEvent("keydown", opts));
+    e.dispatchEvent(new KeyboardEvent("keypress", opts));
+    e.dispatchEvent(new KeyboardEvent("keyup", opts));
+    if (go && e.form) {
+      if (typeof e.form.requestSubmit === "function") {
+        try {
+          e.form.requestSubmit();
+          return;
+        } catch (_) {}
+      }
+      const btn = e.form.querySelector('button[type="submit"], input[type="submit"], button:not([type])');
+      if (btn && visible(btn) && !isDisabled(btn)) btn.click();
+      else e.form.submit();
+    }
   };
 
   if (a.op === "click") {
-    const r = find();
+    const r = find("click");
     if (r.error) return r;
     if (!visible(r.e) || r.e.matches('input[type="file"], a[download]')) {
       return { error: "cannot click this element" };
+    }
+    if (isDisabled(r.e)) {
+      return { error: "element is disabled" };
     }
     // keep_page (the chat tab): never follow a link off this page; hand
     // its URL back so the bridge opens it in a new tab instead.
@@ -97,58 +483,227 @@
       }
     }
     r.e.scrollIntoView({ block: "center" });
+    r.e.focus?.();
     r.e.click();
-    return { clicked: describe(r.e) };
+    return { clicked: describe(r.e), selector: uniqueSelector(r.e), matches: r.match_count };
   }
 
   if (a.op === "type") {
-    const r = find();
+    const r = find("type");
     if (r.error) return r;
     const e = r.e;
-    if (!visible(e) || e.matches('input[type="password"], input[type="file"], input[type="hidden"], [autocomplete~="one-time-code"], [autocomplete~="current-password"], [autocomplete~="new-password"]')) {
-      return { error: "cannot type into this field" };
+    if (!visible(e) || !isEditableField(e)) {
+      return { error: "target is not a visible text field or contenteditable" };
     }
+    if (isDisabled(e) || e.readOnly) {
+      return { error: "field is disabled or read-only" };
+    }
+    e.scrollIntoView({ block: "center" });
     e.focus();
+    const text = String(a.text ?? "");
     if (e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement) {
       const proto = e instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      const value = a.append ? e.value + a.text : a.text;
-      Object.getOwnPropertyDescriptor(proto, "value").set.call(e, value);
-      e.dispatchEvent(new Event("input", { bubbles: true }));
+      const value = a.append ? e.value + text : text;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      if (setter) setter.call(e, value);
+      else e.value = value;
+      try {
+        e.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+      } catch (_) {
+        e.dispatchEvent(new Event("input", { bubbles: true }));
+      }
       e.dispatchEvent(new Event("change", { bubbles: true }));
     } else if (e.isContentEditable) {
       if (!a.append) document.execCommand("selectAll", false);
-      document.execCommand("insertText", false, a.text);
+      const inserted = document.execCommand("insertText", false, text);
+      if (!inserted) {
+        e.textContent = a.append ? (e.textContent || "") + text : text;
+        e.dispatchEvent(new Event("input", { bubbles: true }));
+      }
     } else {
       return { error: "target is not a text field or contenteditable" };
     }
     if (a.submit) {
-      const opts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
-      const go = e.dispatchEvent(new KeyboardEvent("keydown", opts));
-      e.dispatchEvent(new KeyboardEvent("keyup", opts));
-      if (go && e.form) e.form.requestSubmit();
+      submitFormOrEnter(e);
     }
-    return { typed: describe(e), submitted: !!a.submit };
+    return { typed: describe(e), selector: uniqueSelector(e), submitted: !!a.submit };
   }
 
-  // For /handoff deliver:"chat": type into the page's message box (the
-  // last visible textarea or contenteditable, where chat composers live).
+  if (a.op === "select") {
+    const r = find("select");
+    if (r.error) return r;
+    const e = r.e;
+    if (!(e instanceof HTMLSelectElement) || !visible(e)) {
+      return { error: "target is not a visible select dropdown" };
+    }
+    if (isDisabled(e)) return { error: "select element is disabled" };
+    const opts = Array.from(e.options);
+    let picked = null;
+    if (a.value !== undefined && a.value !== null) {
+      picked = opts.find((o) => o.value === String(a.value));
+    } else if (a.option !== undefined && a.option !== null) {
+      const want = tidy(a.option, 200).toLowerCase();
+      picked =
+        opts.find((o) => tidy(o.text, 200).toLowerCase() === want) ||
+        opts.find((o) => tidy(o.text, 200).toLowerCase().includes(want));
+    } else if (a.option_index !== undefined && a.option_index !== null) {
+      picked = opts[Number(a.option_index)] || null;
+    }
+    if (!picked) return { error: "no matching option in select element" };
+    e.scrollIntoView({ block: "center" });
+    e.focus();
+    e.value = picked.value;
+    picked.selected = true;
+    e.dispatchEvent(new Event("input", { bubbles: true }));
+    e.dispatchEvent(new Event("change", { bubbles: true }));
+    return {
+      selected: { tag: "select", name: e.name || "", value: e.value, text: tidy(picked.text, 100) },
+      selector: uniqueSelector(e),
+    };
+  }
+
+  if (a.op === "key") {
+    let e = document.activeElement || document.body;
+    if (a.selector || a.text_match) {
+      const r = find("key");
+      if (r.error) return r;
+      e = r.e;
+      e.focus?.();
+    }
+    let shift = !!a.shift;
+    let ctrl = !!a.ctrl;
+    let alt = !!a.alt;
+    let meta = !!a.meta;
+    let rawKey = String(a.key || "").trim();
+    while (/^(shift|ctrl|control|alt|option|meta|cmd|command)\+/i.test(rawKey)) {
+      const m = rawKey.match(/^([a-z]+)\+(.*)$/i);
+      const mod = m[1].toLowerCase();
+      if (mod === "shift") shift = true;
+      else if (mod === "ctrl" || mod === "control") ctrl = true;
+      else if (mod === "alt" || mod === "option") alt = true;
+      else meta = true;
+      rawKey = m[2].trim();
+    }
+    const keyMap = {
+      tab: { key: "Tab", code: "Tab", keyCode: 9 },
+      enter: { key: "Enter", code: "Enter", keyCode: 13 },
+      return: { key: "Enter", code: "Enter", keyCode: 13 },
+      esc: { key: "Escape", code: "Escape", keyCode: 27 },
+      escape: { key: "Escape", code: "Escape", keyCode: 27 },
+      space: { key: " ", code: "Space", keyCode: 32 },
+      " ": { key: " ", code: "Space", keyCode: 32 },
+      backspace: { key: "Backspace", code: "Backspace", keyCode: 8 },
+      delete: { key: "Delete", code: "Delete", keyCode: 46 },
+      arrowdown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+      down: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+      arrowup: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
+      up: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
+      arrowleft: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+      left: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+      arrowright: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+      right: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+      home: { key: "Home", code: "Home", keyCode: 36 },
+      end: { key: "End", code: "End", keyCode: 35 },
+      pageup: { key: "PageUp", code: "PageUp", keyCode: 33 },
+      pagedown: { key: "PageDown", code: "PageDown", keyCode: 34 },
+    };
+    const spec = keyMap[rawKey.toLowerCase()] || {
+      key: rawKey,
+      code: rawKey.length === 1 ? (/^[a-z]$/i.test(rawKey) ? "Key" + rawKey.toUpperCase() : rawKey) : rawKey,
+      keyCode: rawKey.length === 1 ? rawKey.toUpperCase().charCodeAt(0) : 0,
+    };
+    const opts = {
+      key: spec.key,
+      code: spec.code,
+      keyCode: spec.keyCode,
+      which: spec.keyCode,
+      shiftKey: shift,
+      ctrlKey: ctrl,
+      altKey: alt,
+      metaKey: meta,
+      bubbles: true,
+      cancelable: true,
+    };
+    const go = e.dispatchEvent(new KeyboardEvent("keydown", opts));
+    if (spec.key === "Enter" || spec.key.length === 1) {
+      e.dispatchEvent(new KeyboardEvent("keypress", opts));
+    }
+    e.dispatchEvent(new KeyboardEvent("keyup", opts));
+
+    let focused = null;
+    if (go && spec.key === "Tab" && !opts.ctrlKey && !opts.altKey && !opts.metaKey) {
+      const tabbables = Array.from(
+        document.querySelectorAll(
+          'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"]),[contenteditable="true"],[contenteditable=""]',
+        ),
+      ).filter(visible);
+      if (tabbables.length > 0) {
+        const curIdx = tabbables.indexOf(document.activeElement);
+        let nextIdx;
+        if (curIdx === -1) nextIdx = opts.shiftKey ? tabbables.length - 1 : 0;
+        else nextIdx = (curIdx + (opts.shiftKey ? -1 : 1) + tabbables.length) % tabbables.length;
+        const nextEl = tabbables[nextIdx];
+        nextEl.scrollIntoView({ block: "nearest" });
+        nextEl.focus();
+        focused = { ...describe(nextEl), selector: uniqueSelector(nextEl) };
+      }
+    } else if (go && spec.key === "Enter" && e !== document.body) {
+      if (e.matches('button, a[href], [role="button"], input[type="submit"], input[type="button"], summary')) {
+        if (!isDisabled(e)) e.click();
+      } else if (e.form) {
+        if (typeof e.form.requestSubmit === "function") {
+          try {
+            e.form.requestSubmit();
+          } catch (_) {}
+        } else {
+          e.form.submit();
+        }
+      }
+    } else if (go && spec.key === " " && e !== document.body) {
+      if (e.matches('input[type="checkbox"], input[type="radio"], button, [role="button"], [role="checkbox"], [role="radio"], [role="switch"]')) {
+        if (!isDisabled(e)) e.click();
+      }
+    }
+    return { pressed: spec.key, target: describe(e), focused };
+  }
+
+  // For /handoff deliver:"chat" and Call Muse: type into the page's message box.
   if (a.op === "compose") {
-    const boxes = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""]'))
-      .filter((e) => visible(e) && !e.closest('[aria-hidden="true"]'));
+    const boxes = Array.from(
+      document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""], [role="textbox"]'),
+    ).filter((e) => visible(e) && !e.closest('[aria-hidden="true"]'));
     const e = boxes[boxes.length - 1];
     if (!e) return { error: "no message box on this page" };
     e.focus();
-    if (e instanceof HTMLTextAreaElement) {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(e, a.text);
-      e.dispatchEvent(new Event("input", { bubbles: true }));
+    const text = String(a.text ?? "");
+    if (e instanceof HTMLTextAreaElement || e instanceof HTMLInputElement) {
+      const proto = e instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, "value").set.call(e, text);
+      try {
+        e.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+      } catch (_) {
+        e.dispatchEvent(new Event("input", { bubbles: true }));
+      }
     } else {
       document.execCommand("selectAll", false);
-      document.execCommand("insertText", false, a.text);
+      const inserted = document.execCommand("insertText", false, text);
+      if (!inserted) {
+        e.textContent = text;
+        e.dispatchEvent(new Event("input", { bubbles: true }));
+      }
     }
     if (a.submit) {
       const opts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
       e.dispatchEvent(new KeyboardEvent("keydown", opts));
       e.dispatchEvent(new KeyboardEvent("keyup", opts));
+      const remaining = tidy(e instanceof HTMLTextAreaElement || e instanceof HTMLInputElement ? e.value : e.innerText, 50);
+      if (remaining) {
+        const scope = e.closest("form") || e.parentElement?.parentElement || document;
+        const sendBtn = Array.from(scope.querySelectorAll('button, [role="button"]')).find(
+          (b) => visible(b) && !isDisabled(b) && /\b(send|submit)\b/i.test(clickLabel(b)),
+        );
+        if (sendBtn) sendBtn.click();
+      }
     }
     return { composed: describe(e), submitted: !!a.submit };
   }
