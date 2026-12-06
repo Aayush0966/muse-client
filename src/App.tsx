@@ -19,6 +19,7 @@ import {
   loadBool,
   loadSkillsByAccount,
   loadStringArray,
+  museDisplayName,
   shortUrl,
   SIDEBAR_WIDTH_PX,
   STORAGE_ACCOUNTS,
@@ -68,6 +69,26 @@ export default function App() {
   const [quickOpen, setQuickOpen] = useState(false);
   const [bridgeStatus, setBridgeStatus] = useState("");
   const [tabList, setTabList] = useState<TabStatus[]>([]);
+  const [sharing, setSharing] = useState<{ available: boolean; running: boolean; origin?: string }>({
+    available: false,
+    running: false,
+  });
+  const [sharingError, setSharingError] = useState("");
+  async function tabShare(action: "start" | "stop" | "status") {
+    try {
+      setSharing(await invoke("gadget_session", { action }));
+      if (action !== "status") setSharingError("");
+    } catch (err) {
+      if (action !== "status") setSharingError(String(err));
+    }
+  }
+  useEffect(() => {
+    void tabShare("status");
+    const t = setInterval(() => {
+      void tabShare("status");
+    }, 5000);
+    return () => clearInterval(t);
+  }, []);
 
   const otherId = accounts.find((a) => a.id !== activeId)?.id;
   const activeAccount = accounts.find((a) => a.id === activeId);
@@ -93,7 +114,9 @@ export default function App() {
       const list = await invoke<TabStatus[]>("get_tabs_status");
       setTabList(list);
       window.clearTimeout(tabsTimer.current);
-      const left = list.filter((t) => t.working).map((t) => t.working_ms_left);
+      const left = list
+        .filter((t) => t.working && t.working_ms_left > 0)
+        .map((t) => t.working_ms_left);
       if (left.length > 0) {
         tabsTimer.current = window.setTimeout(() => void refreshTabs(), Math.min(...left) + 50);
       }
@@ -166,6 +189,7 @@ export default function App() {
   const pagesOf = (id: string) => tabList.filter((t) => t.kind === "page" && t.account_id === id);
   const shownTabId = tabList.find((t) => t.account_id === activeId && t.shown)?.tab_id ?? activeId;
   const labelOf = (id: string) => accounts.find((a) => a.id === id)?.label ?? id;
+  const museNameOf = (id: string) => chatOf(id)?.muse_name;
   const anyTakeover = tabList.some((t) => t.takeover);
 
   async function focusTab(tabId: string, accountId: string) {
@@ -173,6 +197,10 @@ export default function App() {
     await invoke("show_tab", { tabId }).catch((e) => console.error("show tab failed", e));
   }
   const closeTab = (tabId: string) => void invoke("close_tab", { tabId }).catch(console.error);
+  const openNewTab = (accountId?: string) =>
+    void invoke("open_new_tab", { accountId: accountId ?? activeId }).catch((e) =>
+      console.error("open new tab failed", e),
+    );
   async function setTakeover(t: TabStatus, on: boolean) {
     try {
       await invoke(on ? "take_over_tab" : "release_tab", { tabId: t.tab_id });
@@ -182,23 +210,45 @@ export default function App() {
     }
   }
 
-  const quickItems: QuickItem[] = accounts.flatMap((a) => [
-    { key: a.id, label: a.label, sub: "Chat", pick: () => void focusTab(a.id, a.id) },
-    ...pagesOf(a.id).map((t) => ({
-      key: t.tab_id,
-      label: t.title || shortUrl(t.url) || "New tab",
-      sub: `${a.label} · ${shortUrl(t.url)}${t.asleep ? " · asleep" : ""}`,
-      pick: () => void focusTab(t.tab_id, a.id),
-    })),
-  ]);
+  const quickItems: QuickItem[] = accounts.flatMap((a) => {
+    const chat = chatOf(a.id);
+    const chatWho = museDisplayName(a.label, chat?.muse_name);
+    return [
+      {
+        key: a.id,
+        label: chatWho,
+        sub: ["Chat", chat?.working ? "Working" : null].filter(Boolean).join(" · "),
+        pick: () => void focusTab(a.id, a.id),
+      },
+      ...pagesOf(a.id).map((t) => {
+        const urlLabel = shortUrl(t.url);
+        const whoId = t.muse_by ?? a.id;
+        const who = museDisplayName(labelOf(whoId), t.muse_name ?? museNameOf(whoId));
+        return {
+          key: t.tab_id,
+          label: t.title || urlLabel || "New tab",
+          sub: [who, urlLabel, t.working ? "Working" : t.muse_here ? "Here" : null, t.asleep ? "asleep" : null]
+            .filter(Boolean)
+            .join(" · "),
+          pick: () => void focusTab(t.tab_id, a.id),
+        };
+      }),
+    ];
+  });
 
-  // Ctrl/Cmd+1..9 switch account, Ctrl/Cmd+K opens the quick switcher.
+  // Ctrl+Tab opens a new tab, Ctrl/Cmd+1..9 switch account, Ctrl/Cmd+K opens the quick switcher.
   // (Ctrl+Shift+M, handled in Rust, shows or hides Muse from anywhere.)
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       const target = e.target as HTMLElement | null;
       const typing = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
-      if (quickOpen || !(e.ctrlKey || e.metaKey) || typing) return;
+      if (quickOpen) return;
+      if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.key === "Tab") {
+        e.preventDefault();
+        openNewTab(activeId);
+        return;
+      }
+      if (!(e.ctrlKey || e.metaKey) || typing) return;
       if (e.key.toLowerCase() === "k") {
         e.preventDefault();
         setQuickOpen(true);
@@ -212,7 +262,7 @@ export default function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [quickOpen, accounts]);
+  }, [quickOpen, accounts, activeId]);
 
   function addAccount() {
     const account: Account = { id: crypto.randomUUID(), label: `Account ${accounts.length + 1}` };
@@ -247,6 +297,19 @@ export default function App() {
       <aside className="sidebar" style={{ width: SIDEBAR_WIDTH_PX }}>
         <div className="sidebar-title">Muse</div>
         {bridgeStatus && <div className="section-note">Bridge: {bridgeStatus}</div>}
+        {sharing.available && (
+          <div className="section">
+            <button className="mini-button" onClick={() => void tabShare(sharing.running ? "stop" : "start")}>
+              {sharing.running ? "Stop Muse access" : "Share this tab with Muse"}
+            </button>
+            <div className="section-note">
+              {sharingError ||
+                (sharing.running
+                  ? `Shared: ${sharing.origin}. Up to 10 minutes.`
+                  : "Shares only the selected HTTPS tab and site. Clicks and typing require approval.")}
+            </div>
+          </div>
+        )}
 
         <div className="section tabs-section">
           <div className="section-title tabs-head">
@@ -271,6 +334,7 @@ export default function App() {
                     account={a}
                     onScreen={visibleIds.includes(a.id) && (t ? t.shown : i === 0)}
                     labelOf={labelOf}
+                    museNameOf={museNameOf}
                     onOpen={() => {
                       if (page) void focusTab(tabId, a.id);
                       else {
@@ -342,8 +406,8 @@ export default function App() {
 
         <div className="sidebar-hint">
           Sign in inside each account's panel. Sites Muse opens appear as tabs under its account and
-          sleep when unused. Ctrl+1..9 switches accounts, Ctrl+K jumps to a tab, Ctrl+Shift+M shows or
-          hides Muse from anywhere.
+          sleep when unused. Ctrl+Tab opens a new tab, Ctrl+1..9 switches accounts, Ctrl+K jumps to
+          a tab, Ctrl+Shift+M shows or hides Muse from anywhere.
         </div>
       </aside>
 
@@ -356,8 +420,11 @@ export default function App() {
                 key={id}
                 account={account}
                 tabs={[chatOf(id), ...pagesOf(id)]}
+                labelOf={labelOf}
+                museNameOf={museNameOf}
                 onOpen={(tabId) => void focusTab(tabId, id)}
                 onClose={closeTab}
+                onNewTab={() => openNewTab(id)}
               />
             ) : null;
           })}

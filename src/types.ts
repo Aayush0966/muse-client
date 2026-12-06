@@ -11,6 +11,8 @@ export type TabStatus = {
   working_ms_left: number;
   takeover: boolean;
   muse_here: boolean;
+  muse_by: string | null;
+  muse_name: string | null;
   shown: boolean;
   by_muse: boolean;
   unseen: boolean;

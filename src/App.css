@@ -174,7 +174,18 @@ body {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .tab-account { font-size: 11px; color: #888; }
-.tab-here { font-size: 10px; color: #4fa3ff; white-space: nowrap; }
+.tab-here {
+  font-size: 10px;
+  color: #4fa3ff;
+  background: rgba(79, 163, 255, 0.12);
+  border-radius: 4px;
+  padding: 1px 5px;
+  align-self: flex-start;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .tab-title { font-size: 12px; color: #e8e8e8; }
 .tab-url { font-size: 11px; color: #666; }
 .tab-status { display: flex; align-items: center; gap: 5px; font-size: 11px; color: #777; }
@@ -228,7 +239,7 @@ body {
 }
 .pane-strip + .pane-strip { border-left: 1px solid #262626; }
 .strip-tab {
-  flex: 0 1 180px; min-width: 70px; display: flex; align-items: center; gap: 6px;
+  flex: 0 1 280px; min-width: 80px; display: flex; align-items: center; gap: 6px;
   padding: 0 6px 0 8px; border-radius: 7px 7px 0 0; cursor: pointer;
   color: #999; font-size: 12px; user-select: none; position: relative;
 }
@@ -237,6 +248,13 @@ body {
 .strip-tab .tab-icon { flex-basis: 16px; height: 16px; margin: 0; font-size: 10px; }
 .strip-tab .tab-icon img { width: 14px; height: 14px; }
 .strip-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.strip-badge {
+  flex: 0 0 auto; max-width: 175px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 10px; padding: 1px 5px; border-radius: 4px;
+  background: #232323; color: #999;
+}
+.strip-badge.here, .strip-badge.working { background: rgba(79, 163, 255, 0.15); color: #6eb5ff; }
+.strip-badge.attention { background: rgba(224, 160, 48, 0.16); color: #e0a030; }
 .strip-dot { width: 6px; height: 6px; border-radius: 50%; background: #4fa3ff; flex: 0 0 auto; }
 .strip-tab.working .strip-dot { animation: tab-pulse 1.2s ease-in-out infinite; }
 .strip-tab.attention .strip-dot { background: #e0a030; }
@@ -246,6 +264,12 @@ body {
   font-size: 14px; line-height: 1; padding: 1px 4px; border-radius: 4px;
 }
 .strip-close:hover { color: #fff; background: #333; }
+.strip-add {
+  flex: 0 0 auto; align-self: center;
+  background: none; border: none; color: #888; cursor: pointer;
+  font-size: 16px; line-height: 1; padding: 4px 8px; border-radius: 6px;
+}
+.strip-add:hover { color: #fff; background: #222; }
 
 /* Sleeping tabs, claims and the Agents panel. */
 .tab-row.asleep .tab-title,

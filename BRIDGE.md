@@ -99,7 +99,7 @@ field. Every response is wrapped as `{"ok":true,"result":...}`.
 |------|---------|----------|
 | `/navigate` | `{"url": "example.com", "account_id"?, "tab_id"?}`: always opens a **new page tab** directly below the tab on screen and shows it (`tab_id` only names the account). Bare domains get `https://`. | `{"tab_id", "account_id", "url", "opened": true, "below_tab_id", "shown"}` |
 | `/open_tab` | same as `/navigate` | same as `/navigate` |
-| `/list_tabs` | `{}` | `{"tabs": [{"tab_id", "kind": "chat"\|"page", "account_id", "url", "title", "working", "takeover", "muse_here", "shown", "by_muse", "unseen", "attention"}]}` |
+| `/list_tabs` | `{}` | `{"tabs": [{"tab_id", "kind": "chat"\|"page", "account_id", "url", "title", "working", "takeover", "muse_here", "muse_by", "muse_name", "shown", "by_muse", "unseen", "attention"}]}` |
 | `/close_tab` | `{"tab_id"}` (page tabs only) | `{"tab_id", "closed": true}` |
 | `/wait` | `{"tab_id"?, "selector"?, "text"?, "timeout_ms"?: 10000}` (max 30000) | `{"tab_id", "url", "title", "ready", "found"?, "waited_ms"}` |
 | `/attention` | `{"message", "tab_id"?, "account_id"?}` | `{"tab_id", "account_id"}` |
