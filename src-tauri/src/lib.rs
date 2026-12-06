@@ -26,20 +26,27 @@
 // PHASE 4: system tray (Show / Quit). Keyboard shortcuts, the update check,
 // and file attach live in the React shell.
 //
-// NOTE: this Rust is UNCOMPILED (no cargo check was run, per the user's
-// no-heavy-tests instruction). In particular the tray/menu code and the
-// split-view layout should be verified with `cargo check` before trusting
-// them. Locking note: no function below ever holds two AppState locks at
-// once, and no lock is held while calling a function that locks again.
+// MEMORY: an account's webview is only created the first time it is shown
+// (or the bridge acts in it), and idle page tabs sleep (pages.rs), so a
+// second account costs nothing until it's used.
+//
+// Checked with `cargo check` on Linux. Locking note: no function below ever
+// holds two AppState locks at once, and no lock is held while calling a
+// function that locks again (the `creating` guard only serialises webview
+// creation and is never taken on the main thread).
 
+mod agents;
 mod bridge;
 mod pages;
 mod tabs;
+mod tray;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 use serde::Deserialize;
 use tauri::{
@@ -59,12 +66,24 @@ const MUSE_URL: &str = "https://muse.ai";
 #[derive(Deserialize, Clone)]
 struct AccountMeta {
     id: String,
+    #[serde(default)]
+    label: Option<String>,
 }
+
+/// run_command stops a program after this long unless told otherwise.
+const COMMAND_TIMEOUT_SECS: u64 = 60;
+/// Output beyond this is cut, so one noisy command can't eat memory.
+const MAX_COMMAND_OUTPUT: usize = 1024 * 1024;
+const MAX_READ_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Default)]
 struct AppState {
-    /// Accounts that currently have a webview.
+    /// Every account. Its chat webview exists only once it was needed.
     known_ids: Mutex<HashSet<String>>,
+    /// Account id -> the name the user gave it in the sidebar.
+    labels: Mutex<HashMap<String, String>>,
+    /// Held while a webview is created, so two callers can't race.
+    creating: Mutex<()>,
     syncing_accounts: tauri::async_runtime::Mutex<()>,
     /// Currently visible account id (the "active" one).
     active_id: Mutex<Option<String>>,
@@ -169,6 +188,7 @@ fn layout_visible(app: &tauri::AppHandle) -> Result<(), String> {
         }
         on_screen.push(tab);
     }
+    pages::touch(app, &on_screen);
     for other in every {
         if !on_screen.contains(&other) {
             if let Some(wv) = app.get_webview(&webview_label(&other)) {
@@ -197,7 +217,7 @@ fn tab_builder(
         })
         .on_page_load(|wv, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
-                tabs::page_loaded(wv.app_handle());
+                tabs::page_loaded(wv.app_handle(), wv.label(), payload.url().as_str());
             }
         });
     // Links that open a new window become a page tab under the same
@@ -237,80 +257,86 @@ fn webview_for(app: &tauri::AppHandle, id: &str) -> Result<tauri::Webview, Strin
         .ok_or_else(|| format!("no webview for account {id}"))
 }
 
-/// Ensure a child webview exists for every account and close webviews for
-/// accounts that were removed. New webviews start hidden; the visible ones
-/// are shown by `set_visible_accounts`.
-#[tauri::command]
-async fn sync_accounts(
-    app: tauri::AppHandle,
-    window: Window,
-    accounts: Vec<AccountMeta>,
-) -> Result<(), String> {
-    let url: Url = MUSE_URL.parse().map_err(|e: url::ParseError| e.to_string())?;
-    let wanted: HashSet<String> = accounts.iter().map(|a| sanitize_id(&a.id)).collect();
-
-    {
-        let state = app.state::<AppState>();
-        let _sync = state.syncing_accounts.lock().await;
-        // Never hold known_ids while Tauri waits for the UI thread.
-        let mut known = state.known_ids.lock().map_err(|e| e.to_string())?.clone();
-
-        // Close webviews for removed accounts. (Their profile data stays on disk.)
-        for id in known
-            .iter()
-            .filter(|id| !wanted.contains(*id))
-            .cloned()
-            .collect::<Vec<_>>()
-        {
-            pages::close_account(&app, &id);
-            if let Some(wv) = app.get_webview(&webview_label(&id)) {
-                wv.close().map_err(|e| e.to_string())?;
-            }
-            known.remove(&id);
-            state.known_ids.lock().map_err(|e| e.to_string())?.remove(&id);
-        }
-
-        // Create webviews for new accounts.
-        for account in &accounts {
-            let id = sanitize_id(&account.id);
-            if known.contains(&id) {
-                continue;
-            }
-            let bounds = content_bounds(&window)?;
-            let (w, h) = match bounds.size {
-                Size::Logical(s) => (s.width, s.height),
-                Size::Physical(s) => (s.width as f64, s.height as f64),
-            };
-            let builder = tab_builder(&app, &id, &id, url.clone())?;
-            let wv = window
-                .add_child(
-                    builder,
-                    LogicalPosition::new(SIDEBAR_WIDTH, TABSTRIP_HEIGHT),
-                    LogicalSize::new(w, h),
-                )
-                .map_err(|e| e.to_string())?;
-            // Start hidden; set_visible_accounts shows the visible ones.
-            let _ = wv.hide();
-            known.insert(id.clone());
-            state.known_ids.lock().map_err(|e| e.to_string())?.insert(id);
-        }
-    }
-
-    // Prune the visible list to accounts that still exist, then re-lay out.
+/// Create an account's chat webview if it doesn't exist yet (hidden).
+/// Blocks on the main thread: never call it from the main thread.
+pub(crate) fn ensure_chat(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
+    let id = sanitize_id(id);
     let known = app
         .state::<AppState>()
         .known_ids
         .lock()
         .map_err(|e| e.to_string())?
-        .clone();
+        .contains(&id);
+    if !known {
+        return Err(format!("account {id} does not exist"));
+    }
+    let state = app.state::<AppState>();
+    let _guard = state.creating.lock().map_err(|e| e.to_string())?;
+    if app.get_webview(&webview_label(&id)).is_some() {
+        return Ok(());
+    }
+    let window = app.get_window("main").ok_or("main window is gone")?;
+    let url: Url = MUSE_URL.parse().map_err(|e: url::ParseError| e.to_string())?;
+    let bounds = content_bounds(&window)?;
+    let wv = window
+        .add_child(tab_builder(app, &id, &id, url)?, bounds.position, bounds.size)
+        .map_err(|e| e.to_string())?;
+    let _ = wv.hide();
+    Ok(())
+}
+
+/// Make sure a tab has a webview: create an account's chat on first use,
+/// or wake a sleeping page tab. Never call it from the main thread.
+pub(crate) fn ensure_tab(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
+    if pages::is_page_id(id) {
+        pages::wake(app, id)
+    } else {
+        ensure_chat(app, id)
+    }
+}
+
+/// The name the user gave an account, or its id.
+pub(crate) fn account_label(app: &tauri::AppHandle, id: &str) -> String {
+    app.state::<AppState>()
+        .labels
+        .lock()
+        .ok()
+        .and_then(|l| l.get(id).cloned())
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// Record the account list and close webviews of removed accounts. Webviews
+/// are NOT created here: an account loads the first time it is shown.
+#[tauri::command]
+async fn sync_accounts(app: tauri::AppHandle, accounts: Vec<AccountMeta>) -> Result<(), String> {
+    let wanted: HashSet<String> = accounts.iter().map(|a| sanitize_id(&a.id)).collect();
     {
         let state = app.state::<AppState>();
-        let mut visible = state
+        let _sync = state.syncing_accounts.lock().await;
+        let known = state.known_ids.lock().map_err(|e| e.to_string())?.clone();
+        for id in known.iter().filter(|id| !wanted.contains(*id)) {
+            pages::close_account(&app, id);
+            if let Some(wv) = app.get_webview(&webview_label(id)) {
+                wv.close().map_err(|e| e.to_string())?;
+            }
+        }
+        *state.known_ids.lock().map_err(|e| e.to_string())? = wanted.clone();
+        *state.labels.lock().map_err(|e| e.to_string())? = accounts
+            .iter()
+            .map(|a| {
+                let id = sanitize_id(&a.id);
+                let label = a.label.clone().filter(|l| !l.trim().is_empty()).unwrap_or(id.clone());
+                (id, label)
+            })
+            .collect();
+        state
             .visible_ids
             .lock()
-            .map_err(|e| e.to_string())?;
-        visible.retain(|id| known.contains(id));
+            .map_err(|e| e.to_string())?
+            .retain(|id| wanted.contains(id));
     }
+    let ids: Vec<String> = wanted.into_iter().collect();
+    pages::restore(&app, &ids);
     layout_visible(&app)
 }
 
@@ -345,6 +371,14 @@ async fn set_visible_accounts(app: tauri::AppHandle, ids: Vec<String>) -> Result
             .map_err(|e| e.to_string())?;
         *active = Some(first.clone());
     }
+    // First time on screen: create the chat (and wake the tab it shows).
+    for id in &ids {
+        ensure_chat(&app, id)?;
+        let shown = pages::shown_tab(&app, id);
+        if shown != *id {
+            pages::wake(&app, &shown)?;
+        }
+    }
     layout_visible(&app)
 }
 
@@ -370,6 +404,7 @@ async fn set_account_skills(
     id: String,
     skills: Vec<String>,
 ) -> Result<(), String> {
+    agents::set_skills(&app, &sanitize_id(&id), skills.clone());
     let wv = match webview_for(&app, &id) {
         Ok(wv) => wv,
         // Webview not created yet; the shell keeps the preference.
@@ -414,20 +449,48 @@ async fn browser_forward(app: tauri::AppHandle, id: String) -> Result<(), String
 }
 
 /// Run a local program with explicit args (no shell parsing) and return its
-/// stdout. Runs as the user, on this machine — no SSH. A non-zero exit is
-/// an error carrying the command's stderr. Note: this blocks while the
-/// command runs; keep commands short.
+/// stdout. Runs as the user, on this machine. It never blocks the app: the
+/// program runs asynchronously, is stopped after `timeout_secs` (default 60,
+/// max 600), and its output is cut at 1 MiB. A non-zero exit is an error
+/// carrying the command's stderr.
 #[tauri::command]
-async fn run_command(program: String, args: Vec<String>) -> Result<String, String> {
-    let output = std::process::Command::new(&program)
+async fn run_command(
+    program: String,
+    args: Vec<String>,
+    timeout_secs: Option<u64>,
+) -> Result<String, String> {
+    run_program(program, args, timeout_secs).await
+}
+
+pub(crate) async fn run_program(
+    program: String,
+    args: Vec<String>,
+    timeout_secs: Option<u64>,
+) -> Result<String, String> {
+    let timeout = Duration::from_secs(timeout_secs.unwrap_or(COMMAND_TIMEOUT_SECS).clamp(1, 600));
+    let child = tokio::process::Command::new(&program)
         .args(&args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .map_err(|e| format!("failed to run {program}: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| format!("{program} was stopped after {}s", timeout.as_secs()))?
+        .map_err(|e| format!("failed to run {program}: {e}"))?;
+    let text = |bytes: &[u8]| {
+        let mut out = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_COMMAND_OUTPUT)]).to_string();
+        if bytes.len() > MAX_COMMAND_OUTPUT {
+            out.push_str("\n… (output cut at 1 MiB)");
+        }
+        out
+    };
     if output.status.success() {
-        Ok(stdout)
+        Ok(text(&output.stdout))
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let stderr = text(&output.stderr);
         Err(if stderr.trim().is_empty() {
             format!("command exited with status {}", output.status)
         } else {
@@ -436,63 +499,65 @@ async fn run_command(program: String, args: Vec<String>) -> Result<String, Strin
     }
 }
 
-/// Read a text file from the local machine.
+/// Read a text file from the local machine (up to 10 MiB).
 #[tauri::command]
 async fn read_file(path: String) -> Result<String, String> {
-    std::fs::read_to_string(&path).map_err(|e| format!("failed to read {path}: {e}"))
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("failed to read {path}: {e}"))?;
+    if meta.len() > MAX_READ_BYTES {
+        return Err(format!("{path} is larger than 10 MiB"));
+    }
+    tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| format!("failed to read {path}: {e}"))
 }
 
 /// Write a text file on the local machine.
 #[tauri::command]
 async fn write_file(path: String, content: String) -> Result<(), String> {
-    std::fs::write(&path, content).map_err(|e| format!("failed to write {path}: {e}"))
+    tokio::fs::write(&path, content)
+        .await
+        .map_err(|e| format!("failed to write {path}: {e}"))
 }
 
-/// Show a desktop notification via notify-send (Linux). Errors if
-/// notify-send is not installed.
+/// A desktop notification on any OS (tauri-plugin-notification).
+pub(crate) fn notify_user(app: &tauri::AppHandle, title: &str, body: &str) -> Result<(), String> {
+    use tauri_plugin_notification::NotificationExt;
+    app.notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show()
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
-async fn notify(title: String, body: String) -> Result<(), String> {
-    let status = std::process::Command::new("notify-send")
-        .arg(&title)
-        .arg(&body)
-        .status()
-        .map_err(|e| format!("failed to run notify-send: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("notify-send exited with status {status}"))
-    }
+async fn notify(app: tauri::AppHandle, title: String, body: String) -> Result<(), String> {
+    notify_user(&app, &title, &body)
 }
 
-/// Build the system tray icon with a Show / Quit menu. Best effort: if the
-// tray cannot be created (for example no system tray is running), the app
-// still starts and works.
-fn build_tray(app: &tauri::App) -> Result<(), String> {
-    use tauri::menu::MenuBuilder;
-    use tauri::tray::TrayIconBuilder;
-    let menu = MenuBuilder::new(app)
-        .text("show", "Show Muse")
-        .text("quit", "Quit")
-        .build()
+/// Ctrl+Shift+M (Cmd+Shift+M on macOS) shows or hides Muse from anywhere.
+#[cfg(desktop)]
+fn register_hotkey(app: &tauri::App) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+    #[cfg(target_os = "macos")]
+    let modifier = Modifiers::SUPER;
+    #[cfg(not(target_os = "macos"))]
+    let modifier = Modifiers::CONTROL;
+    let toggle = Shortcut::new(Some(modifier | Modifiers::SHIFT), Code::KeyM);
+    app.handle()
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(move |app, shortcut, event| {
+                    if shortcut == &toggle && event.state() == ShortcutState::Pressed {
+                        tray::toggle_window(app);
+                    }
+                })
+                .build(),
+        )
         .map_err(|e| e.to_string())?;
-    let mut builder = TrayIconBuilder::new()
-        .menu(&menu)
-        .tooltip("Muse")
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "show" => {
-                if let Some(window) = app.get_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
-            }
-            "quit" => app.exit(0),
-            _ => {}
-        });
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
-    builder.build(app).map_err(|e| e.to_string())?;
-    Ok(())
+    app.global_shortcut().register(toggle).map_err(|e| e.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -500,27 +565,41 @@ pub fn run() {
     let builder = tauri::Builder::default();
     builder
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(AppState::default())
         .manage(tabs::Tabs::default())
+        .manage(agents::Agents::default())
         .setup(|app| {
             // Localhost bridge (BRIDGE.md). Never blocks startup.
+            agents::load(app.handle());
             bridge::start(app.handle().clone());
             let handle = app.handle().clone();
             if let Some(window) = app.get_window("main") {
-                window.on_window_event(move |event| {
-                    if matches!(
-                        event,
-                        tauri::WindowEvent::Resized(_)
-                            | tauri::WindowEvent::ScaleFactorChanged { .. }
-                    ) {
+                window.on_window_event(move |event| match event {
+                    tauri::WindowEvent::Resized(_)
+                    | tauri::WindowEvent::ScaleFactorChanged { .. } => {
                         let _ = layout_visible(&handle);
                     }
+                    tauri::WindowEvent::Focused(true) => tabs::seen_on_screen(&handle),
+                    _ => {}
                 });
             }
-            // System tray (Phase 4). Best effort — a failure here must not
-            // stop the app from starting.
-            if let Err(e) = build_tray(app) {
+            // Put idle hidden page tabs to sleep, once a minute.
+            let sleeper = app.handle().clone();
+            std::thread::Builder::new()
+                .name("muse-tab-sleep".into())
+                .spawn(move || loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                    pages::sleep_idle(&sleeper);
+                })
+                .map_err(|e| e.to_string())?;
+            // System tray and the global hotkey: best effort, never fatal.
+            if let Err(e) = tray::build(app) {
                 eprintln!("tray unavailable: {e}");
+            }
+            #[cfg(desktop)]
+            if let Err(e) = register_hotkey(app) {
+                eprintln!("global hotkey unavailable: {e}");
             }
             Ok(())
         })
@@ -544,7 +623,12 @@ pub fn run() {
             run_command,
             read_file,
             write_file,
-            notify
+            notify,
+            agents::get_agent_config,
+            agents::set_plugin_enabled,
+            agents::open_agent_folder,
+            agents::get_notes,
+            agents::clear_inbox
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

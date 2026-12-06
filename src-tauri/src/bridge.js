@@ -130,5 +130,28 @@
     return { typed: describe(e), submitted: !!a.submit };
   }
 
+  // For /handoff deliver:"chat": type into the page's message box (the
+  // last visible textarea or contenteditable, where chat composers live).
+  if (a.op === "compose") {
+    const boxes = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""]'))
+      .filter((e) => visible(e) && !e.closest('[aria-hidden="true"]'));
+    const e = boxes[boxes.length - 1];
+    if (!e) return { error: "no message box on this page" };
+    e.focus();
+    if (e instanceof HTMLTextAreaElement) {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(e, a.text);
+      e.dispatchEvent(new Event("input", { bubbles: true }));
+    } else {
+      document.execCommand("selectAll", false);
+      document.execCommand("insertText", false, a.text);
+    }
+    if (a.submit) {
+      const opts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
+      e.dispatchEvent(new KeyboardEvent("keydown", opts));
+      e.dispatchEvent(new KeyboardEvent("keyup", opts));
+    }
+    return { composed: describe(e), submitted: !!a.submit };
+  }
+
   return { error: "unknown op" };
 }
