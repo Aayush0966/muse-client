@@ -59,8 +59,8 @@ HTTP status codes:
 
 ## Tabs
 
-Every account has a **chat tab** (its muse.ai webview; its `tab_id` is the
-account id) and any number of **page tabs** (`tab_id` like `page-3`). Page
+Every account has a **chat tab** (the app's own chat page, see
+[LIGHT-CHAT.md](LIGHT-CHAT.md); its `tab_id` is the account id) and any number of **page tabs** (`tab_id` like `page-3`). Page
 tabs share the account's profile, so they are signed in wherever the account
 is.
 
@@ -210,7 +210,6 @@ After that, each event has an `id`, a name and JSON `data`:
 | `claimed`, `released` | `{"tab_id", "agent"?}` |
 | `handoff` | `{"id", "from", "to", "preview"}` |
 | `approval` | `{"id", "account_id", "title"}`: waiting for the user's yes or no |
-| `approval_needed` | `{"tab_id", "message"}`: a chat is showing a permission question |
 | `note` | `{"key", "by"?, "deleted"?}` |
 | `plugin` | `{"name", "agent"}` |
 

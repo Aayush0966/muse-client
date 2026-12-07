@@ -49,6 +49,20 @@ pub(crate) const SKILLS: &[(&str, &str)] = &[
 /// Skills from public repositories, unchanged, each in its own folder with its
 /// licence. Where each came from: library/agent-skills.md.
 pub(crate) const AGENT_SKILLS: &[(&str, &str)] = &[
+    ("caveman/LICENSE.txt", include_str!("../library/agent-skills/caveman/LICENSE.txt")),
+    ("caveman/NOTICE.txt", include_str!("../library/agent-skills/caveman/NOTICE.txt")),
+    ("caveman/SKILL.md", include_str!("../library/agent-skills/caveman/SKILL.md")),
+    ("caveman-commit/LICENSE.txt", include_str!("../library/agent-skills/caveman-commit/LICENSE.txt")),
+    ("caveman-commit/NOTICE.txt", include_str!("../library/agent-skills/caveman-commit/NOTICE.txt")),
+    ("caveman-commit/SKILL.md", include_str!("../library/agent-skills/caveman-commit/SKILL.md")),
+    ("grilling/LICENSE.txt", include_str!("../library/agent-skills/grilling/LICENSE.txt")),
+    ("grilling/SKILL.md", include_str!("../library/agent-skills/grilling/SKILL.md")),
+    ("humanizer/LICENSE.txt", include_str!("../library/agent-skills/humanizer/LICENSE.txt")),
+    ("humanizer/SKILL.md", include_str!("../library/agent-skills/humanizer/SKILL.md")),
+    ("ponytail/LICENSE.txt", include_str!("../library/agent-skills/ponytail/LICENSE.txt")),
+    ("ponytail/SKILL.md", include_str!("../library/agent-skills/ponytail/SKILL.md")),
+    ("ponytail-review/LICENSE.txt", include_str!("../library/agent-skills/ponytail-review/LICENSE.txt")),
+    ("ponytail-review/SKILL.md", include_str!("../library/agent-skills/ponytail-review/SKILL.md")),
     ("frontend-design/LICENSE.txt", include_str!("../library/agent-skills/frontend-design/LICENSE.txt")),
     ("frontend-design/SKILL.md", include_str!("../library/agent-skills/frontend-design/SKILL.md")),
     ("internal-comms/LICENSE.txt", include_str!("../library/agent-skills/internal-comms/LICENSE.txt")),
@@ -104,6 +118,12 @@ pub(crate) const AGENT_SKILLS: &[(&str, &str)] = &[
 
 /// The GitHub repository a bundled skill came from.
 pub(crate) const SOURCES: &[(&str, &str)] = &[
+    ("caveman", "JuliusBrussee/caveman"),
+    ("caveman-commit", "JuliusBrussee/caveman"),
+    ("grilling", "mattpocock/skills"),
+    ("humanizer", "blader/humanizer"),
+    ("ponytail", "DietrichGebert/ponytail"),
+    ("ponytail-review", "DietrichGebert/ponytail"),
     ("receiving-code-review", "obra/superpowers"),
     ("systematic-debugging", "obra/superpowers"),
     ("test-driven-development", "obra/superpowers"),
@@ -114,3 +134,6 @@ pub(crate) const SOURCES: &[(&str, &str)] = &[
     ("pdf", "anthropics/skills"),
     ("webapp-testing", "anthropics/skills"),
 ];
+
+/// Skills that change how a Muse talks or works. They start switched off.
+pub(crate) const OPT_IN: &[&str] = &["caveman", "caveman-commit", "grilling", "humanizer", "ponytail", "ponytail-review"];

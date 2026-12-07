@@ -1,11 +1,15 @@
-import { useState, type CSSProperties, type ReactNode } from "react";
+import { createContext, useContext, useState, type CSSProperties, type ReactNode } from "react";
 import { faviconFor } from "../storage";
 
-/** A Muse's mark: its colour and initial. */
-export function Mark({ name, hue, size }: { name: string; hue: string; size?: number }) {
+/** Account id -> its Muse's picture. */
+export const Avatars = createContext<Record<string, string>>({});
+
+/** A Muse's mark: its picture, or its colour and initial. */
+export function Mark({ name, hue, size, account }: { name: string; hue: string; size?: number; account?: string }) {
+  const picture = useContext(Avatars)[account ?? ""];
   return (
     <span className="mark" style={{ "--hue": hue, ...(size ? { "--size": `${size}px` } : {}) } as CSSProperties} aria-hidden="true">
-      {name.charAt(0).toUpperCase()}
+      {picture ? <img src={picture} alt="" /> : name.charAt(0).toUpperCase()}
     </span>
   );
 }

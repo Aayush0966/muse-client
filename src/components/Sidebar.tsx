@@ -5,8 +5,9 @@ import type { Account, Approval, TabStatus, View } from "../types";
 import { Favicon, Mark } from "./bits";
 import { Icon } from "./icons";
 
-function museStatus(chat: TabStatus | undefined, busy: boolean) {
-  if (chat?.approval) return { tone: "wait", text: "Waiting for your OK" };
+function museStatus(chat: TabStatus | undefined, busy: boolean, asking: boolean) {
+  if (asking) return { tone: "wait", text: "Waiting for your OK" };
+  if (chat && !chat.signed_in) return { tone: "", text: "Not signed in" };
   if (chat?.takeover) return { tone: "wait", text: "Paused by you" };
   if (chat?.working || busy) return { tone: "work", text: "Working" };
   if (chat?.unread) return { tone: "new", text: "New reply" };
@@ -26,7 +27,7 @@ function NeedsYou({
   tabs: TabStatus[];
   onReveal: (tab: TabStatus) => void;
 }) {
-  const waiting = tabs.filter((t) => t.approval || t.attention);
+  const waiting = tabs.filter((t) => t.attention);
   if (approvals.length === 0 && waiting.length === 0) return null;
   const nameOf = (id: string | null) => accounts.find((a) => a.id === id)?.label ?? "Muse";
   const answer = (id: number, allow: boolean, always = false) =>
@@ -59,7 +60,7 @@ function NeedsYou({
       {waiting.map((t) => (
         <button key={t.tab_id} className="need link" onClick={() => onReveal(t)}>
           <span className="need-who">{nameOf(t.account_id)} is waiting</span>
-          <span className="need-detail">{t.approval ?? t.attention}</span>
+          <span className="need-detail">{t.attention}</span>
           <span className="need-go">Open to answer</span>
         </button>
       ))}
@@ -101,6 +102,7 @@ export function Sidebar({
     { view: "tools", label: "Tools" },
     { view: "skills", label: "Skills" },
     { view: "shared", label: "Shared" },
+    { view: "usage", label: "Usage" },
     { view: "settings", label: "Settings" },
   ];
   return (
@@ -140,14 +142,14 @@ export function Sidebar({
           const pages = tabs.filter((t) => t.kind === "page" && t.account_id === a.id);
           const hue = hueFor(accounts, a.id);
           const busy = pages.some((p) => p.working);
-          const status = museStatus(chat, busy);
+          const status = museStatus(chat, busy, approvals.some((r) => r.account === a.id));
           const onScreen = !view && visibleIds.includes(a.id);
           const chatShown = onScreen && (chat?.shown ?? true);
           return (
             <section key={a.id} className="muse" style={{ "--hue": hue } as CSSProperties}>
               <div className={`muse-head${chatShown ? " shown" : ""}${a.id === activeId ? " active" : ""}`}>
                 <button className="row-main" onClick={() => onShow(a.id, a.id)}>
-                  <Mark name={chat?.muse_name || a.label} hue={hue} size={34} />
+                  <Mark name={chat?.muse_name || a.label} hue={hue} size={34} account={a.id} />
                   <span className="muse-text">
                     <span className="muse-title">
                       <span className="muse-name">{chat?.muse_name || a.label}</span>
@@ -164,7 +166,7 @@ export function Sidebar({
               </div>
               {pages.map((t) => {
                 const title = t.title || shortUrl(t.url) || "New tab";
-                const tone = t.attention || t.approval ? "wait" : t.working ? "work" : t.unseen ? "new" : "";
+                const tone = t.attention ? "wait" : t.working ? "work" : t.unseen ? "new" : "";
                 const holder = t.claimed_by && accounts.find((x) => x.id === t.claimed_by)?.label;
                 return (
                   <div key={t.tab_id} className={`tab${onScreen && t.shown ? " shown" : ""}${t.asleep ? " asleep" : ""}`}>

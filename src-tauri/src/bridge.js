@@ -687,46 +687,5 @@
     return { pressed: spec.key, target: describe(e), focused };
   }
 
-  // For /handoff deliver:"chat" and Call Muse: type into the page's message box.
-  if (a.op === "compose") {
-    const boxes = Array.from(
-      document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""], [role="textbox"]'),
-    ).filter((e) => visible(e) && !e.closest('[aria-hidden="true"]'));
-    const e = boxes[boxes.length - 1];
-    if (!e) return { error: "no message box on this page" };
-    e.focus();
-    const text = String(a.text ?? "");
-    if (e instanceof HTMLTextAreaElement || e instanceof HTMLInputElement) {
-      const proto = e instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      Object.getOwnPropertyDescriptor(proto, "value").set.call(e, text);
-      try {
-        e.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
-      } catch (_) {
-        e.dispatchEvent(new Event("input", { bubbles: true }));
-      }
-    } else {
-      document.execCommand("selectAll", false);
-      const inserted = document.execCommand("insertText", false, text);
-      if (!inserted) {
-        e.textContent = text;
-        e.dispatchEvent(new Event("input", { bubbles: true }));
-      }
-    }
-    if (a.submit) {
-      const opts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
-      e.dispatchEvent(new KeyboardEvent("keydown", opts));
-      e.dispatchEvent(new KeyboardEvent("keyup", opts));
-      const remaining = tidy(e instanceof HTMLTextAreaElement || e instanceof HTMLInputElement ? e.value : e.innerText, 50);
-      if (remaining) {
-        const scope = e.closest("form") || e.parentElement?.parentElement || document;
-        const sendBtn = Array.from(scope.querySelectorAll('button, [role="button"]')).find(
-          (b) => visible(b) && !isDisabled(b) && /\b(send|submit)\b/i.test(clickLabel(b)),
-        );
-        if (sendBtn) sendBtn.click();
-      }
-    }
-    return { composed: describe(e), submitted: !!a.submit };
-  }
-
   return { error: "unknown op" };
 }

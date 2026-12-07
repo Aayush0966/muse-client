@@ -83,7 +83,7 @@ export function Toolbar({
         <span className="label">{tab?.takeover ? "Hand back" : "Take over"}</span>
       </button>
       <button className="button ask" onClick={onAsk} title="Ask a Muse for help with this tab" aria-label={`Ask ${shortName}`}>
-        <Mark name={shortName} hue={hue} />
+        <Mark name={shortName} hue={hue} account={accountId} />
         <span className="label">Ask {shortName}</span>
       </button>
     </div>

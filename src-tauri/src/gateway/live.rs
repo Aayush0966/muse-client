@@ -64,3 +64,33 @@ async fn live_send() {
         );
     }
 }
+
+/// Transcribes a recording given as raw 16 bit, 16 kHz mono audio, sent at
+/// twice the speed it was spoken.
+#[tokio::test]
+#[ignore]
+async fn live_dictation() {
+    let jar = PathBuf::from(std::env::var("MUSE_LIVE_JAR").expect("set MUSE_LIVE_JAR"));
+    let source = login::Source { id: "app".into(), label: String::new() };
+    let cookies = login::header(&login::read(&source, &jar).expect("a live login"));
+    let audio = std::fs::read(std::env::var("MUSE_LIVE_AUDIO").expect("set MUSE_LIVE_AUDIO")).expect("audio");
+    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        for piece in audio.chunks(3200) {
+            let _ = send.send(piece.to_vec());
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    });
+    let text = super::dictation::transcribe(&cookies, receive, |words| println!("so far: {words}")).await.expect("text");
+    println!("final: {text}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_usage() {
+    let jar = PathBuf::from(std::env::var("MUSE_LIVE_JAR").expect("set MUSE_LIVE_JAR"));
+    let source = login::Source { id: "app".into(), label: String::new() };
+    let cookies = login::header(&login::read(&source, &jar).expect("a live login"));
+    let usage = super::usage::read(&cookies).await.expect("usage");
+    println!("plan read; percent: {}, extra meter: {}, note: {}", usage.main.percent.is_some(), usage.extra.is_some(), usage.note.is_some());
+}

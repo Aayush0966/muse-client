@@ -8,6 +8,9 @@ import type { Account, LightStatus, Skill } from "../types";
 // Must match `package` in src-tauri/src/agents.rs.
 const folderFor = (name: string) => `muse-client-${name.toLowerCase().replace(/[^a-z0-9]/g, "-")}`;
 
+/** Repositories whose skills change how a Muse talks or works. */
+const STYLE_SOURCES = ["JuliusBrussee/caveman", "DietrichGebert/ponytail", "blader/humanizer", "mattpocock/skills"];
+
 export function SkillsView({ accounts, activeId }: { accounts: Account[]; activeId: string }) {
   const [who, setWho] = useState(activeId);
   const accountId = accounts.some((a) => a.id === who) ? who : activeId;
@@ -22,8 +25,8 @@ export function SkillsView({ accounts, activeId }: { accounts: Account[]; active
     let stale = false;
     setOnMuse(null);
     void (async () => {
-      const [light] = await invoke<LightStatus[]>("light_status", { accounts: [accountId] });
-      if (!light?.light) return;
+      const [status] = await invoke<LightStatus[]>("light_status", { accounts: [accountId] });
+      if (!status?.signed_in) return;
       const names = await invoke<string[]>("muse_skills", { account: accountId });
       if (!stale) setOnMuse(names);
     })().catch(console.error);
@@ -78,15 +81,17 @@ export function SkillsView({ accounts, activeId }: { accounts: Account[]; active
     }
   }
 
+  const styles = (s: Skill) => !!s.source && STYLE_SOURCES.includes(s.source);
   const groups = [
+    { title: "Ways of working", skills: (skills ?? []).filter(styles) },
     { title: "Everyday", skills: (skills ?? []).filter((s) => !s.source) },
-    { title: "From GitHub", skills: (skills ?? []).filter((s) => s.source) },
+    { title: "How-to, from GitHub", skills: (skills ?? []).filter((s) => s.source && !styles(s)) },
   ].filter((g) => g.skills.length > 0);
 
   return (
     <Page
       title="Skills"
-      intro="Instructions a Muse can pick up. Switched-on skills are offered through the bridge; Send puts one into the chat. With the light chat, Add copies a skill onto Muse's own computer."
+      intro="Instructions a Muse can pick up. Switched-on skills are offered through the bridge; Send puts one into the chat; Add copies one onto Muse's own computer."
       actions={
         <>
         {onMuse && (

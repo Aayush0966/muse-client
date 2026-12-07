@@ -1,4 +1,4 @@
-// The light chat: a message list and a box. The Rust side talks to Muse and
+// The chat: a message list and a box. The Rust side talks to Muse and
 // sends the whole state when something changes; only changed messages are
 // redrawn.
 import { invoke } from "@tauri-apps/api/core";
@@ -9,9 +9,9 @@ import "@fontsource-variable/newsreader/wght-italic.css";
 import { hueFor, STORAGE_ACCOUNTS } from "../storage";
 import type { Account } from "../types";
 import { copyButton, el, markdown } from "./markdown";
+import { extension, how, view as viewFile, type MuseFile as File } from "./viewer";
 import "./chat.css";
 
-type File = { path: string; kind: "image" | "audio" | "video" | "file"; name: string; bytes: number | null };
 type Card = { id: string | null; kind: string; title: string; subtitle: string | null; url: string | null; status: string | null };
 type Message = {
   seq: number;
@@ -28,15 +28,17 @@ type Message = {
   voices: string[];
   html: string | null;
 };
+type Source = { id: string; label: string };
 type Decision = { kind: string; label: string; scope: string | null };
 type Approval = { id: string; title: string; summary: string; details: [string, string][]; options: Decision[] };
 type View = {
   session: string | null;
   messages: Message[];
   approvals: Approval[];
-  connection: "connecting" | "online" | "offline";
+  connection: "connecting" | "online" | "offline" | "expired" | "signed_out";
   error: string | null;
   name: string | null;
+  avatar: string | null;
   working: boolean;
   more: boolean;
 };
@@ -79,12 +81,39 @@ function name() {
   const muse = museName();
   $("muse").textContent = muse;
   $("account").textContent = account && account.toLowerCase() !== muse.toLowerCase() ? account : "";
-  for (const mark of [$("mark"), $("empty").querySelector<HTMLElement>(".mark")!]) {
-    mark.textContent = muse.charAt(0).toUpperCase();
+  for (const mark of document.querySelectorAll<HTMLElement>(".mark")) {
+    if (portrait) {
+      const shown = mark.querySelector("img");
+      if (shown?.src !== portrait) {
+        const img = el("img");
+        img.alt = "";
+        img.src = portrait;
+        mark.replaceChildren(img);
+      }
+    } else mark.textContent = muse.charAt(0).toUpperCase();
   }
   box.placeholder = `Message ${muse}`;
   box.setAttribute("aria-label", `Message ${muse}`);
 }
+/** The Muse's picture, once fetched. */
+let portrait: string | null = null;
+let portraitOf: string | null = null;
+
+function fetchPortrait(revision: string | null) {
+  if (revision === portraitOf) return;
+  portraitOf = revision;
+  const use = (next: string | null) => {
+    if (portrait) URL.revokeObjectURL(portrait);
+    portrait = next;
+    name();
+  };
+  if (revision === null) return use(null);
+  invoke<ArrayBuffer>("muse_avatar").then(
+    (bytes) => use(URL.createObjectURL(new Blob([bytes]))),
+    () => (portraitOf = null),
+  );
+}
+
 let replyTo: Message | null = null;
 /** Sent but not yet in the history. */
 let pending: { text: string; after: number }[] = [];
@@ -109,8 +138,11 @@ function problem(text: unknown) {
 }
 
 const open = (url: string) => {
-  const command = url.startsWith("sandbox://") ? invoke("chat_save", { path: url }) : invoke("chat_open", { url });
-  command.catch(problem);
+  if (!url.startsWith("sandbox://")) return void invoke("chat_open", { url }).catch(problem);
+  const name = decodeURIComponent(url.split(/[?#]/)[0].split("/").pop() || "file");
+  const file: File = { path: url, kind: "file", name, bytes: null };
+  if (how(file) === null) return void invoke("chat_save", { path: url }).catch(problem);
+  void viewFile(file, problem);
 };
 
 async function send(text: string, inReplyTo: string | null): Promise<boolean> {
@@ -178,16 +210,27 @@ function fileView(file: File): HTMLElement {
   });
   const caption = el("figcaption");
   if (file.kind === "file") {
-    const dot = file.name.lastIndexOf(".");
-    caption.append(el("span", "ext", dot > 0 ? file.name.slice(dot + 1, dot + 5).toUpperCase() : "FILE"));
+    caption.append(el("span", "ext", extension(file.name).slice(0, 4).toUpperCase() || "FILE"));
   }
-  caption.append(el("span", "name", file.name), el("span", "faint", size(file.bytes)), save);
+  const label = el("span", "name", file.name);
+  caption.append(label, el("span", "faint", size(file.bytes)));
+  if (how(file) !== null) {
+    const look = el("button", "look", "View");
+    look.type = "button";
+    look.setAttribute("aria-label", `View ${file.name}`);
+    look.addEventListener("click", (event) => {
+      if (event.isTrusted) void viewFile(file, problem);
+    });
+    caption.append(look);
+  }
+  caption.append(save);
   if (file.kind === "image") {
     const img = el("img");
     img.alt = file.name;
     img.addEventListener("load", () => {
       if (stuck) scroller.scrollTop = scroller.scrollHeight;
     });
+    img.addEventListener("click", () => void viewFile(file, problem));
     img.dataset.path = file.path;
     nearby.observe(img);
     wrap.append(img);
@@ -388,6 +431,50 @@ function drawApprovals(approvals: Approval[]) {
   );
 }
 
+/** Logins already on this computer. */
+let sources: Source[] = [];
+
+/** The sign-in screen stands in for the whole conversation. */
+function drawSignIn(out: boolean, expired: boolean) {
+  $("signin").hidden = !out;
+  document.body.classList.toggle("signed-out", out);
+  if (!out) return;
+  const who = account || "this account";
+  $("signin").querySelector("h2")!.textContent = expired ? "Sign in again" : "Sign in to Muse";
+  $("signin").querySelector("p")!.textContent = expired
+    ? `The login for ${who} stopped working.`
+    : `Each account has its own Muse. Sign ${who} in to start chatting.`;
+  const holder = $("signin-sources");
+  const key = JSON.stringify(sources);
+  if (holder.dataset.key === key) return;
+  holder.dataset.key = key;
+  holder.replaceChildren(
+    ...sources.map((source) => {
+      const button = el("button", "", `Use ${source.label.replace(/^Login/, "the login")}`);
+      button.type = "button";
+      button.addEventListener("click", (event) => {
+        if (!event.isTrusted) return;
+        signInStatus("Checking that login…");
+        invoke("chat_sign_in", { source: source.id }).catch((e) => signInStatus(String(e), true));
+      });
+      return button;
+    }),
+  );
+}
+
+function signInStatus(text: string, bad = false) {
+  const node = $("signin-status");
+  node.textContent = text;
+  node.className = bad ? "bad" : "";
+  node.hidden = !text;
+}
+
+$("signin-web").addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  signInStatus("Finish signing in, in the window that opened.");
+  invoke("chat_sign_in_web").catch((e) => signInStatus(String(e), true));
+});
+
 function render(toEnd = false) {
   if (!view) return;
   const atEnd = toEnd || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
@@ -403,18 +490,20 @@ function render(toEnd = false) {
   $("thread").classList.toggle("busy", view.working);
   $("working").hidden = !view.working;
   $("working").textContent = `${muse} is working…`;
+  const out = view.connection === "signed_out" || view.connection === "expired";
   const empty = $("empty");
-  empty.hidden = view.messages.length > 0 || pending.length > 0;
+  empty.hidden = out || view.messages.length > 0 || pending.length > 0;
   const [title, about] =
     view.connection === "online"
       ? [`Say hello to ${muse}`, "This is the start of your conversation."]
       : view.connection === "offline"
-        ? [`Can't reach ${muse}`, "Check your connection, or open Settings and sign this account in again."]
+        ? [`Can't reach ${muse}`, "Check your connection. It will try again on its own."]
         : [`Connecting to ${muse}…`, "Fetching your conversation."];
   empty.querySelector("h2")!.textContent = title;
   empty.querySelector("p")!.textContent = about;
+  drawSignIn(out, view.connection === "expired");
   const state = $("state");
-  state.textContent = view.connection === "online" ? "" : view.connection === "offline" ? "Offline" : "Connecting…";
+  state.textContent = view.connection === "offline" ? "Offline" : view.connection === "connecting" ? "Connecting…" : "";
   state.title = view.error ?? "";
   if (view.connection === "offline" && view.error) problem(view.error);
   else if ($("problem").textContent === lastError) problem(null);
@@ -432,7 +521,11 @@ function show(next: View) {
     files.clear();
   }
   const first = !view?.messages.length;
+  const expired = next.connection === "expired" && view !== null && view.connection !== "expired";
   view = next;
+  fetchPortrait(next.avatar);
+  // The logins to offer come with a fresh subscription.
+  if (expired) void join().catch(problem);
   render(first || switched);
 }
 
@@ -444,7 +537,9 @@ async function loadChats() {
 }
 
 async function join() {
-  const { view: current, draft } = await invoke<{ view: View; draft: string | null }>("subscribe");
+  const reply = await invoke<{ view: View; draft: string | null; sources: Source[] }>("subscribe");
+  const { view: current, draft } = reply;
+  sources = reply.sources;
   show(current);
   if (draft !== null) {
     box.value = draft;
@@ -459,8 +554,68 @@ function grow() {
   box.style.height = `${Math.min(box.scrollHeight, 180)}px`;
 }
 
+/** The text that was in the box when dictation began; null when not dictating. */
+let dictating: { before: string; stopping: boolean } | null = null;
+const mic = $<HTMLButtonElement>("mic");
+
+function micState() {
+  const live = dictating !== null && !dictating.stopping;
+  mic.setAttribute("aria-pressed", String(live));
+  mic.setAttribute("aria-label", live ? "Stop dictation" : "Dictate a message");
+  mic.disabled = dictating?.stopping ?? false;
+  box.placeholder = live ? "Listening…" : `Message ${museName()}`;
+}
+
+function stopDictation(keep = true) {
+  if (!dictating) return;
+  if (keep) dictating.stopping = true;
+  else {
+    box.value = dictating.before;
+    dictating = null;
+    grow();
+  }
+  micState();
+  void invoke("dictate_stop").catch(problem);
+}
+
+mic.addEventListener("click", (event) => {
+  // Only a real click opens the microphone.
+  if (!event.isTrusted) return;
+  if (dictating) return stopDictation();
+  problem(null);
+  dictating = { before: box.value, stopping: false };
+  micState();
+  box.focus();
+  invoke("dictate_start").catch((e) => {
+    dictating = null;
+    micState();
+    problem(e);
+  });
+});
+
+function heard({ text, done, error }: { text: string; done: boolean; error: string | null }) {
+  if (!dictating) return;
+  const gap = dictating.before && !/\s$/.test(dictating.before) && text ? " " : "";
+  box.value = dictating.before + gap + text;
+  if (done) dictating = null;
+  if (error) problem(error);
+  micState();
+  grow();
+  box.scrollTop = box.scrollHeight;
+}
+
+box.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") stopDictation(false);
+});
+
 document.querySelector("form")!.addEventListener("submit", (event) => {
   event.preventDefault();
+  if (dictating) {
+    // What is on screen is what gets sent.
+    stopDictation();
+    dictating = null;
+    micState();
+  }
   const text = box.value.trim();
   if (!text) return;
   const target = replyTo?.id ?? null;
@@ -498,5 +653,18 @@ identify();
 const target = { kind: "Webview" as const, label };
 void listen<View>("chat://state", (event) => show(event.payload), { target });
 void listen("chat://compose", () => void join().catch(problem), { target });
+void listen<Parameters<typeof heard>[0]>("dictation://text", (event) => heard(event.payload), { target });
+// A sign-in finished (nothing) or was refused (why).
+void listen<string | null>(
+  "chat://signin",
+  (event) => {
+    if (event.payload) return signInStatus(event.payload, true);
+    signInStatus("");
+    view = null;
+    drawn.clear();
+    void join().then(loadChats).catch(problem);
+  },
+  { target },
+);
 join().then(() => loadChats(), problem).catch(problem);
 box.focus();

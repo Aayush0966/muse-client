@@ -17,6 +17,14 @@
       <div class="thread" id="thread"></div>
     </header>
     <main id="scroll">
+      <section id="signin" hidden>
+        <span class="mark" aria-hidden="true"></span>
+        <h2></h2>
+        <p></p>
+        <button id="signin-web" type="button">Sign in with muse.ai</button>
+        <div id="signin-sources"></div>
+        <p id="signin-status" role="status" hidden></p>
+      </section>
       <button id="older" type="button" hidden>Load earlier messages</button>
       <div id="log" aria-live="polite"></div>
       <div id="empty">
@@ -34,11 +42,22 @@
         <div id="quote" hidden><span></span><button type="button" aria-label="Cancel reply">✕</button></div>
         <form>
           <textarea id="box" rows="1" aria-label="Message Muse" placeholder="Message Muse"></textarea>
+          <button id="mic" type="button" aria-label="Dictate a message" title="Dictate (Escape cancels)" aria-pressed="false">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" /></svg>
+          </button>
           <button id="send" type="submit" aria-label="Send message" title="Send (Enter)" disabled>
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6" /></svg>
           </button>
         </form>
       </footer>
+    </div>
+    <div id="viewer" role="dialog" aria-modal="true" aria-labelledby="view-name" hidden>
+      <div class="view-head">
+        <h2 id="view-name"></h2>
+        <button id="view-save" type="button">Save</button>
+        <button id="view-close" type="button" aria-label="Close">✕</button>
+      </div>
+      <div id="view-body"></div>
     </div>
     <script type="module" src="/src/chat/main.ts"></script>
   </body>

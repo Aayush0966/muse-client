@@ -61,6 +61,20 @@ fn usable(mut jar: Vec<Cookie>) -> Option<Vec<Cookie>> {
     jar.iter().any(|c| c.name == "hatch_sess" && !c.value.is_empty()).then_some(jar)
 }
 
+/// A login from the cookies a webview holds: (domain, name, value).
+pub fn from_webview<'a>(cookies: impl Iterator<Item = (&'a str, &'a str, &'a str)>) -> Option<Vec<Cookie>> {
+    usable(
+        cookies
+            .map(|(domain, name, value)| Cookie {
+                domain: domain.to_ascii_lowercase(),
+                name: name.to_string(),
+                value: value.to_string(),
+                expires: 0,
+            })
+            .collect(),
+    )
+}
+
 /// The Netscape cookie-jar format, which WebKitGTK also uses.
 fn parse_jar(text: &str) -> Vec<Cookie> {
     text.lines()
@@ -96,7 +110,7 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Write a file only this user can read, replacing it in one step.
-pub fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+pub fn write_private(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         private_dir(dir)?;
     }
@@ -109,7 +123,7 @@ pub fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(&temporary)?.write_all(contents.as_bytes())?;
+    options.open(&temporary)?.write_all(contents.as_ref())?;
     fs::rename(temporary, path)
 }
 
@@ -179,7 +193,7 @@ fn browser_roots() -> Vec<(&'static str, PathBuf)> {
 pub fn sources(app_jar: &Path) -> Vec<Source> {
     let mut found = Vec::new();
     if read(&Source { id: "app".into(), label: String::new() }, app_jar).is_ok() {
-        found.push(Source { id: "app".into(), label: "This account's website login".into() });
+        found.push(Source { id: "app".into(), label: "Login saved in this app".into() });
     }
     for (browser, root) in browser_roots() {
         let Ok(profiles) = fs::read_dir(root) else { continue };

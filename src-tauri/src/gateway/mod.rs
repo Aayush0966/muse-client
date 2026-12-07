@@ -3,12 +3,15 @@
 pub mod auth;
 pub mod chat;
 pub mod conn;
+mod dictation;
 pub mod error;
 pub mod login;
 pub mod ops;
 pub mod proto;
 pub mod routes;
 pub mod service;
+pub(crate) mod signin;
+mod usage;
 
 #[cfg(test)]
 mod live;

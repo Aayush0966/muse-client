@@ -23,17 +23,16 @@ export type TabStatus = {
   unread: boolean;
   /** The agent (account id) that claimed this tab. */
   claimed_by: string | null;
-  /** The chat is waiting for you to allow something. */
-  approval: string | null;
-  /** A chat tab showing the light chat rather than the website. */
-  light: boolean;
+  /** A chat tab's account has a login. */
+  signed_in: boolean;
+  /** Changes with the Muse's picture (chat tabs). */
+  avatar: string | null;
 };
 export type LightStatus = {
   id: string;
   /** Another account showing the same Muse. */
   same_as: string | null;
   signed_in: boolean;
-  light: boolean;
   source: string | null;
   sources: { id: string; label: string }[];
 };
@@ -87,4 +86,8 @@ export type Approval = {
 export type Activity = { account: string | null; text: string; outcome: string; at: number };
 export type Approvals = { pending: Approval[]; history: Activity[] };
 export type Settings = { notify_approvals: boolean; notify_finished: boolean; keep_running: boolean };
-export type View = "tools" | "skills" | "shared" | "settings";
+export type View = "tools" | "skills" | "shared" | "usage" | "settings";
+
+// Mirrors Usage in src-tauri/src/gateway/usage.rs.
+export type Meter = { label: string; value: string; percent: number | null };
+export type Usage = { plan: string; main: Meter; extra: Meter | null; note: string | null };
