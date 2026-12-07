@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
-import { Page, Segmented } from "../components/bits";
+import { Mark, Page, Segmented } from "../components/bits";
+import { hueFor } from "../storage";
 import { useCommand } from "../hooks";
 import type { Account, AgentConfig, Permission, Places, Tool, ToolInput } from "../types";
 
@@ -190,7 +191,10 @@ function ToolCard({
             <span className="grants-title">When a Muse wants to use this</span>
             {accounts.map((a) => (
               <div key={a.id} className="grant">
-                <span>{a.label}</span>
+                <span>
+                  <Mark name={a.label} hue={hueFor(accounts, a.id)} size={22} />
+                  {a.label}
+                </span>
                 <Segmented
                   label={`${a.label} and ${tool.title}`}
                   value={tool.permissions[a.id] ?? "ask"}
@@ -283,6 +287,7 @@ export function ToolsView({
           </div>
         </section>
       ))}
+      {!config && <p className="empty">Reading your tools…</p>}
       {config && tools.length === 0 && <p className="empty">No tool matches “{query}”.</p>}
     </Page>
   );

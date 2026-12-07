@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { CSSProperties } from "react";
-import { hueFor, museDisplayName, shortUrl } from "../storage";
+import { hueFor, shortUrl } from "../storage";
 import type { Account, Approval, TabStatus, View } from "../types";
-import { Favicon, Orb } from "./bits";
+import { Favicon, Mark } from "./bits";
 import { Icon } from "./icons";
 
 function museStatus(chat: TabStatus | undefined, busy: boolean) {
@@ -108,7 +108,7 @@ export function Sidebar({
       <header className="side-head">
         <button className="search" onClick={onPalette}>
           <Icon name="search" size={14} />
-          <span>Go to anything</span>
+          <span>Search</span>
           <kbd>Ctrl K</kbd>
         </button>
         <button
@@ -147,9 +147,14 @@ export function Sidebar({
             <section key={a.id} className="muse" style={{ "--hue": hue } as CSSProperties}>
               <div className={`muse-head${chatShown ? " shown" : ""}${a.id === activeId ? " active" : ""}`}>
                 <button className="row-main" onClick={() => onShow(a.id, a.id)}>
-                  <Orb name={chat?.muse_name || a.label} hue={hue} working={chat?.working || busy} />
+                  <Mark name={chat?.muse_name || a.label} hue={hue} size={34} />
                   <span className="muse-text">
-                    <span className="muse-name">{museDisplayName(a.label, chat?.muse_name)}</span>
+                    <span className="muse-title">
+                      <span className="muse-name">{chat?.muse_name || a.label}</span>
+                      {chat?.muse_name && chat.muse_name.toLowerCase() !== a.label.toLowerCase() && (
+                        <span className="muse-account">{a.label}</span>
+                      )}
+                    </span>
                     <span className={`muse-status ${status.tone}`}>{status.text}</span>
                   </span>
                 </button>

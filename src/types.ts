@@ -30,6 +30,8 @@ export type TabStatus = {
 };
 export type LightStatus = {
   id: string;
+  /** Another account showing the same Muse. */
+  same_as: string | null;
   signed_in: boolean;
   light: boolean;
   source: string | null;

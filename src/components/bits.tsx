@@ -1,14 +1,10 @@
 import { useState, type CSSProperties, type ReactNode } from "react";
 import { faviconFor } from "../storage";
 
-/** A Muse's mark: its colour and initial. It breathes while working. */
-export function Orb({ name, hue, working, size = 28 }: { name: string; hue: string; working?: boolean; size?: number }) {
+/** A Muse's mark: its colour and initial. */
+export function Mark({ name, hue, size }: { name: string; hue: string; size?: number }) {
   return (
-    <span
-      className={`orb${working ? " working" : ""}`}
-      style={{ "--hue": hue, width: size, height: size, fontSize: size * 0.46 } as CSSProperties}
-      aria-hidden="true"
-    >
+    <span className="mark" style={{ "--hue": hue, ...(size ? { "--size": `${size}px` } : {}) } as CSSProperties} aria-hidden="true">
       {name.charAt(0).toUpperCase()}
     </span>
   );

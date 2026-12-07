@@ -3,7 +3,12 @@
 // redrawn.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { el, markdown } from "./markdown";
+import "@fontsource-variable/figtree";
+import "@fontsource-variable/newsreader";
+import "@fontsource-variable/newsreader/wght-italic.css";
+import { hueFor, STORAGE_ACCOUNTS } from "../storage";
+import type { Account } from "../types";
+import { copyButton, el, markdown } from "./markdown";
 import "./chat.css";
 
 type File = { path: string; kind: "image" | "audio" | "video" | "file"; name: string; bytes: number | null };
@@ -43,7 +48,43 @@ const box = $<HTMLTextAreaElement>("box");
 const chats = $<HTMLSelectElement>("chats");
 const quote = $("quote");
 
+// Only this webview's events and account (the module that names it would
+// triple the page).
+const { label } = (window as unknown as { __TAURI_INTERNALS__: { metadata: { currentWebview: { label: string } } } })
+  .__TAURI_INTERNALS__.metadata.currentWebview;
+
 let view: View | null = null;
+/** The name the user gave this account. */
+let account = "";
+const museName = () => view?.name || account || "Muse";
+
+/** Take this account's colour and name from the interface's account list. */
+function identify() {
+  let accounts: Account[] = [];
+  try {
+    accounts = JSON.parse(localStorage.getItem(STORAGE_ACCOUNTS) ?? "[]") as Account[];
+  } catch {
+    // Keep the neutral colour.
+  }
+  const id = label.replace(/^muse-/, "");
+  const mine = accounts.find((a) => a.id === id);
+  if (mine) {
+    account = mine.label;
+    document.documentElement.style.setProperty("--hue", hueFor(accounts, id));
+  }
+  name();
+}
+
+function name() {
+  const muse = museName();
+  $("muse").textContent = muse;
+  $("account").textContent = account && account.toLowerCase() !== muse.toLowerCase() ? account : "";
+  for (const mark of [$("mark"), $("empty").querySelector<HTMLElement>(".mark")!]) {
+    mark.textContent = muse.charAt(0).toUpperCase();
+  }
+  box.placeholder = `Message ${muse}`;
+  box.setAttribute("aria-label", `Message ${muse}`);
+}
 let replyTo: Message | null = null;
 /** Sent but not yet in the history. */
 let pending: { text: string; after: number }[] = [];
@@ -51,9 +92,15 @@ const drawn = new Map<number, { key: string; node: HTMLElement }>();
 const files = new Map<string, Promise<string>>();
 /** Reading the newest messages, so stay there as pictures arrive. */
 let stuck = true;
-scroller.addEventListener("scroll", () => {
-  stuck = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-});
+scroller.addEventListener(
+  "scroll",
+  () => {
+    const below = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    stuck = below < 80;
+    $("jump").hidden = below < 500;
+  },
+  { passive: true },
+);
 
 function problem(text: unknown) {
   const node = $("problem");
@@ -105,7 +152,7 @@ const nearby = new IntersectionObserver(
       const img = entry.target as HTMLImageElement;
       load(img.dataset.path!).then(
         (url) => (img.src = url),
-        (e) => img.replaceWith(el("span", "faint", `Could not show ${img.alt}: ${e}`)),
+        (e) => img.replaceWith(el("span", "missing", `Could not show ${img.alt}: ${e}`)),
       );
     }
   },
@@ -117,7 +164,7 @@ const size = (n: number | null) =>
 
 function fileView(file: File): HTMLElement {
   const wrap = el("figure", file.kind);
-  const save = el("button", "quiet", "Save");
+  const save = el("button", "", "Save");
   save.type = "button";
   save.addEventListener("click", () => {
     save.textContent = "Saving…";
@@ -130,6 +177,10 @@ function fileView(file: File): HTMLElement {
     );
   });
   const caption = el("figcaption");
+  if (file.kind === "file") {
+    const dot = file.name.lastIndexOf(".");
+    caption.append(el("span", "ext", dot > 0 ? file.name.slice(dot + 1, dot + 5).toUpperCase() : "FILE"));
+  }
   caption.append(el("span", "name", file.name), el("span", "faint", size(file.bytes)), save);
   if (file.kind === "image") {
     const img = el("img");
@@ -172,8 +223,12 @@ function cardView(card: Card): HTMLElement {
   const head = el("span", "card-title", card.title);
   node.append(head);
   if (card.subtitle) node.append(el("span", "card-sub", card.subtitle));
-  const meta = [card.status, card.url && host(card.url)].filter(Boolean).join(" · ");
-  if (meta) node.append(el("span", "faint", meta));
+  const facts = [card.status, card.url && host(card.url)].filter((f): f is string => !!f);
+  if (facts.length) {
+    const meta = el("span", "card-meta");
+    meta.append(...facts.map((f) => el("span", "", f)));
+    node.append(meta);
+  }
   if (card.url) {
     (node as HTMLButtonElement).type = "button";
     node.title = card.url;
@@ -199,10 +254,9 @@ function choiceView(message: Message, options: string[], picked: string | null, 
 
 function draw(message: Message, answer: string | null, byId: Map<string, Message>): HTMLElement {
   const node = el("article", `${message.role}${message.done ? "" : " draft"}`);
-  node.title = message.at_ms ? new Date(message.at_ms).toLocaleString() : "";
   const quoted = message.reply_to ? byId.get(message.reply_to) : undefined;
   if (quoted?.text) node.append(el("blockquote", "quoted", quoted.text.slice(0, 160)));
-  if (message.push) node.append(el("span", "faint", "Sent on its own"));
+  if (message.push) node.append(el("span", "note", `${museName()} wrote first`));
   if (message.text) {
     const body = el("div", "body");
     if (message.role === "assistant") body.append(markdown(message.text, open));
@@ -233,8 +287,13 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
     const picked = choice.selected ?? (answer && choice.options.includes(answer) ? answer : null);
     node.append(choiceView(message, choice.options, picked, picked !== null || answer !== null));
   }
+  const meta = el("div", "meta");
+  if (message.at_ms) {
+    meta.append(el("time", "", new Date(message.at_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })));
+  }
+  if (message.text) meta.append(copyButton(message.text));
   if (message.role === "assistant" && message.id && message.text) {
-    const reply = el("button", "quiet reply", "Reply");
+    const reply = el("button", "", "Reply");
     reply.type = "button";
     reply.addEventListener("click", () => {
       replyTo = message;
@@ -242,8 +301,9 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
       quote.hidden = false;
       box.focus();
     });
-    node.append(reply);
+    meta.append(reply);
   }
+  node.append(meta);
   return node;
 }
 
@@ -264,10 +324,14 @@ function drawLog(messages: Message[]) {
   }
   const nodes: Node[] = [];
   let previous = "";
+  let speaker = "";
   for (const message of shown) {
-    const label = message.at_ms ? day(message.at_ms) : previous;
-    if (label !== previous) nodes.push(el("h4", "day", label));
-    previous = label;
+    const date = message.at_ms ? day(message.at_ms) : previous;
+    if (date !== previous) {
+      nodes.push(el("h4", "day", date));
+      speaker = "";
+    }
+    previous = date;
     const answer = answers.get(message.seq) ?? (pending[0]?.text ?? null);
     const key = JSON.stringify([message, answer]);
     let entry = drawn.get(message.seq);
@@ -275,6 +339,8 @@ function drawLog(messages: Message[]) {
       entry = { key, node: draw(message, answer, byId) };
       drawn.set(message.seq, entry);
     }
+    entry.node.classList.toggle("follow", message.role === speaker);
+    speaker = message.role;
     nodes.push(entry.node);
   }
   for (const entry of pending) {
@@ -332,12 +398,21 @@ function render(toEnd = false) {
   drawLog(view.messages);
   drawApprovals(view.approvals);
   $("older").hidden = !view.more;
+  name();
+  const muse = museName();
+  $("thread").classList.toggle("busy", view.working);
   $("working").hidden = !view.working;
-  const name = view.name ?? "Muse";
-  box.placeholder = `Message ${name}`;
+  $("working").textContent = `${muse} is working…`;
   const empty = $("empty");
   empty.hidden = view.messages.length > 0 || pending.length > 0;
-  empty.textContent = view.connection === "online" ? `Say hello to ${name}.` : "";
+  const [title, about] =
+    view.connection === "online"
+      ? [`Say hello to ${muse}`, "This is the start of your conversation."]
+      : view.connection === "offline"
+        ? [`Can't reach ${muse}`, "Check your connection, or open Settings and sign this account in again."]
+        : [`Connecting to ${muse}…`, "Fetching your conversation."];
+  empty.querySelector("h2")!.textContent = title;
+  empty.querySelector("p")!.textContent = about;
   const state = $("state");
   state.textContent = view.connection === "online" ? "" : view.connection === "offline" ? "Offline" : "Connecting…";
   state.title = view.error ?? "";
@@ -379,6 +454,7 @@ async function join() {
 }
 
 function grow() {
+  $<HTMLButtonElement>("send").disabled = !box.value.trim();
   box.style.height = "auto";
   box.style.height = `${Math.min(box.scrollHeight, 180)}px`;
 }
@@ -414,9 +490,11 @@ $("older").addEventListener("click", () => void invoke("get_history").catch(prob
 chats.addEventListener("focus", () => void loadChats().catch(problem));
 chats.addEventListener("change", () => void invoke("chat_switch", { session: chats.value || null }).catch(problem));
 
-// Only this webview's events (the module that names it would triple the page).
-const { label } = (window as unknown as { __TAURI_INTERNALS__: { metadata: { currentWebview: { label: string } } } })
-  .__TAURI_INTERNALS__.metadata.currentWebview;
+$("jump").addEventListener("click", () => {
+  scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+});
+window.addEventListener("storage", identify);
+identify();
 const target = { kind: "Webview" as const, label };
 void listen<View>("chat://state", (event) => show(event.payload), { target });
 void listen("chat://compose", () => void join().catch(problem), { target });

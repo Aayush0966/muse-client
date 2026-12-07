@@ -1,59 +1,11 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
-import { Orb, Page, Switch } from "../components/bits";
+import { Page, Switch } from "../components/bits";
 import { useCommand } from "../hooks";
-import { hueFor, UPDATE_REPO } from "../storage";
-import { LightChat } from "./LightChat";
+import { UPDATE_REPO } from "../storage";
+import { Accounts } from "./Accounts";
 import type { Account, Settings } from "../types";
-
-function AccountRow({
-  account,
-  hue,
-  only,
-  onRename,
-  onRemove,
-}: {
-  account: Account;
-  hue: string;
-  only: boolean;
-  onRename: (label: string) => void;
-  onRemove: () => void;
-}) {
-  const [name, setName] = useState(account.label);
-  const [sure, setSure] = useState(false);
-  const save = () => (name.trim() ? onRename(name.trim()) : setName(account.label));
-  return (
-    <article className="item">
-      <Orb name={account.label} hue={hue} />
-      <div className="item-text">
-        <input
-          className="field bare"
-          aria-label="Account name"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          onBlur={save}
-          onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-        />
-        {sure && <em>Removing signs this account out of the app.</em>}
-      </div>
-      {sure ? (
-        <>
-          <button className="button danger small" onClick={onRemove}>
-            Remove account
-          </button>
-          <button className="button quiet small" onClick={() => setSure(false)}>
-            Keep
-          </button>
-        </>
-      ) : (
-        <button className="button quiet small" disabled={only} onClick={() => setSure(true)}>
-          Remove
-        </button>
-      )}
-    </article>
-  );
-}
 
 function Option({ title, about, on, onChange }: { title: string; about: string; on: boolean; onChange: (on: boolean) => void }) {
   return (
@@ -105,11 +57,13 @@ function TabSharing() {
 
 export function SettingsView({
   accounts,
+  museNameOf,
   onAdd,
   onRename,
   onRemove,
 }: {
   accounts: Account[];
+  museNameOf: (id: string) => string | null | undefined;
   onAdd: () => void;
   onRename: (id: string, label: string) => void;
   onRemove: (id: string) => void;
@@ -137,27 +91,7 @@ export function SettingsView({
 
   return (
     <Page title="Settings" intro="Your accounts, and how Muse reaches you.">
-      <section className="group">
-        <h2>
-          Accounts
-          <button className="button quiet small" onClick={onAdd}>
-            Add account
-          </button>
-        </h2>
-        <div className="list">
-          {accounts.map((a) => (
-            <AccountRow
-              key={a.id}
-              account={a}
-              hue={hueFor(accounts, a.id)}
-              only={accounts.length <= 1}
-              onRename={(label) => onRename(a.id, label)}
-              onRemove={() => onRemove(a.id)}
-            />
-          ))}
-        </div>
-      </section>
-      <LightChat accounts={accounts} />
+      <Accounts accounts={accounts} museNameOf={museNameOf} onAdd={onAdd} onRename={onRename} onRemove={onRemove} />
       {settings && (
         <section className="group">
           <h2>
@@ -192,13 +126,21 @@ export function SettingsView({
       <section className="group">
         <h2>Shortcuts</h2>
         <dl className="shortcuts">
-          <dt>Ctrl K</dt>
+          <dt>
+            <kbd>Ctrl K</kbd>
+          </dt>
           <dd>Go to anything</dd>
-          <dt>Ctrl 1 to 9</dt>
+          <dt>
+            <kbd>Ctrl 1 to 9</kbd>
+          </dt>
           <dd>Switch account</dd>
-          <dt>Ctrl Tab</dt>
+          <dt>
+            <kbd>Ctrl Tab</kbd>
+          </dt>
           <dd>New tab</dd>
-          <dt>Ctrl Shift M</dt>
+          <dt>
+            <kbd>Ctrl Shift M</kbd>
+          </dt>
           <dd>Show or hide Muse from anywhere</dd>
         </dl>
       </section>
