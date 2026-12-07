@@ -1,8 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Page, Segmented, Switch } from "../components/bits";
 import { useCommand } from "../hooks";
-import type { Account, Skill } from "../types";
+import type { Account, LightStatus, Skill } from "../types";
+
+// Must match `package` in src-tauri/src/agents.rs.
+const folderFor = (name: string) => `muse-client-${name.toLowerCase().replace(/[^a-z0-9]/g, "-")}`;
 
 export function SkillsView({ accounts, activeId }: { accounts: Account[]; activeId: string }) {
   const [who, setWho] = useState(activeId);
@@ -10,6 +13,46 @@ export function SkillsView({ accounts, activeId }: { accounts: Account[]; active
   const [skills, refresh] = useCommand<Skill[]>("get_skills", { accountId });
   const [status, setStatus] = useState<{ name: string; text: string } | null>(null);
   const label = accounts.find((a) => a.id === accountId)?.label ?? "Muse";
+  /** Skill folders on the Muse computer; null when it can't be reached. */
+  const [onMuse, setOnMuse] = useState<string[] | null>(null);
+  const [adding, setAdding] = useState("");
+
+  useEffect(() => {
+    let stale = false;
+    setOnMuse(null);
+    void (async () => {
+      const [light] = await invoke<LightStatus[]>("light_status", { accounts: [accountId] });
+      if (!light?.light) return;
+      const names = await invoke<string[]>("muse_skills", { account: accountId });
+      if (!stale) setOnMuse(names);
+    })().catch(console.error);
+    return () => {
+      stale = true;
+    };
+  }, [accountId]);
+
+  async function copy(skill: Skill, remove: boolean) {
+    setStatus({ name: skill.name, text: remove ? "Removing…" : "Adding…" });
+    try {
+      await invoke(remove ? "muse_skill_remove" : "muse_skill_add", { account: accountId, name: skill.name });
+      const folder = folderFor(skill.name);
+      setOnMuse((names) => names && (remove ? names.filter((n) => n !== folder) : [...new Set([...names, folder])]));
+      setStatus(null);
+      return true;
+    } catch (e) {
+      setStatus({ name: skill.name, text: String(e) });
+      return false;
+    }
+  }
+
+  async function addAll() {
+    const wanted = (skills ?? []).filter((s) => s.enabled && !onMuse?.includes(folderFor(s.name)));
+    for (const [i, skill] of wanted.entries()) {
+      setAdding(`Adding ${i + 1} of ${wanted.length}…`);
+      if (!(await copy(skill, false))) break;
+    }
+    setAdding("");
+  }
 
   async function toggle(name: string, enabled: boolean) {
     await invoke("set_skill_enabled", { accountId, name, enabled }).catch(console.error);
@@ -20,11 +63,14 @@ export function SkillsView({ accounts, activeId }: { accounts: Account[]; active
   async function teach(skill: Skill) {
     setStatus({ name: skill.name, text: "Sending…" });
     try {
-      await invoke("send_to_chat", {
-        accountId,
-        text: `Please follow this from now on.\n\n${skill.content}`,
-        submit: true,
-      });
+      // A skill already on the Muse computer only needs pointing at. One with
+      // several files is copied there first, where that is possible.
+      const folder = folderFor(skill.name);
+      const there = onMuse?.includes(folder) || (!!onMuse && skill.files.length > 0 && (await copy(skill, false)));
+      const text = there
+        ? `Read .agents/skills/${folder}/SKILL.md in your files and follow it from now on.`
+        : `Please follow this from now on.\n\n${skill.content}`;
+      await invoke("send_to_chat", { accountId, text, submit: true });
       setStatus({ name: skill.name, text: "Sent" });
     } catch (e) {
       setStatus({ name: skill.name, text: String(e) });
@@ -34,11 +80,18 @@ export function SkillsView({ accounts, activeId }: { accounts: Account[]; active
   return (
     <Page
       title="Skills"
-      intro="Short instructions a Muse can pick up. Switched-on skills are offered to that Muse automatically through the bridge; Send puts one straight into its chat."
+      intro="Instructions a Muse can pick up. Switched-on skills are offered through the bridge; Send puts one into the chat. With the light chat, Add copies a skill onto Muse's own computer."
       actions={
+        <>
+        {onMuse && (
+          <button className="button" disabled={!!adding} onClick={() => void addAll()}>
+            {adding || "Add all to Muse"}
+          </button>
+        )}
         <button className="button quiet" onClick={() => void invoke("open_agent_folder", { kind: "skills" })}>
           Open folder
         </button>
+        </>
       }
     >
       <Segmented label="Which Muse" value={accountId} onChange={setWho} options={accounts.map((a) => ({ value: a.id, label: a.label }))} />
@@ -48,8 +101,19 @@ export function SkillsView({ accounts, activeId }: { accounts: Account[]; active
             <div className="item-text">
               <strong>{s.title}</strong>
               <span>{s.description}</span>
+              {s.source && <em>From github.com/{s.source}</em>}
               {status?.name === s.name && <em>{status.text}</em>}
             </div>
+            {onMuse &&
+              (onMuse.includes(folderFor(s.name)) ? (
+                <button className="button quiet small" title={`Remove from ${label}'s computer`} onClick={() => void copy(s, true)}>
+                  Remove from Muse
+                </button>
+              ) : (
+                <button className="button quiet small" title={`Copy to ${label}'s computer`} onClick={() => void copy(s, false)}>
+                  Add
+                </button>
+              ))}
             {s.enabled && (
               <button className="button quiet small" onClick={() => void teach(s)}>
                 Send

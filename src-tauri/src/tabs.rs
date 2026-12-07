@@ -100,6 +100,8 @@ pub(crate) struct TabStatus {
     claimed_by: Option<String>,
     /// The chat is waiting for the user to allow something.
     approval: Option<String>,
+    /// A chat tab showing the light chat rather than the website.
+    light: bool,
 }
 
 pub(crate) fn changed(app: &AppHandle) {
@@ -258,6 +260,21 @@ pub(crate) fn page_opened(app: &AppHandle, id: &str, account: &str, by_muse: boo
     changed(app);
 }
 
+/// The light chat received something the user has not seen.
+pub(crate) fn mark_unread(app: &AppHandle, id: &str) {
+    let newly = with(app, |inner| {
+        let tab = inner.tabs.entry(id.to_string()).or_default();
+        let newly = !tab.unread;
+        tab.unread = true;
+        newly
+    })
+    .unwrap_or(false);
+    if newly {
+        event("unread", serde_json::json!({"tab_id": id}));
+        changed(app);
+    }
+}
+
 /// The user opened the tab: clear "new" and "Muse needs you".
 pub(crate) fn seen(app: &AppHandle, id: &str) {
     with(app, |inner| {
@@ -366,7 +383,7 @@ fn track(tab: &mut Tab, working: bool, approval: Option<String>, now: Instant) -
 }
 
 /// The user is looking at this tab right now.
-fn watching(app: &AppHandle, id: &str) -> bool {
+pub(crate) fn watching(app: &AppHandle, id: &str) -> bool {
     let state = app.state::<super::AppState>();
     let focused = app
         .get_window("main")
@@ -428,6 +445,13 @@ pub(crate) fn start_monitor(app: AppHandle) {
                 continue;
             };
             for id in ids {
+                // The light chat knows its own state, opened or not.
+                if super::gateway::service::is_light(&id) {
+                    let (working, name) = super::gateway::service::status(&app, &id);
+                    set_web_status(&app, &id, working, name);
+                    sample_attention(&app, &id, working, None);
+                    continue;
+                }
                 let Ok(wv) = super::webview_for(&app, &id) else {
                     continue;
                 };
@@ -659,6 +683,7 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
                     }
                 });
                 TabStatus {
+                    light: *kind == "chat" && super::gateway::service::is_light(account),
                     tab_id: id.clone(),
                     kind,
                     account_id: account.clone(),

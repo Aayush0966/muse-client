@@ -239,7 +239,7 @@ endpoints help them cooperate instead of colliding. Identify yourself with
 | `/run_plugin` | `{"name", "params"?: {}, "agent"?, "tab_id"?}` | steps: `{"name", "steps": [{"call", "result"}], "tab_id"}`; command: `{"name", "output"}`; 409 if the user says no |
 | `/ask` | `{"message", "agent"?}` (up to 600 chars) | `{"allowed": true\|false}` once the user answers |
 | `/skills` | `{"agent"?}` | `{"skills": [{"name", "enabled", "content"}]}`: `content` is the skill's Markdown when enabled for you |
-| `/skill` | `{"name"}` | `{"name", "content"}` |
+| `/skill` | `{"name", "file"?}` | `{"name", "content", "files"}`; with `file`, that file of a folder skill |
 
 - **Handoff:** the message goes into the other account's inbox and a
   `handoff` event fires, so an agent watching `/events` picks it up at once.
@@ -311,6 +311,11 @@ A skill is a Markdown file in the skills folder: a `# Title`, one line of
 description, then the instructions. A library of them is included. All are on
 unless switched off for an account on the Skills screen: `/skills` with
 `"agent"` returns every skill, with `content` for the ones that account uses.
+
+A skill can also be a folder holding a `SKILL.md` and the files it refers to
+(the agent-skills format used on GitHub). Nine popular ones are included, with
+their sources in `src-tauri/library/agent-skills.md`. `/skills` lists these
+without `content`: load one with `/skill` when it is needed.
 
 ## User takeover
 
