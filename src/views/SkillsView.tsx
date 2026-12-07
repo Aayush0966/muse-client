@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { Page, Segmented, Switch } from "../components/bits";
 import { useCommand } from "../hooks";
+import { hueFor } from "../storage";
 import type { Account, LightStatus, Skill } from "../types";
 
 // Must match `package` in src-tauri/src/agents.rs.
@@ -77,6 +78,11 @@ export function SkillsView({ accounts, activeId }: { accounts: Account[]; active
     }
   }
 
+  const groups = [
+    { title: "Everyday", skills: (skills ?? []).filter((s) => !s.source) },
+    { title: "From GitHub", skills: (skills ?? []).filter((s) => s.source) },
+  ].filter((g) => g.skills.length > 0);
+
   return (
     <Page
       title="Skills"
@@ -94,14 +100,30 @@ export function SkillsView({ accounts, activeId }: { accounts: Account[]; active
         </>
       }
     >
-      <Segmented label="Which Muse" value={accountId} onChange={setWho} options={accounts.map((a) => ({ value: a.id, label: a.label }))} />
+      <Segmented
+        label="Which Muse"
+        value={accountId}
+        onChange={setWho}
+        options={accounts.map((a) => ({
+          value: a.id,
+          label: (
+            <>
+              <span className="swatch" style={{ "--hue": hueFor(accounts, a.id) } as CSSProperties} />
+              {a.label}
+            </>
+          ),
+        }))}
+      />
+      {groups.map((group) => (
+      <section key={group.title} className="group">
+      <h2>{group.title}</h2>
       <div className="list">
-        {skills?.map((s) => (
+        {group.skills.map((s) => (
           <article key={s.name} className="item">
             <div className="item-text">
               <strong>{s.title}</strong>
               <span>{s.description}</span>
-              {s.source && <em>From github.com/{s.source}</em>}
+              {s.source && <em>github.com/{s.source}</em>}
               {status?.name === s.name && <em>{status.text}</em>}
             </div>
             {onMuse &&
@@ -123,6 +145,9 @@ export function SkillsView({ accounts, activeId }: { accounts: Account[]; active
           </article>
         ))}
       </div>
+      </section>
+      ))}
+      {!skills && <p className="empty">Reading the skills folder…</p>}
       {skills?.length === 0 && <p className="empty">No skills. Add a Markdown file to the skills folder.</p>}
     </Page>
   );

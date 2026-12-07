@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import "@fontsource-variable/figtree";
 import "@fontsource-variable/newsreader";
+import "@fontsource-variable/newsreader/wght-italic.css";
 import "./App.css";
 import { AskMuse } from "./components/AskMuse";
 import { Palette, type Command } from "./components/Palette";
@@ -281,6 +282,7 @@ export default function App() {
         {view === "settings" && (
           <SettingsView
             accounts={accounts}
+            museNameOf={museNameOf}
             onAdd={() => {
               const account: Account = { id: crypto.randomUUID(), label: `Account ${accounts.length + 1}` };
               setShell({ accounts: [...accounts, account], activeId: account.id });
@@ -301,6 +303,7 @@ export default function App() {
                 tab={shownTab(id)}
                 hue={hueFor(accounts, id)}
                 museName={nameOf(id)}
+                shortName={museNameOf(id) || (accounts.find((a) => a.id === id)?.label ?? "Muse")}
                 onAsk={() => setAsking({ tabId: shownTab(id)?.tab_id ?? id, accountId: id })}
               />
             ))}

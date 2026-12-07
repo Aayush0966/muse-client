@@ -634,7 +634,7 @@ fn summon_muse(
     } else if url.is_empty() {
         title.clone()
     } else {
-        format!("{title} — {url}")
+        format!("{title}: {url}")
     };
     let prompt = match &note {
         Some(m) => format!("[Called to tab {tab} ({label})] {m}"),
