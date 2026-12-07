@@ -38,6 +38,7 @@
 mod agents;
 mod approvals;
 mod bridge;
+mod gateway;
 mod library;
 mod notify;
 mod pages;
@@ -462,6 +463,13 @@ pub(crate) fn ensure_chat(app: &tauri::AppHandle, id: &str) -> Result<(), String
         return Ok(());
     }
     let window = app.get_window("main").ok_or("main window is gone")?;
+    #[cfg(target_os = "linux")]
+    let gadget_session = tab_session::requested();
+    #[cfg(not(target_os = "linux"))]
+    let gadget_session = false;
+    if !gadget_session && gateway::service::is_light(&id) {
+        return open_light_chat(&window, &id);
+    }
     let start_url = if cfg!(target_os = "linux")
         && std::env::var("MUSE_CLIENT_GADGET").as_deref() == Ok("1")
     {
@@ -475,6 +483,28 @@ pub(crate) fn ensure_chat(app: &tauri::AppHandle, id: &str) -> Result<(), String
         .add_child(tab_builder(app, &id, &id, WebviewUrl::External(url))?, bounds.position, bounds.size)
         .map_err(|e| e.to_string())?;
     configure_webview(&wv);
+    let _ = wv.hide();
+    Ok(())
+}
+
+/// The light chat page. It shares the interface's web context (no profile of
+/// its own, as it holds no cookies) and can never leave that page.
+fn open_light_chat(window: &Window, id: &str) -> Result<(), String> {
+    let builder = WebviewBuilder::new(webview_label(id), WebviewUrl::App("chat.html".into()))
+        .on_navigation(|url| url.path() == "/chat.html" && url.scheme() != "https")
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
+    let bounds = content_bounds(window)?;
+    let wv = window
+        .add_child(builder, bounds.position, bounds.size)
+        .map_err(|e| e.to_string())?;
+    // A text page needs no GPU buffers, which cost real memory.
+    #[cfg(target_os = "linux")]
+    let _ = wv.with_webview(|platform| {
+        use webkit2gtk::{SettingsExt, WebViewExt};
+        if let Some(settings) = WebViewExt::settings(&platform.inner()) {
+            settings.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::Never);
+        }
+    });
     let _ = wv.hide();
     Ok(())
 }
@@ -509,6 +539,7 @@ async fn sync_accounts(app: tauri::AppHandle, accounts: Vec<AccountMeta>) -> Res
         let _sync = state.syncing_accounts.lock().await;
         let known = state.known_ids.lock().map_err(|e| e.to_string())?.clone();
         for id in known.iter().filter(|id| !wanted.contains(*id)) {
+            gateway::service::forget(&app, id);
             pages::close_account(&app, id);
             if let Some(wv) = app.get_webview(&webview_label(id)) {
                 wv.close().map_err(|e| e.to_string())?;
@@ -529,6 +560,7 @@ async fn sync_accounts(app: tauri::AppHandle, accounts: Vec<AccountMeta>) -> Res
             .map_err(|e| e.to_string())?
             .retain(|id| wanted.contains(id));
     }
+    gateway::service::sync(&app, &wanted);
     let ids: Vec<String> = wanted.into_iter().collect();
     pages::restore(&app, &ids);
     layout_visible(&app)
@@ -785,6 +817,7 @@ pub fn run() {
         .manage(tabs::Tabs::default())
         .manage(agents::Agents::default())
         .manage(approvals::Approvals::default())
+        .manage(gateway::service::Light::default())
         .setup(|app| {
             // Localhost bridge (BRIDGE.md). Never blocks startup.
             agents::load(app.handle());
@@ -878,7 +911,24 @@ pub fn run() {
             agents::open_agent_folder,
             agents::get_notes,
             agents::get_inbox,
-            agents::clear_inbox
+            agents::clear_inbox,
+            gateway::service::subscribe,
+            gateway::service::send_message,
+            gateway::service::get_history,
+            gateway::service::chat_sessions,
+            gateway::service::chat_switch,
+            gateway::service::chat_decide,
+            gateway::service::chat_file,
+            gateway::service::chat_save,
+            gateway::service::chat_open,
+            gateway::service::light_status,
+            gateway::service::light_sign_in,
+            gateway::service::light_use_website,
+            gateway::service::light_sign_out,
+            gateway::service::gateway_raw,
+            gateway::service::muse_skills,
+            gateway::service::muse_skill_add,
+            gateway::service::muse_skill_remove
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

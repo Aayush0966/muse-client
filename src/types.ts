@@ -25,6 +25,15 @@ export type TabStatus = {
   claimed_by: string | null;
   /** The chat is waiting for you to allow something. */
   approval: string | null;
+  /** A chat tab showing the light chat rather than the website. */
+  light: boolean;
+};
+export type LightStatus = {
+  id: string;
+  signed_in: boolean;
+  light: boolean;
+  source: string | null;
+  sources: { id: string; label: string }[];
 };
 
 export type Permission = "allow" | "ask" | "off";
@@ -50,7 +59,17 @@ export type AgentConfig = {
   inbox: Record<string, number>;
 };
 export type Places = { repos: string[]; folders: string[] };
-export type Skill = { name: string; title: string; description: string; enabled: boolean; content: string | null };
+export type Skill = {
+  name: string;
+  title: string;
+  description: string;
+  enabled: boolean;
+  content: string | null;
+  /** GitHub repository, for the bundled ones that have one. */
+  source: string | null;
+  /** More files than the main one (a folder skill). */
+  files: string[];
+};
 export type Note = { value: string; by: string | null; at: number };
 export type Handoff = { id: number; from: string | null; to: string; message: string; at: number };
 // Mirrors src-tauri/src/approvals.rs.
@@ -60,6 +79,7 @@ export type Approval = {
   title: string;
   detail: string;
   tool: string | null;
+  always: boolean;
   at: number;
 };
 export type Activity = { account: string | null; text: string; outcome: string; at: number };

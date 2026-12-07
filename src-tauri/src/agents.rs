@@ -158,7 +158,12 @@ fn on_path(program: &str) -> bool {
 /// waits until it is.
 fn seed_library(app: &AppHandle) {
     let mut seeded = with(app, |s| s.seeded.clone()).unwrap_or_default();
-    for (kind, files) in [("plugins", super::library::PLUGINS), ("skills", super::library::SKILLS)] {
+    let libraries = [
+        ("plugins", super::library::PLUGINS),
+        ("skills", super::library::SKILLS),
+        ("skills", super::library::AGENT_SKILLS),
+    ];
+    for (kind, files) in libraries {
         let Ok(dir) = folder(app, kind) else { continue };
         for (file, text) in files {
             let key = format!("{kind}/{file}");
@@ -174,6 +179,9 @@ fn seed_library(app: &AppHandle) {
                 continue;
             }
             let path = dir.join(file);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             let keep = path.exists() && !is_old_example(&path);
             if keep || std::fs::write(path, text).is_ok() {
                 seeded.insert(key);
@@ -339,6 +347,8 @@ pub(crate) fn clear_inbox(app: AppHandle, account_id: String) -> Result<(), Stri
 
 // ------------------------------------------------------------ skills ----
 
+/// A skill is `<name>.md`, or a folder `<name>/` with a SKILL.md and whatever
+/// else it refers to (the agent-skills format).
 fn skill_file(app: &AppHandle, name: &str) -> Option<PathBuf> {
     let clean: String = name
         .chars()
@@ -348,8 +358,12 @@ fn skill_file(app: &AppHandle, name: &str) -> Option<PathBuf> {
         return None;
     }
     let dir = folder(app, "skills").ok()?;
-    let path = dir.join(format!("{clean}.md"));
-    path.exists().then_some(path)
+    let flat = dir.join(format!("{clean}.md"));
+    if flat.is_file() {
+        return Some(flat);
+    }
+    let main = dir.join(&clean).join("SKILL.md");
+    main.is_file().then_some(main)
 }
 
 fn skill_names(app: &AppHandle) -> Vec<String> {
@@ -360,15 +374,78 @@ fn skill_names(app: &AppHandle) -> Vec<String> {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "md"))
-        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))
+        .filter_map(|p| {
+            if p.join("SKILL.md").is_file() {
+                p.file_name().and_then(|s| s.to_str()).map(String::from)
+            } else if p.extension().is_some_and(|e| e == "md") {
+                p.file_stem().and_then(|s| s.to_str()).map(String::from)
+            } else {
+                None
+            }
+        })
         .collect();
     names.sort();
+    names.dedup();
     names
+}
+
+/// The other files of a folder skill, as paths relative to it. Links are not
+/// followed, so nothing outside the folder is ever read.
+fn extra_files(root: &std::path::Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec![PathBuf::new()];
+    while let Some(relative) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(root.join(&relative)) else { continue };
+        for entry in entries.flatten() {
+            let path = relative.join(entry.file_name());
+            let Ok(kind) = entry.file_type() else { continue };
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if kind.is_dir() && path.components().count() < 4 {
+                folders.push(path);
+            } else if kind.is_file() && path.as_os_str() != "SKILL.md" {
+                let parts: Vec<_> = path.iter().map(|p| p.to_string_lossy()).collect();
+                found.push(parts.join("/"));
+            }
+            if found.len() >= 100 {
+                return found;
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The extra files of a skill; none for a single-file one.
+pub(crate) fn skill_files(app: &AppHandle, name: &str) -> Vec<String> {
+    match skill_file(app, name) {
+        Some(main) if main.file_name().is_some_and(|f| f == "SKILL.md") => {
+            main.parent().map(extra_files).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// One extra file of a folder skill.
+pub(crate) fn skill_extra(app: &AppHandle, name: &str, file: &str) -> Result<String, String> {
+    if !skill_files(app, name).iter().any(|f| f == file) {
+        return Err(format!("skill {name} has no file {file}"));
+    }
+    let main = skill_file(app, name).ok_or_else(|| format!("no skill named {name}"))?;
+    let root = main.parent().ok_or("no skill folder")?;
+    std::fs::read_to_string(root.join(file)).map_err(|e| e.to_string())
 }
 
 /// A skill file's heading and first sentence, for the list.
 fn heading(name: &str, text: &str) -> (String, String) {
+    if let Some(about) = frontmatter_description(text) {
+        let mut title = name.replace('-', " ");
+        if let Some(first) = title.get(..1) {
+            title = format!("{}{}", first.to_uppercase(), &title[1..]);
+        }
+        return (title, about.chars().take(160).collect());
+    }
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let first = lines.next().unwrap_or_default();
     let (title, about) = match first.strip_prefix('#') {
@@ -376,6 +453,51 @@ fn heading(name: &str, text: &str) -> (String, String) {
         None => (name.to_string(), Some(first)),
     };
     (title, about.unwrap_or_default().chars().take(160).collect())
+}
+
+/// The `description` of a skill written in the agent-skills format.
+fn frontmatter_description(text: &str) -> Option<String> {
+    let block = text.strip_prefix("---")?.split("\n---").next()?;
+    let mut lines = block.lines().skip_while(|l| !l.starts_with("description:"));
+    let first = lines.next()?.trim_start_matches("description:").trim();
+    // A folded value continues on indented lines.
+    let mut out = if matches!(first, ">" | "|" | ">-" | "|-") { String::new() } else { first.to_string() };
+    for line in lines.take_while(|l| l.starts_with(' ')) {
+        out.push(' ');
+        out.push_str(line.trim());
+    }
+    Some(out.trim().trim_matches(['"', '\'']).to_string())
+}
+
+/// A skill as the folder and files to put on the Muse computer, SKILL.md
+/// first. The folder is prefixed so it never replaces a skill the user already
+/// has there.
+pub(crate) fn skill_package(app: &AppHandle, name: &str) -> Result<(String, Vec<(String, String)>), String> {
+    let (folder, main) = package(name, &skill_text(app, name)?);
+    let mut files = vec![("SKILL.md".to_string(), main)];
+    for file in skill_files(app, name) {
+        // Only text can be written through the gateway.
+        if let Ok(text) = skill_extra(app, name, &file) {
+            files.push((file, text));
+        }
+    }
+    Ok((folder, files))
+}
+
+fn package(name: &str, text: &str) -> (String, String) {
+    let slug: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let folder = format!("muse-client-{slug}");
+    let content = if text.starts_with("---") {
+        text.to_string()
+    } else {
+        let (title, about) = heading(name, text);
+        format!("---\nname: {folder}\ndescription: {}\n---\n\n{text}", json!(format!("{title}. {about}")))
+    };
+    (folder, content)
 }
 
 fn skills_off(app: &AppHandle, account: &str) -> HashSet<String> {
@@ -395,10 +517,13 @@ pub(crate) fn skills_for(app: &AppHandle, account: Option<&str>) -> Result<Vec<V
                 .map(|t| t.chars().take(50_000).collect::<String>())
                 .unwrap_or_default();
             let (title, description) = heading(&name, &text);
+            let source = super::library::SOURCES.iter().find(|(n, _)| *n == name).map(|(_, repo)| *repo);
             json!({
                 "name": name,
                 "title": title,
                 "description": description,
+                "source": source,
+                "files": skill_files(app, &name),
                 "enabled": on,
                 "content": on.then_some(text),
             })
@@ -822,6 +947,30 @@ pub(crate) fn open_agent_folder(app: AppHandle, kind: String) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bundled_agent_skills_are_complete() {
+        use crate::library::{AGENT_SKILLS, SOURCES};
+        for (name, _) in SOURCES {
+            let file = |f: &str| AGENT_SKILLS.iter().find(|(path, _)| *path == format!("{name}/{f}"));
+            let (_, main) = file("SKILL.md").unwrap_or_else(|| panic!("{name} has no SKILL.md"));
+            assert!(super::frontmatter_description(main).is_some_and(|d| d.len() > 20), "{name}");
+            assert!(file("LICENSE.txt").is_some(), "{name} has no licence");
+        }
+        let folders: std::collections::HashSet<_> =
+            AGENT_SKILLS.iter().filter_map(|(path, _)| path.split('/').next()).collect();
+        assert_eq!(folders.len(), SOURCES.len());
+    }
+
+    #[test]
+    fn skills_are_read_and_packaged() {
+        let github = "---\nname: x\ndescription: >\n  Do the thing\n  well.\n---\n\n# X\n";
+        assert_eq!(super::heading("test-driven", github), ("Test driven".into(), "Do the thing well.".into()));
+        assert_eq!(super::package("test-driven", github), ("muse-client-test-driven".into(), github.into()));
+        let (folder, content) = super::package("Web research", "# Web research\nCheck sources.\n");
+        assert_eq!(folder, "muse-client-web-research");
+        assert!(content.starts_with("---\nname: muse-client-web-research\ndescription: \"Web research. Check sources.\""));
+    }
+
     use super::*;
 
     #[test]
