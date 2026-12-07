@@ -490,9 +490,16 @@ pub(crate) fn ensure_chat(app: &tauri::AppHandle, id: &str) -> Result<(), String
 /// The light chat page. It shares the interface's web context (no profile of
 /// its own, as it holds no cookies) and can never leave that page.
 fn open_light_chat(window: &Window, id: &str) -> Result<(), String> {
-    let builder = WebviewBuilder::new(webview_label(id), WebviewUrl::App("chat.html".into()))
+    #[allow(unused_mut)]
+    let mut builder = WebviewBuilder::new(webview_label(id), WebviewUrl::App("chat.html".into()))
         .on_navigation(|url| url.path() == "/chat.html" && url.scheme() != "https")
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
+    // Run in the interface's web process: each extra one costs about 150 MB.
+    // Commands are still checked against this webview's own label.
+    #[cfg(target_os = "linux")]
+    if let Some(shell) = shell_view(window) {
+        builder = builder.with_related_view(shell);
+    }
     let bounds = content_bounds(window)?;
     let wv = window
         .add_child(builder, bounds.position, bounds.size)
@@ -507,6 +514,24 @@ fn open_light_chat(window: &Window, id: &str) -> Result<(), String> {
     });
     let _ = wv.hide();
     Ok(())
+}
+
+/// The interface's own WebKit view. Never call it from the main thread.
+#[cfg(target_os = "linux")]
+fn shell_view(window: &Window) -> Option<webkit2gtk::WebView> {
+    struct Moved(webkit2gtk::WebView);
+    // SAFETY: the view is only carried to the webview builder, which Tauri
+    // reads back on the main thread; no method is called on it here.
+    unsafe impl Send for Moved {}
+    let (tx, rx) = std::sync::mpsc::channel();
+    window
+        .app_handle()
+        .get_webview("main")?
+        .with_webview(move |platform| {
+            let _ = tx.send(Moved(platform.inner()));
+        })
+        .ok()?;
+    rx.recv_timeout(Duration::from_secs(5)).ok().map(|moved| moved.0)
 }
 
 /// Make sure a tab has a webview: create an account's chat on first use,
@@ -807,6 +832,14 @@ fn register_hotkey(app: &tauri::App) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // WebKit's GPU buffer sharing costs about 90 MB per web process, which a
+    // text chat does not need. Set before WebKit starts, and only for those
+    // who use the light chat; setting the variable yourself overrides this.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && gateway::service::any_light() {
+        // SAFETY: this is the first thing the app does, on its only thread.
+        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+    }
     let builder = tauri::Builder::default();
     #[cfg(target_os = "linux")]
     let builder = builder.manage(tab_session::Sessions::default());

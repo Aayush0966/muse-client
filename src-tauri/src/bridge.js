@@ -326,6 +326,24 @@
   }
 
   if (a.op === "scroll") {
+    // App-like pages, the light chat among them, scroll a panel while the
+    // document itself stays put.
+    let panel = null;
+    if (document.documentElement.scrollHeight <= innerHeight + 1) {
+      let area = 0;
+      for (const el of document.querySelectorAll("body, body *")) {
+        if (el.scrollHeight <= el.clientHeight + 1 || el.clientHeight * el.clientWidth <= area) continue;
+        if (!/auto|scroll/.test(getComputedStyle(el).overflowY)) continue;
+        panel = el;
+        area = el.clientHeight * el.clientWidth;
+      }
+    }
+    if (panel) {
+      if (a.to === "top") panel.scrollTop = 0;
+      else if (a.to === "bottom") panel.scrollTop = panel.scrollHeight;
+      else panel.scrollTop += a.pixels === null ? Math.round(panel.clientHeight * 0.8) * (a.up ? -1 : 1) : a.pixels;
+      return { scroll_y: Math.round(panel.scrollTop), scroll_height: panel.scrollHeight };
+    }
     if (a.to === "top") scrollTo(0, 0);
     else if (a.to === "bottom") scrollTo(0, document.documentElement.scrollHeight);
     else scrollBy(0, a.pixels === null ? Math.round(innerHeight * 0.8) * (a.up ? -1 : 1) : a.pixels);

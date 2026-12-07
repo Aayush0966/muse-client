@@ -104,6 +104,15 @@ fn app_jar(app: &AppHandle, id: &str) -> PathBuf {
     crate::profile_dir(app, id).map(|d| d.join("cookies")).unwrap_or_default()
 }
 
+/// Whether any account uses the light chat.
+pub(crate) fn any_light() -> bool {
+    std::fs::read_dir(login::config_dir().join("accounts"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| entry.file_name().to_str().is_some_and(is_light))
+}
+
 /// Whether this account's chat tab is the light chat.
 pub(crate) fn is_light(id: &str) -> bool {
     cookie_file(id).is_file() && !saved(id).website

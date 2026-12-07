@@ -19,7 +19,14 @@ p, h2, h3, h4, figure, dl, dd { margin: 0; }
 .quiet:hover { color: var(--text); background: var(--raised); }
 
 header { display: flex; align-items: center; gap: 10px; padding: 6px 16px; }
-select { max-width: 60%; background: var(--ground); border: 1px solid transparent; border-radius: 8px; padding: 3px 6px; color: var(--soft); font-size: 12px; }
+select {
+  max-width: 60%; border: 1px solid transparent; border-radius: 8px; padding: 3px 22px 3px 6px; color: var(--soft); font-size: 12px;
+  appearance: none; -webkit-appearance: none;
+  background:
+    linear-gradient(45deg, transparent 50%, var(--faint) 50%) right 11px center / 4px 4px no-repeat,
+    linear-gradient(135deg, var(--faint) 50%, transparent 50%) right 7px center / 4px 4px no-repeat,
+    var(--ground);
+}
 select:hover, select:focus { border-color: var(--line); }
 #state { margin-left: auto; color: var(--wait); font-size: 12px; }
 
