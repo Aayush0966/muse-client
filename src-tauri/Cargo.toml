@@ -17,6 +17,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[dev-dependencies]
+prost-types = "0.14"
+
 [dependencies]
 # "unstable" is needed for Window::add_child (runtime child webviews).
 # "tray-icon" enables the system tray APIs used in Phase 4.
@@ -26,8 +29,19 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
 # Async run_command with a timeout (already in the tree through Tauri).
-tokio = { version = "1", features = ["process", "time", "fs"] }
+tokio = { version = "1", features = ["process", "time", "fs", "sync", "macros", "rt"] }
 tauri-plugin-notification = "2"
+# Light chat (src/gateway): talks to the Muse gateway without the website.
+# wreq gives the Chrome TLS fingerprint the gateway requires (BoringSSL; needs
+# cmake and, on Windows, NASM).
+wreq = { version = "=6.0.0-rc.31", features = ["ws"] }
+wreq-util = "=3.0.0-rc.14"
+snow = "0.10"
+prost = "0.14"
+futures-util = { version = "0.3", features = ["sink"] }
+getrandom = "0.3"
+percent-encoding = "2"
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-global-shortcut = "2"

@@ -39,7 +39,7 @@ function NeedsYou({
           <div className="need-who">
             {nameOf(r.account)} wants to {r.tool ? "run a tool" : "check with you"}
           </div>
-          {r.tool && <div className="need-title">{r.title}</div>}
+          {!r.detail.startsWith(r.title) && <div className="need-title">{r.title}</div>}
           <div className={`need-detail${r.tool ? " code" : ""}`}>{r.detail}</div>
           <div className="need-actions">
             <button className="button primary" onClick={() => answer(r.id, true)}>
@@ -48,7 +48,7 @@ function NeedsYou({
             <button className="button" onClick={() => answer(r.id, false)}>
               Deny
             </button>
-            {r.tool && r.account && (
+            {r.always && (
               <button className="button quiet" onClick={() => answer(r.id, true, true)}>
                 Always
               </button>
