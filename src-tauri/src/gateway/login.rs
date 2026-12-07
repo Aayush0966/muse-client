@@ -179,7 +179,7 @@ fn browser_roots() -> Vec<(&'static str, PathBuf)> {
 pub fn sources(app_jar: &Path) -> Vec<Source> {
     let mut found = Vec::new();
     if read(&Source { id: "app".into(), label: String::new() }, app_jar).is_ok() {
-        found.push(Source { id: "app".into(), label: "This Muse's website view".into() });
+        found.push(Source { id: "app".into(), label: "This account's website login".into() });
     }
     for (browser, root) in browser_roots() {
         let Ok(profiles) = fs::read_dir(root) else { continue };
