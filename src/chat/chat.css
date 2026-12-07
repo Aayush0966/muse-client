@@ -133,13 +133,49 @@ iframe { width: 100%; height: 340px; border: 0; border-radius: var(--r-l); box-s
 #quote button { width: 24px; height: 24px; border-radius: var(--r-s); color: var(--faint); text-align: center; }
 #quote button:hover { background: var(--high); color: var(--text); }
 form { display: flex; align-items: flex-end; gap: 10px; padding: 8px 8px 8px 17px; border-radius: var(--r-xl); background: var(--raised); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); transition: box-shadow var(--move); }
-form:focus-within { box-shadow: inset 0 0 0 1px var(--hue), var(--lift); }
+form:focus-within { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 55%, var(--edge)), var(--lift); }
 textarea { flex: 1; min-width: 0; resize: none; border: 0; outline: 0; background: transparent; padding: 7px 0; line-height: 1.55; max-height: 180px; caret-color: var(--hue); }
+/* The box around it shows focus; a second, square ring inside looked wrong. */
+textarea:focus-visible { outline: none; }
 textarea::placeholder { color: var(--faint); }
+#mic { flex: none; display: grid; place-items: center; width: 38px; height: 38px; margin-right: -4px; border-radius: var(--r-l); color: var(--faint); transition: background var(--move), color var(--move); }
+#mic:hover:not(:disabled) { background: var(--high); color: var(--text); }
+#mic[aria-pressed="true"] { background: color-mix(in srgb, var(--bad) 18%, var(--raised)); color: var(--bad); box-shadow: inset 0 0 0 1px var(--bad); }
 #send { flex: none; display: grid; place-items: center; width: 38px; height: 38px; border-radius: var(--r-l); background: var(--hue); color: var(--ink-on-hue); transition: opacity var(--move), transform var(--move), filter var(--move); }
 #send:hover:not(:disabled) { filter: brightness(1.08); }
 #send:active:not(:disabled) { transform: translateY(1px); }
 #send:disabled { background: var(--high); color: var(--faint); opacity: 1; }
+
+.signed-out .dock, .signed-out select, .signed-out #log, .signed-out #older { display: none; }
+#signin { margin: auto; display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: 400px; padding: 24px; text-align: center; }
+#signin .mark { --size: 64px; margin-bottom: 4px; }
+#signin h2 { font: 400 28px/1.15 var(--serif); }
+#signin p { color: var(--faint); font-size: 13.5px; }
+#signin-web { margin-top: 6px; padding: 10px 22px; border-radius: var(--r-l); background: var(--hue); color: var(--ink-on-hue); font-weight: 650; }
+#signin-web:hover { filter: brightness(1.08); }
+#signin-sources { display: flex; flex-direction: column; gap: 6px; align-self: stretch; }
+#signin-sources button { padding: 8px 14px; border-radius: var(--r); box-shadow: inset 0 0 0 1px var(--edge); color: var(--soft); font-size: 13px; text-align: center; }
+#signin-sources button:hover { background: var(--raised); color: var(--text); }
+#signin #signin-status { color: var(--soft); }
+#signin #signin-status.bad { color: var(--bad); }
+
+figure img { cursor: zoom-in; }
+figcaption .look { color: var(--text); background: var(--high); }
+
+#viewer { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; background: var(--canvas); }
+.view-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.view-head h2 { flex: 1; min-width: 0; font: 500 18px/1.3 var(--serif); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.view-head button { min-width: 30px; height: 30px; padding: 0 11px; border-radius: var(--r); box-shadow: inset 0 0 0 1px var(--edge); color: var(--soft); font-size: 12.5px; text-align: center; }
+.view-head button:hover { background: var(--raised); color: var(--text); }
+#view-body { flex: 1; min-height: 0; overflow: auto; padding: 18px; }
+#view-body.image, #view-body.audio, #view-body.video { display: flex; align-items: center; justify-content: center; }
+#view-body.image img, #view-body.video video { max-width: 100%; max-height: 100%; border-radius: var(--r); }
+#view-body.page { padding: 0; }
+#view-body.page iframe { width: 100%; height: 100%; border-radius: 0; box-shadow: none; }
+#view-body.markdown .body { max-width: 72ch; margin: 0 auto; }
+#view-body pre { margin: 0; font: 12.5px/1.65 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
+#view-body .table { overflow: auto; }
+#view-body > .note { margin-bottom: 10px; }
 
 @media (max-width: 460px) {
   header, main, .dock { padding-left: 14px; padding-right: 14px; }

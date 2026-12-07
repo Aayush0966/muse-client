@@ -5,6 +5,7 @@ import "@fontsource-variable/newsreader";
 import "@fontsource-variable/newsreader/wght-italic.css";
 import "./App.css";
 import { AskMuse } from "./components/AskMuse";
+import { Avatars } from "./components/bits";
 import { Palette, type Command } from "./components/Palette";
 import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
@@ -29,6 +30,7 @@ import { SettingsView } from "./views/SettingsView";
 import { SharedView } from "./views/SharedView";
 import { SkillsView } from "./views/SkillsView";
 import { ToolsView } from "./views/ToolsView";
+import { UsageView } from "./views/UsageView";
 
 type ShellState = { accounts: Account[]; activeId: string };
 
@@ -37,6 +39,40 @@ function initialState(): ShellState {
   const saved = localStorage.getItem(STORAGE_ACTIVE);
   const activeId = saved && accounts.some((a) => a.id === saved) ? saved : accounts[0].id;
   return { accounts, activeId };
+}
+
+/** Each account's Muse picture, fetched again when it changes. */
+function useAvatars(tabs: TabStatus[]) {
+  const [pictures, setPictures] = useState<Record<string, string>>({});
+  const wanted = tabs
+    .filter((t) => t.kind === "chat" && t.avatar)
+    .map((t) => `${t.account_id}:${t.avatar}`)
+    .sort()
+    .join(",");
+  useEffect(() => {
+    let stale = false;
+    const made: string[] = [];
+    void Promise.all(
+      wanted.split(",").filter(Boolean).map(async (entry) => {
+        const account = entry.slice(0, entry.lastIndexOf(":"));
+        try {
+          const url = URL.createObjectURL(new Blob([await invoke<ArrayBuffer>("muse_avatar", { account })]));
+          made.push(url);
+          return [account, url] as const;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((found) => {
+      if (!stale) setPictures(Object.fromEntries(found.filter((f) => f !== null)));
+    });
+    return () => {
+      stale = true;
+      // After the new pictures are on screen.
+      window.setTimeout(() => made.forEach(URL.revokeObjectURL), 5000);
+    };
+  }, [wanted]);
+  return pictures;
 }
 
 export default function App() {
@@ -113,6 +149,7 @@ export default function App() {
   const [approvals] = useCommand<Approvals>("get_approvals", {}, "approvals://changed");
   const [config] = useCommand<AgentConfig>("get_agent_config", { accounts: accounts.map((a) => a.id) }, "agents://changed");
 
+  const avatars = useAvatars(tabs);
   const chatOf = (id: string) => tabs.find((t) => t.kind === "chat" && t.account_id === id);
   const shownTab = (id: string) => tabs.find((t) => t.account_id === id && t.shown);
   const museNameOf = (id: string) => chatOf(id)?.muse_name;
@@ -222,7 +259,7 @@ export default function App() {
       hint: "Action",
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
-    ...(["tools", "skills", "shared", "settings"] as View[]).map((v) => ({
+    ...(["tools", "skills", "shared", "usage", "settings"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
@@ -240,6 +277,7 @@ export default function App() {
   const current = shownTab(activeId);
 
   return (
+    <Avatars.Provider value={avatars}>
     <div className="app" style={{ gridTemplateColumns: `${SIDEBAR_WIDTH_PX}px minmax(0, 1fr)` }}>
       <Sidebar
         accounts={accounts}
@@ -279,6 +317,7 @@ export default function App() {
             onSent={backToChat}
           />
         )}
+        {view === "usage" && <UsageView accounts={accounts} museNameOf={museNameOf} />}
         {view === "settings" && (
           <SettingsView
             accounts={accounts}
@@ -322,5 +361,6 @@ export default function App() {
         />
       )}
     </div>
+    </Avatars.Provider>
   );
 }

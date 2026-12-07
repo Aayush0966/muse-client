@@ -62,6 +62,9 @@ struct Saved {
     /// account -> skills turned off.
     #[serde(default)]
     skills_off: HashMap<String, HashSet<String>>,
+    /// account -> opt-in skills turned on.
+    #[serde(default)]
+    skills_on: HashMap<String, HashSet<String>>,
     /// Library files already copied, so deleted ones stay deleted.
     #[serde(default)]
     seeded: HashSet<String>,
@@ -500,18 +503,31 @@ fn package(name: &str, text: &str) -> (String, String) {
     (folder, content)
 }
 
-fn skills_off(app: &AppHandle, account: &str) -> HashSet<String> {
-    with(app, |s| s.skills_off.get(account).cloned().unwrap_or_default()).unwrap_or_default()
+fn opt_in(name: &str) -> bool {
+    super::library::OPT_IN.contains(&name)
+}
+
+/// What `account` has chosen, as (turned off, opt-ins turned on).
+fn skill_choices(app: &AppHandle, account: &str) -> (HashSet<String>, HashSet<String>) {
+    with(app, |s| {
+        let get = |map: &HashMap<String, HashSet<String>>| map.get(account).cloned().unwrap_or_default();
+        (get(&s.skills_off), get(&s.skills_on))
+    })
+    .unwrap_or_default()
+}
+
+fn uses(choices: &(HashSet<String>, HashSet<String>), name: &str) -> bool {
+    if opt_in(name) { choices.1.contains(name) } else { !choices.0.contains(name) }
 }
 
 /// Every skill, with whether `account` uses it and, for the ones it uses,
 /// the text.
 pub(crate) fn skills_for(app: &AppHandle, account: Option<&str>) -> Result<Vec<Value>, String> {
-    let off = account.map(|a| skills_off(app, a)).unwrap_or_default();
+    let choices = account.map(|a| skill_choices(app, a)).unwrap_or_default();
     Ok(skill_names(app)
         .into_iter()
         .map(|name| {
-            let on = !off.contains(&name);
+            let on = uses(&choices, &name);
             let text = skill_file(app, &name)
                 .and_then(|p| std::fs::read_to_string(p).ok())
                 .map(|t| t.chars().take(50_000).collect::<String>())
@@ -533,8 +549,8 @@ pub(crate) fn skills_for(app: &AppHandle, account: Option<&str>) -> Result<Vec<V
 
 /// Names of the skills an account uses.
 pub(crate) fn enabled_skills(app: &AppHandle, account: &str) -> Vec<String> {
-    let off = skills_off(app, account);
-    skill_names(app).into_iter().filter(|n| !off.contains(n)).collect()
+    let choices = skill_choices(app, account);
+    skill_names(app).into_iter().filter(|n| uses(&choices, n)).collect()
 }
 
 #[tauri::command]
@@ -551,11 +567,16 @@ pub(crate) fn set_skill_enabled(
 ) -> Result<(), String> {
     let account = super::sanitize_id(&account_id);
     with(&app, |s| {
-        let off = s.skills_off.entry(account).or_default();
-        if enabled {
-            off.remove(&name);
+        // The set records the choice that differs from the skill's default.
+        let (set, differs) = if opt_in(&name) {
+            (s.skills_on.entry(account).or_default(), enabled)
         } else {
-            off.insert(name);
+            (s.skills_off.entry(account).or_default(), !enabled)
+        };
+        if differs {
+            set.insert(name);
+        } else {
+            set.remove(&name);
         }
     })?;
     persist(&app);

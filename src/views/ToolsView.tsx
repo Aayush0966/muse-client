@@ -192,7 +192,7 @@ function ToolCard({
             {accounts.map((a) => (
               <div key={a.id} className="grant">
                 <span>
-                  <Mark name={a.label} hue={hueFor(accounts, a.id)} size={22} />
+                  <Mark name={a.label} hue={hueFor(accounts, a.id)} size={22} account={a.id} />
                   {a.label}
                 </span>
                 <Segmented

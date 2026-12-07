@@ -33,6 +33,8 @@ function link(href: string, open: Open): HTMLAnchorElement {
   a.title = href;
   a.addEventListener("click", (event) => {
     event.preventDefault();
+    // A script (a bridge agent) must not open files in the computer's programs.
+    if (href.startsWith("sandbox://") && !event.isTrusted) return;
     open(href);
   });
   return a;

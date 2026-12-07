@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import { Mark } from "../components/bits";
+import { useTauriEvent } from "../hooks";
 import { hueFor } from "../storage";
 import type { Account, LightStatus } from "../types";
 
@@ -30,8 +31,8 @@ function AccountCard({
   const [error, setError] = useState("");
   const save = () => (name.trim() ? onRename(name.trim()) : setName(account.label));
   const sources = status?.sources ?? [];
-  const chosen = sources.find((s) => s.id === source) ?? sources.find((s) => s.label === status?.source) ?? sources[0];
-  const light = !!status?.light;
+  const chosen = sources.find((s) => s.id === source) ?? sources[0];
+  const signedIn = !!status?.signed_in;
 
   async function run(label: string, command: string, args: Record<string, unknown>) {
     setBusy(label);
@@ -45,16 +46,12 @@ function AccountCard({
     setBusy("");
   }
 
-  const about = light
-    ? `Light chat with ${muse ?? "your Muse"}`
-    : muse
-      ? `Website view of ${muse}`
-      : "Website view";
+  const about = !status ? "" : signedIn ? `Chatting with ${muse ?? "your Muse"}` : "Not signed in";
 
   return (
     <article className="account" style={{ "--hue": hue } as CSSProperties}>
       <div className="account-head">
-        <Mark name={muse || account.label} hue={hue} />
+        <Mark name={muse || account.label} hue={hue} account={account.id} />
         <div className="account-who">
           <input
             className="field bare"
@@ -84,46 +81,36 @@ function AccountCard({
 
       {status?.same_as && (
         <p className="account-warn" role="alert">
-          This shows the same Muse as {status.same_as}. Pick this account's website login below and press Change login.
+          This shows the same Muse as {status.same_as}. Sign in again as a different one.
         </p>
       )}
 
       {status && (
         <div className="account-body">
-          <span className="label">
-            {busy || (chosen ? "Chat login" : "To use the light chat, sign in to muse.ai in this account's tab first.")}
-          </span>
-          {!busy && (
+          <button
+            className={`button small${signedIn ? "" : " primary"}`}
+            onClick={() => void run("", "sign_in_web", {})}
+          >
+            {signedIn ? "Sign in as someone else" : "Sign in with muse.ai"}
+          </button>
+          {signedIn && (
+            <button className="button quiet small" onClick={() => void run("Signing out…", "light_sign_out", {})}>
+              Sign out
+            </button>
+          )}
+          <span className="label">{busy}</span>
+          {!busy && chosen && (
             <>
-              {chosen && (
-                <>
-                  <select className="field" aria-label={`Login for ${account.label}`} value={chosen.id} onChange={(e) => setSource(e.target.value)}>
-                    {sources.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.label}
-                      </option>
-                    ))}
-                  </select>
-                  <button className={`button small${light ? "" : " primary"}`} onClick={() => void run("Connecting…", "light_sign_in", { source: chosen.id })}>
-                    {light ? "Change login" : "Use light chat"}
-                  </button>
-                </>
-              )}
-              {light && (
-                <button className="button quiet small" onClick={() => void run("Switching…", "light_use_website", { website: true })}>
-                  Use website
-                </button>
-              )}
-              {!light && status.signed_in && (
-                <button className="button small" onClick={() => void run("Switching…", "light_use_website", { website: false })}>
-                  Use saved login
-                </button>
-              )}
-              {status.signed_in && (
-                <button className="button quiet small" onClick={() => void run("Signing out…", "light_sign_out", {})}>
-                  Sign out
-                </button>
-              )}
+              <select className="field" aria-label={`A login already on this computer, for ${account.label}`} value={chosen.id} onChange={(e) => setSource(e.target.value)}>
+                {sources.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+              <button className="button quiet small" onClick={() => void run("Checking that login…", "light_sign_in", { source: chosen.id })}>
+                Use this login
+              </button>
             </>
           )}
         </div>
@@ -133,7 +120,7 @@ function AccountCard({
   );
 }
 
-/** Each account: its name, and whether its chat is the light one or muse.ai. */
+/** Each account: its name and its login. */
 export function Accounts({
   accounts,
   museNameOf,
@@ -157,6 +144,7 @@ export function Accounts({
     }
   }, [ids]);
   useEffect(() => void refresh(), [refresh]);
+  useTauriEvent("login://changed", () => void refresh());
 
   return (
     <section className="group">
@@ -167,9 +155,8 @@ export function Accounts({
         </button>
       </h2>
       <p className="group-note">
-        The light chat talks to your Muse without loading muse.ai, using far less memory. It copies a muse.ai login from
-        this computer and relies on Muse's private protocol, which can change without notice. Restart the app after
-        switching to get the full memory saving.
+        Chats connect straight to your Muse, without loading muse.ai. That relies on Muse's private protocol, which can
+        change without notice.
       </p>
       {accounts.map((a) => (
         <AccountCard

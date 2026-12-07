@@ -1,6 +1,6 @@
 // Every command is declared here so the capability files decide which webview
-// may call which: the interface gets its own, the light chat page (which
-// shows what Muse writes) only the chat ones, and web pages none.
+// may call which: the interface gets its own, the chat page (which shows what
+// Muse writes) only the chat ones, and web pages none.
 const COMMANDS: &[&str] = &[
     "gadget_session",
     "bridge_status",
@@ -53,8 +53,15 @@ const COMMANDS: &[&str] = &[
     "chat_open",
     "light_status",
     "light_sign_in",
-    "light_use_website",
     "light_sign_out",
+    "sign_in_web",
+    "chat_sign_in",
+    "chat_sign_in_web",
+    "chat_open_file",
+    "muse_avatar",
+    "muse_usage",
+    "dictate_start",
+    "dictate_stop",
     "gateway_raw",
     "muse_skills",
     "muse_skill_add",

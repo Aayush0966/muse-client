@@ -60,10 +60,10 @@ Very, very minimal and very simple. It should not take much RAM or resources. A 
 ## Architecture (short version)
 
 - Tauri v2 app, one window.
-- One webview per Muse account, each with its own isolated WebContext (separate cookies/storage).
+- One chat webview per Muse account, showing the app's own chat page (LIGHT-CHAT.md). Each account has its own profile for sign-in and page tabs.
 - A sidebar/dock for the account switcher and navigation.
 - Rust backend: window + webview management, local commands (shell, filesystem).
-- Frontend: the shell UI (sidebar, switcher, skills panel, settings) + the webviews loading muse.ai.
+- Frontend: the shell UI (sidebar, switcher, skills, usage, settings) + the chat page. muse.ai is only loaded to sign in.
 - Optional local MCP server for computer-control tools.
 - No bundled Chromium. No Electron.
 
@@ -106,4 +106,4 @@ Built and checked with `cargo check`, `cargo test` and `tsc`:
   endpoints: handoff and inbox, shared notes, tab claims, plugins and
   skills (see BRIDGE.md).
 
-Still open: screenshots on macOS and Windows, voice input, auto-update.
+Still open: screenshots on macOS and Windows, auto-update.

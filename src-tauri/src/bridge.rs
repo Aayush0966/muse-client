@@ -738,8 +738,8 @@ pub(crate) async fn run_tool(
 /// and return the object it produces. Only fixed operations exist; no
 /// caller-supplied script is ever evaluated.
 fn page(app: &AppHandle, id: &str, data: Value) -> Result<Value, Error> {
-    // The light chat takes messages directly, loaded or not.
-    if data["op"] == "compose" && super::gateway::service::is_light(id) && super::pages::account_of(app, id).as_deref() == Some(id) {
+    // Chats take messages directly, loaded or not.
+    if data["op"] == "compose" {
         let text = data["text"].as_str().unwrap_or_default();
         let done = if data["submit"] == true {
             tauri::async_runtime::block_on(super::gateway::service::send(app, id, text, None))

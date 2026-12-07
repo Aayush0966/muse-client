@@ -1,7 +1,8 @@
 // Muse client — Phases 1–4.
 //
 // One window: a React sidebar (the main webview) plus one child webview per
-// Muse account, each loading https://muse.ai.
+// Muse account, showing the chat page (gateway/), which talks to Muse
+// directly. muse.ai itself is only loaded to sign in.
 //
 // SESSION ISOLATION (Phase 1, the important part): every account's webview
 // is created with its own `data_directory` (<app_data>/profiles/<account-id>).
@@ -121,8 +122,7 @@ pub(crate) fn is_muse_url(url: &Url) -> bool {
             .is_some_and(|h| h == "muse.ai" || h.ends_with(".muse.ai"))
 }
 
-/// Enable WebRTC, MediaStream, and media playback on Linux WebKitGTK so voice
-/// calls and dictation work on https://muse.ai.
+/// Enable media playback and WebRTC for page tabs on Linux WebKitGTK.
 pub(crate) fn configure_webview(wv: &tauri::Webview) {
     #[cfg(target_os = "linux")]
     {
@@ -355,6 +355,7 @@ fn layout_visible(app: &tauri::AppHandle) -> Result<(), String> {
         on_screen.push(tab);
     }
     pages::touch(app, &on_screen);
+    gateway::service::mic_only_for(app, if covered { &[] } else { &on_screen });
     for other in every {
         if !on_screen.contains(&other) {
             if let Some(wv) = app.get_webview(&webview_label(&other)) {
@@ -463,33 +464,22 @@ pub(crate) fn ensure_chat(app: &tauri::AppHandle, id: &str) -> Result<(), String
         return Ok(());
     }
     let window = app.get_window("main").ok_or("main window is gone")?;
-    #[cfg(target_os = "linux")]
-    let gadget_session = tab_session::requested();
-    #[cfg(not(target_os = "linux"))]
-    let gadget_session = false;
-    if !gadget_session && gateway::service::is_light(&id) {
-        return open_light_chat(&window, &id);
+    // The Gadget proof of concept stands a public page in for the chat.
+    if cfg!(target_os = "linux") && std::env::var("MUSE_CLIENT_GADGET").as_deref() == Ok("1") {
+        let url: Url = "https://example.com/".parse().map_err(|e: url::ParseError| e.to_string())?;
+        let bounds = content_bounds(&window)?;
+        let wv = window
+            .add_child(tab_builder(app, &id, &id, WebviewUrl::External(url))?, bounds.position, bounds.size)
+            .map_err(|e| e.to_string())?;
+        let _ = wv.hide();
+        return Ok(());
     }
-    let start_url = if cfg!(target_os = "linux")
-        && std::env::var("MUSE_CLIENT_GADGET").as_deref() == Ok("1")
-    {
-        "https://example.com/"
-    } else {
-        MUSE_URL
-    };
-    let url: Url = start_url.parse().map_err(|e: url::ParseError| e.to_string())?;
-    let bounds = content_bounds(&window)?;
-    let wv = window
-        .add_child(tab_builder(app, &id, &id, WebviewUrl::External(url))?, bounds.position, bounds.size)
-        .map_err(|e| e.to_string())?;
-    configure_webview(&wv);
-    let _ = wv.hide();
-    Ok(())
+    open_chat(&window, &id)
 }
 
-/// The light chat page. It shares the interface's web context (no profile of
-/// its own, as it holds no cookies) and can never leave that page.
-fn open_light_chat(window: &Window, id: &str) -> Result<(), String> {
+/// The chat page. It shares the interface's web context (no profile of its
+/// own, as it holds no cookies) and can never leave that page.
+fn open_chat(window: &Window, id: &str) -> Result<(), String> {
     #[allow(unused_mut)]
     let mut builder = WebviewBuilder::new(webview_label(id), WebviewUrl::App("chat.html".into()))
         .on_navigation(|url| url.path() == "/chat.html" && url.scheme() != "https")
@@ -833,10 +823,10 @@ fn register_hotkey(app: &tauri::App) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // WebKit's GPU buffer sharing costs about 90 MB per web process, which a
-    // text chat does not need. Set before WebKit starts, and only for those
-    // who use the light chat; setting the variable yourself overrides this.
+    // text chat does not need. Set before WebKit starts; setting the variable
+    // yourself overrides this.
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && gateway::service::any_light() {
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
         // SAFETY: this is the first thing the app does, on its only thread.
         unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
     }
@@ -851,6 +841,7 @@ pub fn run() {
         .manage(agents::Agents::default())
         .manage(approvals::Approvals::default())
         .manage(gateway::service::Light::default())
+        .manage(gateway::service::Mic::default())
         .setup(|app| {
             // Localhost bridge (BRIDGE.md). Never blocks startup.
             agents::load(app.handle());
@@ -873,6 +864,8 @@ pub fn run() {
                         let _ = layout_visible(&handle);
                     }
                     tauri::WindowEvent::Focused(true) => tabs::seen_on_screen(&handle),
+                    // A sign-in window left open must not keep the app running.
+                    tauri::WindowEvent::Destroyed => gateway::signin::close(&handle, None),
                     tauri::WindowEvent::CloseRequested { api, .. }
                         if agents::settings(&handle).keep_running =>
                     {
@@ -956,8 +949,15 @@ pub fn run() {
             gateway::service::chat_open,
             gateway::service::light_status,
             gateway::service::light_sign_in,
-            gateway::service::light_use_website,
             gateway::service::light_sign_out,
+            gateway::service::sign_in_web,
+            gateway::service::chat_sign_in,
+            gateway::service::chat_sign_in_web,
+            gateway::service::chat_open_file,
+            gateway::service::muse_avatar,
+            gateway::service::muse_usage,
+            gateway::service::dictate_start,
+            gateway::service::dictate_stop,
             gateway::service::gateway_raw,
             gateway::service::muse_skills,
             gateway::service::muse_skill_add,

@@ -75,6 +75,13 @@ pub(crate) fn waiting(app: &AppHandle) -> bool {
     app.state::<Approvals>().0.lock().is_ok_and(|i| !i.pending.is_empty())
 }
 
+pub(crate) fn waiting_for(app: &AppHandle, account: &str) -> bool {
+    app.state::<Approvals>()
+        .0
+        .lock()
+        .is_ok_and(|i| i.pending.iter().any(|(request, _)| request.account.as_deref() == Some(account)))
+}
+
 /// Add a line to the activity list (newest first).
 pub(crate) fn record(app: &AppHandle, account: Option<&str>, text: String, outcome: &'static str) {
     if let Ok(mut inner) = app.state::<Approvals>().0.lock() {

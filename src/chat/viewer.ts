@@ -1,0 +1,156 @@
+// Looking at a file Muse made, without leaving the chat. Documents this page
+// cannot draw (PDF, Office) open in the computer's own program.
+import { invoke } from "@tauri-apps/api/core";
+import { el, markdown } from "./markdown";
+
+export type MuseFile = { path: string; kind: "image" | "audio" | "video" | "file"; name: string; bytes: number | null };
+
+const TEXT = new Set(
+  "txt log json yaml yml toml xml ini cfg conf env py js mjs ts tsx jsx rs sh bash zsh fish css scss c h cpp hpp java kt go rb php sql swift lua r pl diff patch tex srt vtt".split(" "),
+);
+const OUTSIDE = new Set("pdf rtf epub doc docx xls xlsx ppt pptx odt ods odp".split(" "));
+const IMAGE = new Set("png jpg jpeg gif webp bmp svg avif".split(" "));
+const AUDIO = new Set("mp3 wav ogg flac m4a opus".split(" "));
+const VIDEO = new Set("mp4 webm mov mkv".split(" "));
+/** More than this is cut, so a huge file cannot freeze the page. */
+const MOST_TEXT = 400_000;
+const MOST_ROWS = 500;
+
+export const extension = (name: string) => {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+};
+
+type How = "image" | "audio" | "video" | "page" | "markdown" | "table" | "text" | "outside" | null;
+
+/** How a file can be looked at, or null when it can only be saved. */
+export function how(file: MuseFile): How {
+  const ext = extension(file.name);
+  if (OUTSIDE.has(ext)) return "outside";
+  if (file.kind === "image" || IMAGE.has(ext)) return "image";
+  if (file.kind === "audio" || AUDIO.has(ext)) return "audio";
+  if (file.kind === "video" || VIDEO.has(ext)) return "video";
+  if (ext === "md" || ext === "markdown") return "markdown";
+  if (ext === "csv" || ext === "tsv") return "table";
+  if (ext === "html" || ext === "htm") return "page";
+  return TEXT.has(ext) ? "text" : null;
+}
+
+/** Rows of a comma or tab separated file, quotes and all. */
+export function rows(text: string, separator: string): string[][] {
+  const all: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let quoted = false;
+  for (let i = 0; i < text.length && all.length < MOST_ROWS; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c !== '"') cell += c;
+      else if (text[i + 1] === '"') cell += text[++i];
+      else quoted = false;
+    } else if (c === '"' && cell === "") quoted = true;
+    else if (c === separator) {
+      row.push(cell);
+      cell = "";
+    } else if (c === "\n") {
+      row.push(cell);
+      all.push(row);
+      row = [];
+      cell = "";
+    } else if (c !== "\r") cell += c;
+  }
+  if ((cell !== "" || row.length) && all.length < MOST_ROWS) all.push([...row, cell]);
+  return all;
+}
+
+const $ = (id: string) => document.getElementById(id)!;
+let showing: string | null = null;
+let url: string | null = null;
+let before: Element | null = null;
+
+export function closeViewer() {
+  if ($("viewer").hidden) return;
+  $("viewer").hidden = true;
+  $("view-body").replaceChildren();
+  if (url) URL.revokeObjectURL(url);
+  url = null;
+  showing = null;
+  if (before instanceof HTMLElement) before.focus();
+}
+
+async function draw(file: MuseFile, as: Exclude<How, "outside" | null>): Promise<Node> {
+  const bytes = await invoke<ArrayBuffer>("chat_file", { path: file.path });
+  if (as === "image" || as === "audio" || as === "video") {
+    const type = extension(file.name) === "svg" ? "image/svg+xml" : "";
+    url = URL.createObjectURL(new Blob([bytes], { type }));
+    if (as === "image") {
+      const img = el("img");
+      img.alt = file.name;
+      img.src = url;
+      return img;
+    }
+    const media = el(as);
+    media.controls = true;
+    media.src = url;
+    return media;
+  }
+  let text = new TextDecoder().decode(bytes);
+  const cut = text.length > MOST_TEXT;
+  if (cut) text = text.slice(0, MOST_TEXT);
+  let node: HTMLElement;
+  if (as === "page") {
+    // No scripts, no forms, no navigation: a picture made of HTML.
+    const frame = el("iframe");
+    frame.setAttribute("sandbox", "");
+    frame.title = file.name;
+    frame.srcdoc = text;
+    node = frame;
+  } else if (as === "markdown") {
+    node = el("div", "body");
+    node.append(markdown(text, (link) => void invoke("chat_open", { url: link }).catch(() => {})));
+  } else if (as === "table") {
+    node = el("div", "table");
+    const table = el("table");
+    for (const [i, row] of rows(text, extension(file.name) === "tsv" ? "\t" : ",").entries()) {
+      const tr = el("tr");
+      tr.append(...row.map((value) => el(i === 0 ? "th" : "td", "", value)));
+      table.append(tr);
+    }
+    node.append(table);
+  } else {
+    node = el("pre", "", text);
+  }
+  if (!cut) return node;
+  const both = document.createDocumentFragment();
+  both.append(el("p", "note", "Only the beginning is shown. Save the file to read all of it."), node);
+  return both;
+}
+
+/** Show a file, or hand it to the program that can. */
+export async function view(file: MuseFile, problem: (e: unknown) => void) {
+  const as = how(file);
+  if (as === null) return problem("This kind of file can only be saved.");
+  if (as === "outside") return invoke("chat_open_file", { path: file.path }).catch(problem);
+  before = document.activeElement;
+  showing = file.path;
+  $("view-name").textContent = file.name;
+  const save = $("view-save") as HTMLButtonElement;
+  save.textContent = "Save";
+  save.onclick = () =>
+    invoke("chat_save", { path: file.path }).then(() => (save.textContent = "Saved to Downloads"), problem);
+  $("view-body").className = as;
+  $("view-body").replaceChildren(el("p", "note", "Opening…"));
+  $("viewer").hidden = false;
+  $("view-close").focus();
+  try {
+    const node = await draw(file, as);
+    if (showing === file.path) $("view-body").replaceChildren(node);
+  } catch (e) {
+    if (showing === file.path) $("view-body").replaceChildren(el("p", "note", `Could not open this file: ${e}`));
+  }
+}
+
+$("view-close").addEventListener("click", closeViewer);
+window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") closeViewer();
+});

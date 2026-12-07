@@ -9,18 +9,15 @@
 // re-reads `get_tabs_status`, scheduling one re-read for when a "working"
 // state expires.
 use std::collections::HashMap;
-use std::sync::{Mutex, mpsc};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager};
 
 /// A tab shows "Muse is working" this long after the last bridge action.
 const WORKING_FOR: Duration = Duration::from_secs(5);
 const MONITOR_INTERVAL: Duration = Duration::from_millis(1000);
-const STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-const STATUS_JS: &str = include_str!("muse_status.js");
 pub(crate) const TAKEOVER_ERROR: &str = "tab is in user takeover";
 pub(crate) const CLAIMED_ERROR: &str = "tab is claimed by the other Muse";
 const CHANGED_EVENT: &str = "tabs://changed";
@@ -30,17 +27,13 @@ struct Tab {
     last_action: Option<Instant>,
     /// Like last_action, but never cleared: picks an account's default tab.
     last_used: Option<Instant>,
-    /// Live working signal extracted from the https://muse.ai chat DOM.
+    /// Whether the account's Muse is busy, as its chat reports it.
     web_working: bool,
     /// When the current stretch of web work began, and how many samples in a
     /// row have been idle since.
     web_since: Option<Instant>,
     idle_samples: u8,
-    /// The permission question the chat is showing, if any.
-    approval: Option<String>,
-    /// The last question notified, so a re-render doesn't notify twice.
-    notified: Option<(String, Instant)>,
-    /// Assistant/Muse name extracted from the account's https://muse.ai chat.
+    /// What the account's Muse is called.
     muse_name: Option<String>,
     takeover: bool,
     title: Option<String>,
@@ -98,10 +91,10 @@ pub(crate) struct TabStatus {
     unread: bool,
     /// The agent (account id) that claimed the tab, if any.
     claimed_by: Option<String>,
-    /// The chat is waiting for the user to allow something.
-    approval: Option<String>,
-    /// A chat tab showing the light chat rather than the website.
-    light: bool,
+    /// A chat tab's account has a login.
+    signed_in: bool,
+    /// Changes with the Muse's picture (chat tabs).
+    avatar: Option<String>,
 }
 
 pub(crate) fn changed(app: &AppHandle) {
@@ -117,7 +110,7 @@ pub(crate) fn needs_user(app: &AppHandle) -> bool {
             inner
                 .tabs
                 .values()
-                .any(|t| t.unread || t.attention.is_some() || t.approval.is_some() || t.unseen)
+                .any(|t| t.unread || t.attention.is_some() || t.unseen)
         })
         .unwrap_or(false)
 }
@@ -345,17 +338,10 @@ fn set_web_status(app: &AppHandle, id: &str, web_working: bool, muse_name: Optio
 const WORTH_REPORTING: Duration = Duration::from_secs(8);
 /// Idle samples in a row before the work counts as finished.
 const SETTLED: u8 = 3;
-const RENOTIFY_AFTER: Duration = Duration::from_secs(10 * 60);
 
-#[derive(PartialEq, Debug)]
-enum Alert {
-    Approval(String),
-    Finished,
-}
-
-/// Feed one sample of the chat into its tab; says what to tell the user.
-fn track(tab: &mut Tab, working: bool, approval: Option<String>, now: Instant) -> Option<Alert> {
-    let mut alert = None;
+/// Feed one sample of the chat into its tab; true when work that took a
+/// while has just finished.
+fn track(tab: &mut Tab, working: bool, now: Instant) -> bool {
     if working {
         tab.web_since.get_or_insert(now);
         tab.idle_samples = 0;
@@ -363,23 +349,10 @@ fn track(tab: &mut Tab, working: bool, approval: Option<String>, now: Instant) -
         tab.idle_samples = tab.idle_samples.saturating_add(1);
         if tab.idle_samples >= SETTLED {
             tab.web_since = None;
-            if approval.is_none() && now.duration_since(since) >= WORTH_REPORTING {
-                alert = Some(Alert::Finished);
-            }
+            return now.duration_since(since) >= WORTH_REPORTING;
         }
     }
-    if let Some(question) = &approval {
-        let repeat = tab
-            .notified
-            .as_ref()
-            .is_some_and(|(q, at)| q == question && now.duration_since(*at) < RENOTIFY_AFTER);
-        if !repeat {
-            tab.notified = Some((question.clone(), now));
-            alert = Some(Alert::Approval(question.clone()));
-        }
-    }
-    tab.approval = approval;
-    alert
+    false
 }
 
 /// The user is looking at this tab right now.
@@ -396,32 +369,20 @@ pub(crate) fn watching(app: &AppHandle, id: &str) -> bool {
         && super::pages::shown_tab(app, &account) == id
 }
 
-fn sample_attention(app: &AppHandle, id: &str, working: bool, approval: Option<String>) {
-    let (alert, differs, name) = with(app, |inner| {
+fn sample_attention(app: &AppHandle, id: &str, working: bool) {
+    let (finished, name) = with(app, |inner| {
         let tab = inner.tabs.entry(id.to_string()).or_default();
-        let differs = tab.approval != approval;
-        let alert = track(tab, working, approval, Instant::now());
-        (alert, differs, tab.muse_name.clone())
+        (track(tab, working, Instant::now()), tab.muse_name.clone())
     })
-    .unwrap_or((None, false, None));
-    if differs {
-        changed(app);
-    }
-    let Some(alert) = alert else { return };
-    let who = name.unwrap_or_else(|| super::account_label(app, id));
-    let settings = super::agents::settings(app);
-    match alert {
-        Alert::Approval(question) => {
-            event("approval_needed", serde_json::json!({"tab_id": id, "message": question}));
-            if settings.notify_approvals && !watching(app, id) {
-                super::notify::tab(app, &format!("{who} needs your OK"), &question, id);
-            }
-        }
-        Alert::Finished => {
-            if settings.notify_finished && !watching(app, id) {
-                super::notify::tab(app, &format!("{who} finished"), "Click to see the result.", id);
-            }
-        }
+    .unwrap_or((false, None));
+    // A Muse waiting for an answer is announced by approvals.rs instead.
+    if finished
+        && super::agents::settings(app).notify_finished
+        && !watching(app, id)
+        && !super::approvals::waiting_for(app, id)
+    {
+        let who = name.unwrap_or_else(|| super::account_label(app, id));
+        super::notify::tab(app, &format!("{who} finished"), "Click to see the result.", id);
     }
 }
 
@@ -430,8 +391,7 @@ fn is_newtab_url(u: &url::Url) -> bool {
         || (u.host_str() == Some("localhost") && u.path() == "/newtab.html")
 }
 
-/// Background monitor that extracts live working state and Muse identity from
-/// loaded https://muse.ai chat webviews without waking lazy/unopened accounts.
+/// Follow every account's working state and name, opened or not.
 pub(crate) fn start_monitor(app: AppHandle) {
     let _ = std::thread::Builder::new()
         .name("muse-tab-monitor".into())
@@ -445,63 +405,9 @@ pub(crate) fn start_monitor(app: AppHandle) {
                 continue;
             };
             for id in ids {
-                // The light chat knows its own state, opened or not.
-                if super::gateway::service::is_light(&id) {
-                    let (working, name) = super::gateway::service::status(&app, &id);
-                    set_web_status(&app, &id, working, name);
-                    sample_attention(&app, &id, working, None);
-                    continue;
-                }
-                let Ok(wv) = super::webview_for(&app, &id) else {
-                    continue;
-                };
-                let Ok(url) = wv.url() else {
-                    continue;
-                };
-                if !super::is_muse_url(&url) {
-                    set_web_status(&app, &id, false, None);
-                    sample_attention(&app, &id, false, None);
-                    continue;
-                }
-                let (tx, rx) = mpsc::sync_channel(1);
-                if wv
-                    .eval_with_callback(format!("({STATUS_JS})()"), move |raw| {
-                        let _ = tx.try_send(raw);
-                    })
-                    .is_err()
-                {
-                    continue;
-                }
-                let Ok(raw) = rx.recv_timeout(STATUS_PROBE_TIMEOUT) else {
-                    continue;
-                };
-                let Ok(mut v) = serde_json::from_str::<Value>(&raw) else {
-                    continue;
-                };
-                if let Some(s) = v.as_str() {
-                    let Ok(parsed) = serde_json::from_str::<Value>(s) else {
-                        continue;
-                    };
-                    v = parsed;
-                }
-                if v.get("skip").and_then(Value::as_bool) == Some(true) {
-                    continue;
-                }
-                let working = v.get("working").and_then(Value::as_bool).unwrap_or(false);
-                let muse_name = v
-                    .get("muse_name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                set_web_status(&app, &id, working, muse_name);
-                let approval = v
-                    .get("approval")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.chars().take(240).collect::<String>());
-                sample_attention(&app, &id, working, approval);
+                let (working, name) = super::gateway::service::status(&app, &id);
+                set_web_status(&app, &id, working, name);
+                sample_attention(&app, &id, working);
             }
         });
 }
@@ -557,42 +463,8 @@ pub(crate) fn takeover_ids(app: &AppHandle) -> Vec<String> {
 pub(crate) fn title_changed(app: &AppHandle, label: &str, title: String) {
     // Labels are "muse-<tab id>" (lib.rs webview_label).
     let Some(id) = label.strip_prefix("muse-") else { return };
-    // A chat whose title changes while it's out of sight (or the window is
-    // in the background) has something new: that lights the tray dot.
-    let chat = !super::pages::is_page_id(id);
-    let out_of_sight = chat && {
-        let visible = app
-            .state::<super::AppState>()
-            .visible_ids
-            .lock()
-            .map(|v| v.contains(&id.to_string()))
-            .unwrap_or(false);
-        let focused = app
-            .get_window("main")
-            .and_then(|w| w.is_focused().ok())
-            .unwrap_or(false);
-        let covered = app
-            .state::<super::AppState>()
-            .covered
-            .load(std::sync::atomic::Ordering::Relaxed);
-        covered || !visible || !focused || super::pages::shown_tab(app, id) != id
-    };
-    let newly_unread = with(app, |inner| {
-        let tab = inner.tabs.entry(id.to_string()).or_default();
-        let had_title = tab.title.is_some();
-        let different = tab.title.as_deref() != Some(title.as_str());
-        tab.title = Some(title.clone());
-        let unread = had_title && different && out_of_sight && !tab.unread;
-        if unread {
-            tab.unread = true;
-        }
-        unread
-    })
-    .unwrap_or(false);
+    with(app, |inner| inner.tabs.entry(id.to_string()).or_default().title = Some(title.clone()));
     event("tab_title", serde_json::json!({"tab_id": id, "title": title}));
-    if newly_unread {
-        event("unread", serde_json::json!({"tab_id": id}));
-    }
     changed(app);
 }
 
@@ -683,7 +555,8 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
                     }
                 });
                 TabStatus {
-                    light: *kind == "chat" && super::gateway::service::is_light(account),
+                    signed_in: *kind == "chat" && super::gateway::service::signed_in(account),
+                    avatar: if *kind == "chat" { super::gateway::service::avatar(account) } else { None },
                     tab_id: id.clone(),
                     kind,
                     account_id: account.clone(),
@@ -706,7 +579,6 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
                     asleep: sleeping.is_some(),
                     unread: tab.is_some_and(|t| t.unread),
                     claimed_by: tab.and_then(|t| t.claimed_by.clone()),
-                    approval: tab.and_then(|t| t.approval.clone()),
                 }
             })
             .collect()
@@ -780,19 +652,18 @@ mod tests {
     }
 
     #[test]
-    fn alerts_once_per_question_and_after_real_work() {
+    fn only_work_that_took_a_while_is_reported() {
         let mut tab = Tab::default();
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
-        assert_eq!(track(&mut tab, true, None, at(0)), None);
-        assert_eq!(track(&mut tab, false, None, at(20)), None);
-        assert_eq!(track(&mut tab, false, None, at(21)), None);
-        assert_eq!(track(&mut tab, false, None, at(22)), Some(Alert::Finished));
-        let q = Some("Run ls?".to_string());
-        assert_eq!(track(&mut tab, false, q.clone(), at(30)), Some(Alert::Approval("Run ls?".into())));
-        assert_eq!(track(&mut tab, false, q.clone(), at(31)), None);
-        assert_eq!(track(&mut tab, false, None, at(32)), None);
-        assert_eq!(track(&mut tab, false, q, at(33)), None);
+        assert!(!track(&mut tab, true, at(0)));
+        assert!(!track(&mut tab, false, at(20)));
+        assert!(!track(&mut tab, false, at(21)));
+        assert!(track(&mut tab, false, at(22)));
+        assert!(!track(&mut tab, true, at(30)));
+        for second in 31..=33 {
+            assert!(!track(&mut tab, false, at(second)), "a short burst");
+        }
     }
 
     #[test]

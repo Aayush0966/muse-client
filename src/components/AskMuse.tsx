@@ -96,7 +96,7 @@ export function AskMuse({
               onClick={() => setWho(a.id)}
               aria-pressed={who === a.id}
             >
-              <Mark name={museNameOf(a.id) || a.label} hue={hueFor(accounts, a.id)} />
+              <Mark name={museNameOf(a.id) || a.label} hue={hueFor(accounts, a.id)} account={a.id} />
               {nameOf(a.id)}
             </button>
           ))}
