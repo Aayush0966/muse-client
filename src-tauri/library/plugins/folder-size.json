@@ -1,0 +1,22 @@
+{
+  "name": "folder-size",
+  "title": "Folder size",
+  "group": "Files",
+  "description": "How much space a folder takes.",
+  "permission": "ask",
+  "params": {
+    "folder": {
+      "label": "Folder",
+      "type": "folder"
+    }
+  },
+  "command": {
+    "program": "du",
+    "args": [
+      "-sh",
+      "--",
+      "{{folder}}"
+    ],
+    "timeout_secs": 30
+  }
+}

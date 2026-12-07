@@ -1,0 +1,17 @@
+{
+  "name": "clipboard",
+  "title": "Read clipboard",
+  "group": "Desktop",
+  "description": "The text you last copied.",
+  "permission": "ask",
+  "params": {},
+  "command": {
+    "program": "wl-paste",
+    "args": [
+      "--no-newline",
+      "--type",
+      "text"
+    ],
+    "timeout_secs": 30
+  }
+}

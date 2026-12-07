@@ -1,0 +1,28 @@
+{
+  "name": "hacker-news",
+  "title": "Hacker News front page",
+  "group": "Web",
+  "description": "Open today's top stories and read them.",
+  "params": {},
+  "steps": [
+    {
+      "call": "navigate",
+      "args": {
+        "url": "https://news.ycombinator.com/"
+      }
+    },
+    {
+      "call": "wait",
+      "args": {
+        "timeout_ms": 15000
+      }
+    },
+    {
+      "call": "read_tab",
+      "args": {
+        "max_chars": 12000,
+        "links": true
+      }
+    }
+  ]
+}

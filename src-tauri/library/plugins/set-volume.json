@@ -1,0 +1,48 @@
+{
+  "name": "set-volume",
+  "title": "Set volume",
+  "group": "Media",
+  "description": "Change the speaker volume.",
+  "permission": "ask",
+  "params": {
+    "level": {
+      "label": "Volume",
+      "type": "choice",
+      "options": [
+        {
+          "label": "0%",
+          "value": "0%"
+        },
+        {
+          "label": "20%",
+          "value": "20%"
+        },
+        {
+          "label": "40%",
+          "value": "40%"
+        },
+        {
+          "label": "60%",
+          "value": "60%"
+        },
+        {
+          "label": "80%",
+          "value": "80%"
+        },
+        {
+          "label": "100%",
+          "value": "100%"
+        }
+      ]
+    }
+  },
+  "command": {
+    "program": "wpctl",
+    "args": [
+      "set-volume",
+      "@DEFAULT_AUDIO_SINK@",
+      "{{level}}"
+    ],
+    "timeout_secs": 30
+  }
+}

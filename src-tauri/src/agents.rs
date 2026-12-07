@@ -11,9 +11,10 @@
 //   sequence of bridge calls (a macro) or one local program with templated
 //   arguments. Only programs written into a plugin file by the user can run;
 //   the bridge still exposes no free-form shell. Each plugin can be turned
-//   off per account in the sidebar.
-// - SKILLS: Markdown files in <app_data>/skills. The sidebar's per-account
-//   skill toggles decide which ones each agent receives from /skills.
+//   set per account to Allow, Ask (approvals.rs) or Off.
+// - SKILLS: Markdown files in <app_data>/skills, all on unless turned off for
+//   an account. Agents receive theirs from /skills.
+// - LIBRARY (library.rs): the bundled tools and skills, copied in once each.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -51,14 +52,48 @@ struct Saved {
     notes: BTreeMap<String, Note>,
     #[serde(default)]
     inbox: Vec<Handoff>,
-    /// account -> plugin names it may NOT run.
+    /// account -> plugin names it may NOT run (old format, moved into
+    /// `permissions` on load).
     #[serde(default)]
     plugins_off: HashMap<String, HashSet<String>>,
-    /// account -> skill names it uses (mirrors the sidebar).
+    /// account -> plugin name -> the user's choice, when not the default.
     #[serde(default)]
-    skills: HashMap<String, Vec<String>>,
+    permissions: HashMap<String, HashMap<String, Permission>>,
+    /// account -> skills turned off.
+    #[serde(default)]
+    skills_off: HashMap<String, HashSet<String>>,
+    /// Library files already copied, so deleted ones stay deleted.
+    #[serde(default)]
+    seeded: HashSet<String>,
+    #[serde(default)]
+    settings: Settings,
     #[serde(default)]
     next_id: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Permission {
+    Allow,
+    Ask,
+    Off,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub(crate) struct Settings {
+    /// Desktop notification when Muse waits for a yes or no.
+    pub(crate) notify_approvals: bool,
+    /// Desktop notification when Muse finishes out of sight.
+    pub(crate) notify_finished: bool,
+    /// Closing the window hides it, so notifications keep coming.
+    pub(crate) keep_running: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { notify_approvals: true, notify_finished: true, keep_running: false }
+    }
 }
 
 #[derive(Default)]
@@ -95,8 +130,8 @@ fn persist(app: &AppHandle) {
     }
 }
 
-/// Read saved notes, inbox and toggles, and seed example plugin and skill
-/// files the first time.
+/// Read saved notes, inbox and choices, and copy in any library file the
+/// user doesn't have yet.
 pub(crate) fn load(app: &AppHandle) {
     if let Some(saved) = data_dir(app)
         .and_then(|d| std::fs::read_to_string(d.join(STATE_FILE)).ok())
@@ -104,49 +139,91 @@ pub(crate) fn load(app: &AppHandle) {
     {
         let _ = with(app, |s| *s = saved);
     }
-    seed_examples(app);
+    let _ = with(app, |s| {
+        for (account, off) in std::mem::take(&mut s.plugins_off) {
+            let choices = s.permissions.entry(account).or_default();
+            choices.extend(off.into_iter().map(|name| (name, Permission::Off)));
+        }
+    });
+    seed_library(app);
+    persist(app);
 }
 
-fn seed_examples(app: &AppHandle) {
-    let Some(base) = data_dir(app) else { return };
-    let plugins = base.join("plugins");
-    if !plugins.exists() && std::fs::create_dir_all(&plugins).is_ok() {
-        let _ = std::fs::write(
-            plugins.join("research-page.json"),
-            serde_json::to_string_pretty(&json!({
-                "name": "research-page",
-                "description": "Open a page in a new tab, wait for it, and read it with its links.",
-                "params": {"url": "The page to read"},
-                "steps": [
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+}
+
+/// Each library file is copied once. A tool whose program isn't installed
+/// waits until it is.
+fn seed_library(app: &AppHandle) {
+    let mut seeded = with(app, |s| s.seeded.clone()).unwrap_or_default();
+    for (kind, files) in [("plugins", super::library::PLUGINS), ("skills", super::library::SKILLS)] {
+        let Ok(dir) = folder(app, kind) else { continue };
+        for (file, text) in files {
+            let key = format!("{kind}/{file}");
+            if seeded.contains(&key) {
+                continue;
+            }
+            let missing_program = kind == "plugins"
+                && serde_json::from_str::<Plugin>(text)
+                    .ok()
+                    .and_then(|p| p.command)
+                    .is_some_and(|c| !on_path(&c.program));
+            if missing_program {
+                continue;
+            }
+            let path = dir.join(file);
+            let keep = path.exists() && !is_old_example(&path);
+            if keep || std::fs::write(path, text).is_ok() {
+                seeded.insert(key);
+            }
+        }
+    }
+    let _ = with(app, |s| s.seeded = seeded);
+}
+
+/// The three example files earlier versions wrote, still as written: safe to
+/// replace with their library versions.
+fn is_old_example(path: &std::path::Path) -> bool {
+    let (Some(name), Ok(text)) = (path.file_name().and_then(|n| n.to_str()), std::fs::read_to_string(path))
+    else {
+        return false;
+    };
+    let json = || serde_json::from_str::<Value>(&text).ok();
+    match name {
+        "git-status.json" => {
+            json().is_some_and(|v| v["description"] == "Show the git status of a repository on this laptop."
+                && v["command"]["args"] == json!(["-C", "{{repo}}", "status", "--short", "--branch"])
+                && v["command"]["program"] == "git")
+        }
+        "research-page.json" => json().is_some_and(|v| {
+            v["params"] == json!({"url": "The page to read"})
+                && v["steps"] == json!([
                     {"call": "navigate", "args": {"url": "{{url}}"}},
                     {"call": "wait", "args": {"timeout_ms": 15000}},
                     {"call": "read_tab", "args": {"max_chars": 12000, "links": true}}
-                ]
-            }))
-            .unwrap_or_default(),
-        );
-        let _ = std::fs::write(
-            plugins.join("git-status.json"),
-            serde_json::to_string_pretty(&json!({
-                "name": "git-status",
-                "description": "Show the git status of a repository on this laptop.",
-                "params": {"repo": "Path to the repository"},
-                "command": {"program": "git", "args": ["-C", "{{repo}}", "status", "--short", "--branch"], "timeout_secs": 20}
-            }))
-            .unwrap_or_default(),
-        );
+                ])
+        }),
+        "pair-work.md" => text.starts_with("# Working as a pair\n\nYou are one of two Muse agents"),
+        _ => false,
     }
-    let skills = base.join("skills");
-    if !skills.exists() && std::fs::create_dir_all(&skills).is_ok() {
-        let _ = std::fs::write(
-            skills.join("pair-work.md"),
-            "# Working as a pair\n\n\
-             You are one of two Muse agents on this laptop. Before starting, read the shared\n\
-             notes (/notes) and your inbox (/inbox). Claim a tab (/claim) before working in it\n\
-             and release it when done. Hand work to the other agent with /handoff, and write\n\
-             what you found to a note so it survives either of you forgetting.\n",
-        );
-    }
+}
+
+pub(crate) fn settings(app: &AppHandle) -> Settings {
+    with(app, |s| s.settings.clone()).unwrap_or_default()
+}
+
+#[tauri::command]
+pub(crate) fn get_settings(app: AppHandle) -> Settings {
+    settings(&app)
+}
+
+#[tauri::command]
+pub(crate) fn set_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+    with(&app, |s| s.settings = settings)?;
+    persist(&app);
+    Ok(())
 }
 
 // ------------------------------------------------------------- notes ----
@@ -251,17 +328,16 @@ pub(crate) fn inbox(app: &AppHandle, account: &str, take: bool) -> Result<Vec<Ha
 }
 
 #[tauri::command]
+pub(crate) fn get_inbox(app: AppHandle, account_id: String) -> Result<Vec<Handoff>, String> {
+    inbox(&app, &super::sanitize_id(&account_id), false)
+}
+
+#[tauri::command]
 pub(crate) fn clear_inbox(app: AppHandle, account_id: String) -> Result<(), String> {
     inbox(&app, &super::sanitize_id(&account_id), true).map(|_| ())
 }
 
 // ------------------------------------------------------------ skills ----
-
-pub(crate) fn set_skills(app: &AppHandle, account: &str, skills: Vec<String>) {
-    if with(app, |s| s.skills.insert(account.to_string(), skills)).is_ok() {
-        persist(app);
-    }
-}
 
 fn skill_file(app: &AppHandle, name: &str) -> Option<PathBuf> {
     let clean: String = name
@@ -276,37 +352,89 @@ fn skill_file(app: &AppHandle, name: &str) -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
-/// Every skill: the sidebar's names plus any Markdown file, with whether
-/// `account` uses it and, for the ones it uses, the text.
-pub(crate) fn skills_for(app: &AppHandle, account: Option<&str>) -> Result<Vec<Value>, String> {
-    let enabled: Vec<String> = with(app, |s| {
-        account.and_then(|a| s.skills.get(a).cloned()).unwrap_or_default()
-    })?;
-    let mut names: Vec<String> = with(app, |s| s.skills.values().flatten().cloned().collect())?;
-    if let Ok(dir) = folder(app, "skills") {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == "md") {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    names.push(stem.to_string());
-                }
-            }
-        }
-    }
+fn skill_names(app: &AppHandle) -> Vec<String> {
+    let mut names: Vec<String> = folder(app, "skills")
+        .ok()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "md"))
+        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))
+        .collect();
     names.sort();
-    names.dedup();
-    Ok(names
+    names
+}
+
+/// A skill file's heading and first sentence, for the list.
+fn heading(name: &str, text: &str) -> (String, String) {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or_default();
+    let (title, about) = match first.strip_prefix('#') {
+        Some(t) => (t.trim_start_matches('#').trim().to_string(), lines.next()),
+        None => (name.to_string(), Some(first)),
+    };
+    (title, about.unwrap_or_default().chars().take(160).collect())
+}
+
+fn skills_off(app: &AppHandle, account: &str) -> HashSet<String> {
+    with(app, |s| s.skills_off.get(account).cloned().unwrap_or_default()).unwrap_or_default()
+}
+
+/// Every skill, with whether `account` uses it and, for the ones it uses,
+/// the text.
+pub(crate) fn skills_for(app: &AppHandle, account: Option<&str>) -> Result<Vec<Value>, String> {
+    let off = account.map(|a| skills_off(app, a)).unwrap_or_default();
+    Ok(skill_names(app)
         .into_iter()
         .map(|name| {
-            let on = account.is_none() || enabled.contains(&name);
-            let text = on
-                .then(|| skill_file(app, &name))
-                .flatten()
+            let on = !off.contains(&name);
+            let text = skill_file(app, &name)
                 .and_then(|p| std::fs::read_to_string(p).ok())
-                .map(|t| t.chars().take(50_000).collect::<String>());
-            json!({"name": name, "enabled": on, "content": text})
+                .map(|t| t.chars().take(50_000).collect::<String>())
+                .unwrap_or_default();
+            let (title, description) = heading(&name, &text);
+            json!({
+                "name": name,
+                "title": title,
+                "description": description,
+                "enabled": on,
+                "content": on.then_some(text),
+            })
         })
         .collect())
+}
+
+/// Names of the skills an account uses.
+pub(crate) fn enabled_skills(app: &AppHandle, account: &str) -> Vec<String> {
+    let off = skills_off(app, account);
+    skill_names(app).into_iter().filter(|n| !off.contains(n)).collect()
+}
+
+#[tauri::command]
+pub(crate) fn get_skills(app: AppHandle, account_id: String) -> Result<Vec<Value>, String> {
+    skills_for(&app, Some(&super::sanitize_id(&account_id)))
+}
+
+#[tauri::command]
+pub(crate) fn set_skill_enabled(
+    app: AppHandle,
+    account_id: String,
+    name: String,
+    enabled: bool,
+) -> Result<(), String> {
+    let account = super::sanitize_id(&account_id);
+    with(&app, |s| {
+        let off = s.skills_off.entry(account).or_default();
+        if enabled {
+            off.remove(&name);
+        } else {
+            off.insert(name);
+        }
+    })?;
+    persist(&app);
+    Ok(())
 }
 
 pub(crate) fn skill_text(app: &AppHandle, name: &str) -> Result<String, String> {
@@ -330,20 +458,110 @@ pub(crate) struct CommandSpec {
     pub(crate) args: Vec<String>,
     #[serde(default)]
     pub(crate) timeout_secs: Option<u64>,
+    /// Keep only this many lines of output.
+    #[serde(default)]
+    pub(crate) max_lines: Option<usize>,
+    /// Exit codes that count as success (default: 0).
+    #[serde(default)]
+    pub(crate) ok_codes: Vec<i32>,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+pub(crate) struct Choice {
+    pub(crate) label: String,
+    pub(crate) value: String,
+}
+
+/// A parameter: just a description, or a description with the kind of
+/// picker the app should show for it.
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(untagged)]
+pub(crate) enum Param {
+    Described(String),
+    Typed {
+        label: String,
+        #[serde(rename = "type")]
+        kind: String,
+        #[serde(default)]
+        options: Vec<Choice>,
+    },
+}
+
+impl Param {
+    pub(crate) fn label(&self) -> &str {
+        match self {
+            Param::Described(label) | Param::Typed { label, .. } => label,
+        }
+    }
+
+    /// "repo", "folder", "url", "choice" or "text". A bare description is
+    /// guessed from the parameter's name.
+    fn kind<'a>(&'a self, name: &str) -> &'a str {
+        match self {
+            Param::Typed { kind, .. } => kind,
+            Param::Described(_) => match name {
+                "repo" => "repo",
+                "url" => "url",
+                "dir" | "folder" | "path" => "folder",
+                _ => "text",
+            },
+        }
+    }
+
+    fn options(&self) -> &[Choice] {
+        match self {
+            Param::Typed { options, .. } => options,
+            Param::Described(_) => &[],
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone)]
 pub(crate) struct Plugin {
     pub(crate) name: String,
     #[serde(default)]
-    pub(crate) description: String,
-    /// Parameter name -> what it is for.
+    pub(crate) title: String,
     #[serde(default)]
-    pub(crate) params: BTreeMap<String, String>,
+    pub(crate) group: String,
+    #[serde(default)]
+    pub(crate) description: String,
+    /// What agents get before the user chooses; see `default_permission`.
+    #[serde(default)]
+    pub(crate) permission: Option<Permission>,
+    #[serde(default)]
+    pub(crate) params: BTreeMap<String, Param>,
     #[serde(default)]
     pub(crate) steps: Vec<Step>,
     #[serde(default)]
     pub(crate) command: Option<CommandSpec>,
+}
+
+impl Plugin {
+    /// Browser steps are allowed; a program on the laptop asks first, unless
+    /// its file says otherwise.
+    fn default_permission(&self) -> Permission {
+        self.permission.unwrap_or(if self.command.is_some() { Permission::Ask } else { Permission::Allow })
+    }
+
+    /// What the app shows and what /plugins returns.
+    pub(crate) fn describe(&self) -> Value {
+        let params: serde_json::Map<String, Value> =
+            self.params.iter().map(|(k, p)| (k.clone(), json!(p.label()))).collect();
+        let inputs: Vec<Value> = self
+            .params
+            .iter()
+            .map(|(name, p)| json!({"name": name, "label": p.label(), "type": p.kind(name), "options": p.options()}))
+            .collect();
+        json!({
+            "name": self.name,
+            "title": if self.title.is_empty() { &self.name } else { &self.title },
+            "group": if self.group.is_empty() { "Yours" } else { &self.group },
+            "description": self.description,
+            "kind": if self.command.is_some() { "command" } else { "steps" },
+            "params": params,
+            "inputs": inputs,
+        })
+    }
 }
 
 /// Every valid plugin file, by name. Broken files are reported, not fatal.
@@ -373,9 +591,39 @@ pub(crate) fn plugins(app: &AppHandle) -> (Vec<Plugin>, Vec<String>) {
     (found, errors)
 }
 
-pub(crate) fn plugin_enabled(app: &AppHandle, account: Option<&str>, name: &str) -> bool {
-    let Some(account) = account else { return true };
-    with(app, |s| !s.plugins_off.get(account).is_some_and(|off| off.contains(name))).unwrap_or(true)
+/// What `account` may do with a plugin. A caller that names no account gets
+/// the default, and Off if any account turned it off.
+fn resolve_permission(
+    choices: &HashMap<String, HashMap<String, Permission>>,
+    account: Option<&str>,
+    plugin: &Plugin,
+) -> Permission {
+    match account {
+        Some(a) => choices
+            .get(a)
+            .and_then(|c| c.get(&plugin.name))
+            .copied()
+            .unwrap_or_else(|| plugin.default_permission()),
+        None if choices.values().any(|c| c.get(&plugin.name) == Some(&Permission::Off)) => Permission::Off,
+        None => plugin.default_permission(),
+    }
+}
+
+pub(crate) fn permission(app: &AppHandle, account: Option<&str>, plugin: &Plugin) -> Permission {
+    with(app, |s| resolve_permission(&s.permissions, account, plugin)).unwrap_or(Permission::Off)
+}
+
+pub(crate) fn store_permission(app: &AppHandle, account: &str, name: &str, choice: Permission) {
+    let stored = with(app, |s| {
+        s.permissions
+            .entry(account.to_string())
+            .or_default()
+            .insert(name.to_string(), choice);
+    });
+    if stored.is_ok() {
+        persist(app);
+        let _ = app.emit_handoff();
+    }
 }
 
 /// Fill `{{param}}` placeholders in every string of a JSON value.
@@ -386,6 +634,9 @@ pub(crate) fn fill(value: &Value, params: &serde_json::Map<String, Value>) -> Va
             for (k, v) in params {
                 let text = v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
                 out = out.replace(&format!("{{{{{k}}}}}"), &text);
+                // {{name|url}}: safe to put inside a URL's query.
+                let encoded: String = url::form_urlencoded::byte_serialize(text.as_bytes()).collect();
+                out = out.replace(&format!("{{{{{k}|url}}}}"), &encoded);
             }
             Value::String(out)
         }
@@ -407,10 +658,51 @@ pub(crate) fn check_params(plugin: &Plugin, params: &serde_json::Map<String, Val
     if let Some(missing) = plugin.params.keys().find(|k| !params.contains_key(*k)) {
         return Err(format!("plugin {} needs param \"{missing}\"", plugin.name));
     }
+    for (name, spec) in &plugin.params {
+        let options = spec.options();
+        let value = params.get(name).and_then(Value::as_str).unwrap_or_default();
+        if !options.is_empty() && !options.iter().any(|o| o.value == value) {
+            return Err(format!("plugin {}: \"{name}\" must be one of its listed options", plugin.name));
+        }
+    }
     if plugin.steps.len() > MAX_PLUGIN_STEPS {
         return Err(format!("plugin {} has more than {MAX_PLUGIN_STEPS} steps", plugin.name));
     }
     Ok(())
+}
+
+fn expand_home(value: &str) -> String {
+    match (value.strip_prefix("~"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+        _ => value.to_string(),
+    }
+}
+
+/// The exact program and arguments a command plugin would run.
+pub(crate) fn command_line(
+    spec: &CommandSpec,
+    params: &serde_json::Map<String, Value>,
+) -> Result<Vec<String>, String> {
+    let params: serde_json::Map<String, Value> = params
+        .iter()
+        .map(|(k, v)| {
+            let v = v.as_str().map(|s| json!(expand_home(s))).unwrap_or_else(|| v.clone());
+            (k.clone(), v)
+        })
+        .collect();
+    let mut line = vec![spec.program.clone()];
+    for template in &spec.args {
+        let filled = fill(&Value::String(template.clone()), &params)
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        // A value must never turn into an option ("-delete", "--output=").
+        if filled.starts_with('-') && !template.starts_with('-') {
+            return Err("a value may not start with \"-\"".into());
+        }
+        line.push(filled);
+    }
+    Ok(line)
 }
 
 /// Run a command plugin's program with its arguments filled in.
@@ -418,18 +710,73 @@ pub(crate) fn run_command_plugin(
     spec: &CommandSpec,
     params: &serde_json::Map<String, Value>,
 ) -> Result<String, String> {
-    let args: Vec<String> = spec
-        .args
-        .iter()
-        .map(|a| fill(&Value::String(a.clone()), params).as_str().unwrap_or_default().to_string())
-        .collect();
-    tauri::async_runtime::block_on(super::run_program(spec.program.clone(), args, spec.timeout_secs))
+    let mut line = command_line(spec, params)?;
+    let program = line.remove(0);
+    let ok_codes = if spec.ok_codes.is_empty() { vec![0] } else { spec.ok_codes.clone() };
+    let output = tauri::async_runtime::block_on(super::run_program_codes(
+        program,
+        line,
+        spec.timeout_secs,
+        &ok_codes,
+    ))?;
+    Ok(match spec.max_lines {
+        Some(max) => output.lines().take(max).collect::<Vec<_>>().join("\n"),
+        None => output,
+    })
+}
+
+/// Git repositories and everyday folders under the home folder, so tool
+/// inputs can be picked instead of typed.
+#[tauri::command]
+pub(crate) async fn get_places() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let home = std::env::var("HOME").map(PathBuf::from).map_err(|e| e.to_string())?;
+        let (mut repos, mut folders) = (Vec::new(), vec!["~".to_string()]);
+        let mut queue = std::collections::VecDeque::from([(home.clone(), 0)]);
+        let mut seen = 0;
+        while let Some((dir, depth)) = queue.pop_front() {
+            seen += 1;
+            if seen > 4000 || repos.len() >= 100 {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.')
+                    || matches!(name.as_str(), "node_modules" | "target")
+                    || !entry.file_type().is_ok_and(|t| t.is_dir())
+                {
+                    continue;
+                }
+                let path = entry.path();
+                let short = path
+                    .strip_prefix(&home)
+                    .map(|p| format!("~/{}", p.display()))
+                    .unwrap_or_else(|_| path.display().to_string());
+                if depth == 0 {
+                    folders.push(short.clone());
+                }
+                if path.join(".git").exists() {
+                    repos.push(short);
+                } else if depth < 3 {
+                    queue.push_back((path, depth + 1));
+                }
+            }
+        }
+        repos.sort();
+        folders.sort();
+        folders.extend(repos.iter().cloned());
+        folders.dedup();
+        Ok(json!({"repos": repos, "folders": folders}))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn get_agent_config(app: AppHandle) -> Result<Value, String> {
+pub(crate) fn get_agent_config(app: AppHandle, accounts: Vec<String>) -> Result<Value, String> {
     let (list, errors) = plugins(&app);
-    let off = with(&app, |s| s.plugins_off.clone())?;
+    let choices = with(&app, |s| s.permissions.clone())?;
     let inbox_counts: HashMap<String, usize> = with(&app, |s| {
         let mut counts = HashMap::new();
         for h in &s.inbox {
@@ -437,39 +784,29 @@ pub(crate) fn get_agent_config(app: AppHandle) -> Result<Value, String> {
         }
         counts
     })?;
-    Ok(json!({
-        "plugins": list.iter().map(|p| json!({
-            "name": p.name,
-            "description": p.description,
-            "kind": if p.command.is_some() { "command" } else { "steps" },
-            "params": p.params,
-        })).collect::<Vec<_>>(),
-        "plugin_errors": errors,
-        "plugins_off": off,
-        "inbox": inbox_counts,
-        "plugins_dir": folder(&app, "plugins").map(|p| p.display().to_string()).unwrap_or_default(),
-        "skills_dir": folder(&app, "skills").map(|p| p.display().to_string()).unwrap_or_default(),
-    }))
+    let plugins: Vec<Value> = list
+        .iter()
+        .map(|p| {
+            let mut v = p.describe();
+            v["permissions"] = accounts
+                .iter()
+                .map(|a| (a.clone(), json!(resolve_permission(&choices, Some(a), p))))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+            v
+        })
+        .collect();
+    Ok(json!({"plugins": plugins, "plugin_errors": errors, "inbox": inbox_counts}))
 }
 
 #[tauri::command]
-pub(crate) fn set_plugin_enabled(
+pub(crate) fn set_permission(
     app: AppHandle,
     account_id: String,
     name: String,
-    enabled: bool,
-) -> Result<(), String> {
-    let account = super::sanitize_id(&account_id);
-    with(&app, |s| {
-        let off = s.plugins_off.entry(account).or_default();
-        if enabled {
-            off.remove(&name);
-        } else {
-            off.insert(name);
-        }
-    })?;
-    persist(&app);
-    Ok(())
+    permission: Permission,
+) {
+    store_permission(&app, &super::sanitize_id(&account_id), &name, permission);
 }
 
 /// Open the plugins or skills folder in the file manager.
@@ -492,5 +829,48 @@ mod tests {
         let params = json!({"url": "example.com", "n": 3}).as_object().cloned().unwrap();
         let filled = fill(&json!({"a": "go {{url}}", "b": ["{{n}}x"], "c": 1}), &params);
         assert_eq!(filled, json!({"a": "go example.com", "b": ["3x"], "c": 1}));
+        let query = json!({"q": "a b&c"}).as_object().cloned().unwrap();
+        assert_eq!(fill(&json!("?q={{q|url}}"), &query), json!("?q=a+b%26c"));
+    }
+
+    fn parse(text: &str) -> Plugin {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn bundled_tools_parse_and_keep_laptop_access_gated() {
+        let mut names = HashSet::new();
+        for (file, text) in super::super::library::PLUGINS {
+            let p = parse(text);
+            assert_eq!(format!("{}.json", p.name), *file);
+            assert!(names.insert(p.name.clone()));
+            assert!(p.steps.is_empty() != p.command.is_none(), "{file}");
+        }
+        for name in ["clipboard", "list-folder", "find-file", "git-pull", "lock-screen"] {
+            let (_, text) = super::super::library::PLUGINS
+                .iter()
+                .find(|(f, _)| *f == format!("{name}.json"))
+                .unwrap();
+            assert_eq!(parse(text).default_permission(), Permission::Ask, "{name}");
+        }
+    }
+
+    #[test]
+    fn values_cannot_become_options() {
+        let p = parse(r#"{"name":"f","command":{"program":"find","args":["{{dir}}","-name","{{n}}"]}}"#);
+        let params = json!({"dir": "-delete", "n": "x"}).as_object().cloned().unwrap();
+        assert!(command_line(p.command.as_ref().unwrap(), &params).is_err());
+    }
+
+    #[test]
+    fn permissions_default_by_kind_and_off_applies_to_anonymous() {
+        let cmd = parse(r#"{"name":"c","command":{"program":"true"}}"#);
+        let mut choices = HashMap::new();
+        assert_eq!(resolve_permission(&choices, Some("a"), &cmd), Permission::Ask);
+        choices.insert("a".to_string(), HashMap::from([("c".to_string(), Permission::Allow)]));
+        assert_eq!(resolve_permission(&choices, Some("a"), &cmd), Permission::Allow);
+        assert_eq!(resolve_permission(&choices, None, &cmd), Permission::Ask);
+        choices.insert("b".to_string(), HashMap::from([("c".to_string(), Permission::Off)]));
+        assert_eq!(resolve_permission(&choices, None, &cmd), Permission::Off);
     }
 }

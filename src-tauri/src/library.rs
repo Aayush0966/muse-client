@@ -1,0 +1,47 @@
+// The tools and skills that ship with the app (src-tauri/library). They are
+// copied into the user's folders so they can be read and edited.
+
+pub(crate) const PLUGINS: &[(&str, &str)] = &[
+    ("busy-processes.json", include_str!("../library/plugins/busy-processes.json")),
+    ("clipboard.json", include_str!("../library/plugins/clipboard.json")),
+    ("containers.json", include_str!("../library/plugins/containers.json")),
+    ("disk-space.json", include_str!("../library/plugins/disk-space.json")),
+    ("failed-services.json", include_str!("../library/plugins/failed-services.json")),
+    ("find-file.json", include_str!("../library/plugins/find-file.json")),
+    ("folder-size.json", include_str!("../library/plugins/folder-size.json")),
+    ("git-changes.json", include_str!("../library/plugins/git-changes.json")),
+    ("git-log.json", include_str!("../library/plugins/git-log.json")),
+    ("git-pull.json", include_str!("../library/plugins/git-pull.json")),
+    ("git-status.json", include_str!("../library/plugins/git-status.json")),
+    ("github-notifications.json", include_str!("../library/plugins/github-notifications.json")),
+    ("github-prs.json", include_str!("../library/plugins/github-prs.json")),
+    ("hacker-news.json", include_str!("../library/plugins/hacker-news.json")),
+    ("inspect-current.json", include_str!("../library/plugins/inspect-current.json")),
+    ("list-folder.json", include_str!("../library/plugins/list-folder.json")),
+    ("lock-screen.json", include_str!("../library/plugins/lock-screen.json")),
+    ("memory.json", include_str!("../library/plugins/memory.json")),
+    ("mute.json", include_str!("../library/plugins/mute.json")),
+    ("network.json", include_str!("../library/plugins/network.json")),
+    ("next-track.json", include_str!("../library/plugins/next-track.json")),
+    ("now-playing.json", include_str!("../library/plugins/now-playing.json")),
+    ("pending-updates.json", include_str!("../library/plugins/pending-updates.json")),
+    ("play-pause.json", include_str!("../library/plugins/play-pause.json")),
+    ("read-current.json", include_str!("../library/plugins/read-current.json")),
+    ("research-page.json", include_str!("../library/plugins/research-page.json")),
+    ("search-web.json", include_str!("../library/plugins/search-web.json")),
+    ("set-volume.json", include_str!("../library/plugins/set-volume.json")),
+    ("uptime.json", include_str!("../library/plugins/uptime.json")),
+];
+
+pub(crate) const SKILLS: &[(&str, &str)] = &[
+    ("ask-first.md", include_str!("../library/skills/ask-first.md")),
+    ("code-helper.md", include_str!("../library/skills/code-helper.md")),
+    ("compare-options.md", include_str!("../library/skills/compare-options.md")),
+    ("fill-forms.md", include_str!("../library/skills/fill-forms.md")),
+    ("muse-client.md", include_str!("../library/skills/muse-client.md")),
+    ("pair-work.md", include_str!("../library/skills/pair-work.md")),
+    ("safe-browsing.md", include_str!("../library/skills/safe-browsing.md")),
+    ("summaries.md", include_str!("../library/skills/summaries.md")),
+    ("web-research.md", include_str!("../library/skills/web-research.md")),
+    ("writing.md", include_str!("../library/skills/writing.md")),
+];

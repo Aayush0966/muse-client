@@ -1,0 +1,19 @@
+{
+  "name": "network",
+  "title": "Active connection",
+  "group": "This computer",
+  "description": "Which network you are on.",
+  "permission": "ask",
+  "params": {},
+  "command": {
+    "program": "nmcli",
+    "args": [
+      "-f",
+      "NAME,TYPE,DEVICE",
+      "connection",
+      "show",
+      "--active"
+    ],
+    "timeout_secs": 30
+  }
+}

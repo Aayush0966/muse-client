@@ -1,0 +1,25 @@
+{
+  "name": "git-changes",
+  "title": "Size of changes",
+  "group": "Code",
+  "description": "Which files changed and by how much.",
+  "permission": "ask",
+  "params": {
+    "repo": {
+      "label": "Repository",
+      "type": "repo"
+    }
+  },
+  "command": {
+    "program": "git",
+    "args": [
+      "-C",
+      "{{repo}}",
+      "diff",
+      "--stat",
+      "--no-ext-diff",
+      "HEAD"
+    ],
+    "timeout_secs": 30
+  }
+}

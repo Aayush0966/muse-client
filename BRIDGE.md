@@ -16,7 +16,8 @@ can drive the Muse webviews with `curl`.
   The bridge stops when Muse quits. Check the sidebar for listening status.
   Treat the token as access to your Muse webviews, including signed-in pages.
   Keep it private and do not publish or forward the port.
-- **Scope:** shell, file access and OS notifications are not exposed through HTTP.
+- **Scope:** there is no free-form shell or file endpoint. Programs run only
+  through plugin files, under the permissions below.
 - **Cost:** one thread blocked in `accept()`, so no CPU when idle. Each
   request runs on its own short-lived thread (at most 16 at once; more get
   503), so one agent's long `/wait` doesn't hold up the other.
@@ -157,9 +158,9 @@ Every tab endpoint also accepts `"agent": "<your account id>"`; see
 - **call_muse:** brings a Muse agent to a tab (releases takeover, sets
   `muse_here` and `last_used`, records a handoff, emits `tab_called`, and
   submits the prompt in that Muse's chat). Also available in the UI via
-  **Call Muse** in the tab strip or **Call** in the sidebar Tabs panel.
-- **attention:** "Muse needs you". Marks the tab in amber in the sidebar and
-  tab strip with the message (up to 300 characters) and sends a desktop
+  **Ask Muse** in the toolbar.
+- **attention:** "Muse needs you". Lists the tab under **Needs you** in the
+  sidebar with the message (up to 300 characters) and sends a desktop
   notification. It clears when the user opens the tab or takes it over. Use
   it when you need the user to sign in, solve a CAPTCHA, or decide something,
   and then wait for them.
@@ -208,6 +209,8 @@ After that, each event has an `id`, a name and JSON `data`:
 | `takeover`, `handed_back` | `{"tab_id"}`: the user took a tab over, or pressed Done |
 | `claimed`, `released` | `{"tab_id", "agent"?}` |
 | `handoff` | `{"id", "from", "to", "preview"}` |
+| `approval` | `{"id", "account_id", "title"}`: waiting for the user's yes or no |
+| `approval_needed` | `{"tab_id", "message"}`: a chat is showing a permission question |
 | `note` | `{"key", "by"?, "deleted"?}` |
 | `plugin` | `{"name", "agent"}` |
 
@@ -232,8 +235,9 @@ endpoints help them cooperate instead of colliding. Identify yourself with
 | `/note_delete` | `{"key"}` | `{"key", "deleted"}` |
 | `/claim` | `{"tab_id", "agent"}` | `{"tab_id", "agent", "claimed": true}`; 409 if the other agent holds it |
 | `/release_claim` | `{"tab_id", "agent"}` | `{"tab_id", "agent", "claimed": false}` |
-| `/plugins` | `{"agent"?}` | `{"plugins": [{"name", "description", "params", "kind", "enabled"}], "errors"}` |
-| `/run_plugin` | `{"name", "params"?: {}, "agent"?, "tab_id"?}` | steps: `{"name", "steps": [{"call", "result"}], "tab_id"}`; command: `{"name", "output"}` |
+| `/plugins` | `{"agent"?}` | `{"plugins": [{"name", "title", "group", "description", "params", "inputs", "kind", "permission": "allow"\|"ask"\|"off", "enabled"}], "errors"}` |
+| `/run_plugin` | `{"name", "params"?: {}, "agent"?, "tab_id"?}` | steps: `{"name", "steps": [{"call", "result"}], "tab_id"}`; command: `{"name", "output"}`; 409 if the user says no |
+| `/ask` | `{"message", "agent"?}` (up to 600 chars) | `{"allowed": true\|false}` once the user answers |
 | `/skills` | `{"agent"?}` | `{"skills": [{"name", "enabled", "content"}]}`: `content` is the skill's Markdown when enabled for you |
 | `/skill` | `{"name"}` | `{"name", "content"}` |
 
@@ -246,12 +250,12 @@ endpoints help them cooperate instead of colliding. Identify yourself with
   with no `agent`) get 409 `tab is claimed by the other Muse`. Claims live in
   memory and clear on restart. The sidebar shows who holds each tab.
 - **Notes:** a shared notepad that survives restarts (`agents.json` in the
-  app data folder). The sidebar's Agents panel lists them.
+  app data folder). The Shared screen lists them.
 
 ### Plugins
 
-A plugin is a JSON file in the plugins folder (sidebar → Agents → Plugins
-folder). Two kinds:
+A plugin is a JSON file in the plugins folder (**Tools** → **Open folder**),
+shown in the app as a tool. Two kinds:
 
 ```json
 {"name": "research-page", "description": "Open, wait, read.",
@@ -269,31 +273,50 @@ folder). Two kinds:
  "command": {"program": "git", "args": ["-C", "{{repo}}", "status", "--short"], "timeout_secs": 20}}
 ```
 
-- **Steps** are bridge calls run in order with `{{param}}` filled in. The tab
-  a step lands in carries on to the next step. `/run_plugin`, `/handoff`
-  and `/note_delete` are not allowed inside a plugin; at most 30 steps.
+- **Steps** are bridge calls run in order with `{{param}}` filled in
+  (`{{param|url}}` URL-encodes it). The tab a step lands in carries on to the
+  next step. `/run_plugin`, `/handoff`, `/note_delete` and `/ask` are not
+  allowed inside a plugin; at most 30 steps.
 - **Command** plugins run exactly the program written in the file, with the
   arguments filled in (no shell). This is the only way the bridge runs a
   program: an agent can't run anything you didn't put in a plugin file.
   They stop after `timeout_secs` (default 60) and output is cut at 1 MiB.
-- Every param listed in `params` is required. Each plugin can be turned off
-  per account in the sidebar; `/run_plugin` with that account as `agent`
-  is then refused.
-- Two examples are created the first time Muse starts.
+  Optional: `max_lines`, and `ok_codes` (exit codes that count as success).
+  A value that would turn an argument into an option (leading `-`) is refused.
+- Every param listed in `params` is required. A param is a description, or
+  `{"label", "type": "repo"|"folder"|"url"|"choice"|"text", "options"?}`; the
+  app shows the matching picker, and a value outside `options` is refused.
+- Optional `title`, `group` and `permission`.
+
+### Permissions and approvals
+
+Each tool is **Allow**, **Ask me** or **Never** per account (Tools screen).
+Without a choice, browser-step tools are allowed and command tools ask,
+unless the file says `"permission": "allow"`.
+
+For **Ask me**, `/run_plugin` blocks while the app shows the exact command in
+the sidebar and sends a desktop notification. `/ask` works the same way for a
+question of your own. No answer within 2 minutes counts as no, so give the
+request a client timeout above that. A caller with no `agent` (or an unknown
+one) gets the default, and **Never** if any account chose it. All agents share
+one token, so these choices guide cooperating agents; they do not isolate one
+agent from another.
+
+The app comes with a library of tools; each is copied into the folder once
+(command tools only if the program is installed). Delete any you don't want.
 
 ### Skills
 
-A skill is a Markdown file in the skills folder (`pair-work.md` is created as
-an example). The sidebar's per-account skill toggles decide which ones each
-agent gets: `/skills` with `"agent"` returns every skill, with `content`
-for the ones that account uses.
+A skill is a Markdown file in the skills folder: a `# Title`, one line of
+description, then the instructions. A library of them is included. All are on
+unless switched off for an account on the Skills screen: `/skills` with
+`"agent"` returns every skill, with `content` for the ones that account uses.
 
 ## User takeover
 
-The sidebar's **Tabs** panel shows each account's chat and page tabs, which one Muse used
-last ("Muse is here"), and "Muse is working" for 5 seconds after each bridge
-action on a tab. The user can press **Take over** on a tab to work in it
-themselves, then **Done** to hand it back.
+The sidebar lists each account's chat and page tabs and shows which are being
+worked on (for 5 seconds after each bridge action). The user can press **Take
+over** in the toolbar to work in a tab themselves, then **Hand back**.
 
 While a tab is taken over, the bridge **rejects** every action that targets it
 (`read_tab`, `click`, `type`, `scroll`, `back`, `forward`, `reload`, `wait`,
@@ -304,12 +327,12 @@ Tabs.)
 {"ok": false, "error": "tab is in user takeover"}
 ```
 
-- Nothing is run and nothing is queued. After the user presses Done, re-issue
+- Nothing is run and nothing is queued. After the user hands it back, re-issue
   the action you still need.
 - Other tabs are unaffected: you can keep working in a different account by
   passing its `account_id`.
-- **Take over all** also stops Muse opening new tabs (`/navigate` and
-  `/open_tab` return 409) until the user presses **Resume all**.
+- The sidebar's pause button takes over every tab and also stops Muse opening
+  new ones (`/navigate` and `/open_tab` return 409) until pressed again.
 - `set_visible_accounts` returns the same 409 if it would hide a taken-over
   tab that is on screen.
 - `get_active_tab` still works and lists the taken-over tabs in

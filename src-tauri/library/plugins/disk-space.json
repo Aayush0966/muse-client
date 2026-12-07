@@ -1,0 +1,21 @@
+{
+  "name": "disk-space",
+  "title": "Disk space",
+  "group": "This computer",
+  "description": "How full your drives are.",
+  "permission": "allow",
+  "params": {},
+  "command": {
+    "program": "df",
+    "args": [
+      "-h",
+      "-x",
+      "tmpfs",
+      "-x",
+      "devtmpfs",
+      "-x",
+      "efivarfs"
+    ],
+    "timeout_secs": 30
+  }
+}

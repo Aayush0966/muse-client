@@ -1,0 +1,16 @@
+{
+  "name": "read-current",
+  "title": "Read the current tab",
+  "group": "Web",
+  "description": "Read the tab Muse used last, with its links.",
+  "params": {},
+  "steps": [
+    {
+      "call": "read_tab",
+      "args": {
+        "max_chars": 12000,
+        "links": true
+      }
+    }
+  ]
+}

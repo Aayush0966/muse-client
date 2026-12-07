@@ -1,0 +1,203 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { CSSProperties } from "react";
+import { hueFor, museDisplayName, shortUrl } from "../storage";
+import type { Account, Approval, TabStatus, View } from "../types";
+import { Favicon, Orb } from "./bits";
+import { Icon } from "./icons";
+
+function museStatus(chat: TabStatus | undefined, busy: boolean) {
+  if (chat?.approval) return { tone: "wait", text: "Waiting for your OK" };
+  if (chat?.takeover) return { tone: "wait", text: "Paused by you" };
+  if (chat?.working || busy) return { tone: "work", text: "Working" };
+  if (chat?.unread) return { tone: "new", text: "New reply" };
+  if (!chat) return { tone: "", text: "Not opened yet" };
+  return { tone: "", text: "Ready" };
+}
+
+/** The things only you can unblock. */
+function NeedsYou({
+  accounts,
+  approvals,
+  tabs,
+  onReveal,
+}: {
+  accounts: Account[];
+  approvals: Approval[];
+  tabs: TabStatus[];
+  onReveal: (tab: TabStatus) => void;
+}) {
+  const waiting = tabs.filter((t) => t.approval || t.attention);
+  if (approvals.length === 0 && waiting.length === 0) return null;
+  const nameOf = (id: string | null) => accounts.find((a) => a.id === id)?.label ?? "Muse";
+  const answer = (id: number, allow: boolean, always = false) =>
+    void invoke("answer_approval", { id, allow, always }).catch(console.error);
+  return (
+    <section className="needs" aria-label="Needs you">
+      <h2>Needs you</h2>
+      {approvals.map((r) => (
+        <div key={r.id} className="need">
+          <div className="need-who">
+            {nameOf(r.account)} wants to {r.tool ? "run a tool" : "check with you"}
+          </div>
+          {r.tool && <div className="need-title">{r.title}</div>}
+          <div className={`need-detail${r.tool ? " code" : ""}`}>{r.detail}</div>
+          <div className="need-actions">
+            <button className="button primary" onClick={() => answer(r.id, true)}>
+              Allow
+            </button>
+            <button className="button" onClick={() => answer(r.id, false)}>
+              Deny
+            </button>
+            {r.tool && r.account && (
+              <button className="button quiet" onClick={() => answer(r.id, true, true)}>
+                Always
+              </button>
+            )}
+          </div>
+        </div>
+      ))}
+      {waiting.map((t) => (
+        <button key={t.tab_id} className="need link" onClick={() => onReveal(t)}>
+          <span className="need-who">{nameOf(t.account_id)} is waiting</span>
+          <span className="need-detail">{t.approval ?? t.attention}</span>
+          <span className="need-go">Open to answer</span>
+        </button>
+      ))}
+    </section>
+  );
+}
+
+export function Sidebar({
+  accounts,
+  activeId,
+  visibleIds,
+  tabs,
+  approvals,
+  view,
+  split,
+  badges,
+  onShow,
+  onNewTab,
+  onView,
+  onSplit,
+  onPalette,
+}: {
+  accounts: Account[];
+  activeId: string;
+  visibleIds: string[];
+  tabs: TabStatus[];
+  approvals: Approval[];
+  view: View | null;
+  split: boolean;
+  badges: Partial<Record<View, number>>;
+  onShow: (tabId: string, accountId: string) => void;
+  onNewTab: (accountId: string) => void;
+  onView: (view: View) => void;
+  onSplit: () => void;
+  onPalette: () => void;
+}) {
+  const paused = tabs.some((t) => t.takeover);
+  const NAV: { view: View; label: string }[] = [
+    { view: "tools", label: "Tools" },
+    { view: "skills", label: "Skills" },
+    { view: "shared", label: "Shared" },
+    { view: "settings", label: "Settings" },
+  ];
+  return (
+    <aside className="sidebar">
+      <header className="side-head">
+        <button className="search" onClick={onPalette}>
+          <Icon name="search" size={14} />
+          <span>Go to anything</span>
+          <kbd>Ctrl K</kbd>
+        </button>
+        <button
+          className={`icon-button${split ? " on" : ""}`}
+          disabled={accounts.length < 2}
+          onClick={onSplit}
+          title={split ? "Show one Muse" : "Show two Muses side by side"}
+          aria-label="Split view"
+          aria-pressed={split}
+        >
+          <Icon name="split" />
+        </button>
+        <button
+          className={`icon-button${paused ? " warn" : ""}`}
+          onClick={() => void invoke("set_all_takeover", { on: !paused }).catch(console.error)}
+          title={paused ? "Let Muse act again" : "Stop Muse acting in every tab"}
+          aria-label={paused ? "Resume Muse" : "Pause Muse"}
+          aria-pressed={paused}
+        >
+          <Icon name={paused ? "play" : "pause"} />
+        </button>
+      </header>
+
+      <div className="side-scroll">
+        <NeedsYou accounts={accounts} approvals={approvals} tabs={tabs} onReveal={(t) => onShow(t.tab_id, t.account_id)} />
+
+        {accounts.map((a) => {
+          const chat = tabs.find((t) => t.kind === "chat" && t.account_id === a.id);
+          const pages = tabs.filter((t) => t.kind === "page" && t.account_id === a.id);
+          const hue = hueFor(accounts, a.id);
+          const busy = pages.some((p) => p.working);
+          const status = museStatus(chat, busy);
+          const onScreen = !view && visibleIds.includes(a.id);
+          const chatShown = onScreen && (chat?.shown ?? true);
+          return (
+            <section key={a.id} className="muse" style={{ "--hue": hue } as CSSProperties}>
+              <div className={`muse-head${chatShown ? " shown" : ""}${a.id === activeId ? " active" : ""}`}>
+                <button className="row-main" onClick={() => onShow(a.id, a.id)}>
+                  <Orb name={chat?.muse_name || a.label} hue={hue} working={chat?.working || busy} />
+                  <span className="muse-text">
+                    <span className="muse-name">{museDisplayName(a.label, chat?.muse_name)}</span>
+                    <span className={`muse-status ${status.tone}`}>{status.text}</span>
+                  </span>
+                </button>
+                <button className="row-tool" onClick={() => onNewTab(a.id)} title="New tab (Ctrl+Tab)" aria-label={`New tab for ${a.label}`}>
+                  <Icon name="plus" size={14} />
+                </button>
+              </div>
+              {pages.map((t) => {
+                const title = t.title || shortUrl(t.url) || "New tab";
+                const tone = t.attention || t.approval ? "wait" : t.working ? "work" : t.unseen ? "new" : "";
+                const holder = t.claimed_by && accounts.find((x) => x.id === t.claimed_by)?.label;
+                return (
+                  <div key={t.tab_id} className={`tab${onScreen && t.shown ? " shown" : ""}${t.asleep ? " asleep" : ""}`}>
+                    <button
+                      className="row-main"
+                      onClick={() => onShow(t.tab_id, a.id)}
+                      title={[shortUrl(t.url), holder ? `Claimed by ${holder}` : "", t.asleep ? "Asleep" : ""].filter(Boolean).join("\n")}
+                    >
+                      <Favicon url={t.url} />
+                      <span className="tab-title">{title}</span>
+                      {t.takeover && <Icon name="hand" size={12} />}
+                      {tone && <span className={`dot ${tone}`} />}
+                    </button>
+                    <button
+                      className="row-tool"
+                      onClick={() => void invoke("close_tab", { tabId: t.tab_id }).catch(console.error)}
+                      title="Close tab"
+                      aria-label={`Close ${title}`}
+                    >
+                      <Icon name="close" size={12} />
+                    </button>
+                  </div>
+                );
+              })}
+            </section>
+          );
+        })}
+      </div>
+
+      <nav className="side-nav">
+        {NAV.map((n) => (
+          <button key={n.view} className={view === n.view ? "on" : ""} onClick={() => onView(n.view)}>
+            <Icon name={n.view} size={18} />
+            <span>{n.label}</span>
+            {!!badges[n.view] && <span className="badge">{badges[n.view]}</span>}
+          </button>
+        ))}
+      </nav>
+    </aside>
+  );
+}

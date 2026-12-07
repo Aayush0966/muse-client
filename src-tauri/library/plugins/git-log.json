@@ -1,0 +1,25 @@
+{
+  "name": "git-log",
+  "title": "Recent commits",
+  "group": "Code",
+  "description": "The last 15 commits.",
+  "permission": "ask",
+  "params": {
+    "repo": {
+      "label": "Repository",
+      "type": "repo"
+    }
+  },
+  "command": {
+    "program": "git",
+    "args": [
+      "-C",
+      "{{repo}}",
+      "log",
+      "--oneline",
+      "--decorate",
+      "-15"
+    ],
+    "timeout_secs": 30
+  }
+}

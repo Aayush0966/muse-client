@@ -1,0 +1,35 @@
+{
+  "name": "find-file",
+  "title": "Find a file",
+  "group": "Files",
+  "description": "Search a folder for files by name.",
+  "permission": "ask",
+  "params": {
+    "folder": {
+      "label": "Folder",
+      "type": "folder"
+    },
+    "name": {
+      "label": "Part of the name",
+      "type": "text"
+    }
+  },
+  "command": {
+    "program": "find",
+    "args": [
+      "{{folder}}",
+      "-maxdepth",
+      "5",
+      "-iname",
+      "*{{name}}*",
+      "-not",
+      "-path",
+      "*/node_modules/*",
+      "-not",
+      "-path",
+      "*/.*"
+    ],
+    "timeout_secs": 30,
+    "max_lines": 100
+  }
+}

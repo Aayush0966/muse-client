@@ -1,0 +1,20 @@
+{
+  "name": "github-prs",
+  "title": "My pull requests",
+  "group": "Code",
+  "description": "Open pull requests you authored.",
+  "permission": "ask",
+  "params": {},
+  "command": {
+    "program": "gh",
+    "args": [
+      "search",
+      "prs",
+      "--author=@me",
+      "--state=open",
+      "--limit",
+      "20"
+    ],
+    "timeout_secs": 30
+  }
+}

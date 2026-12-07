@@ -3,16 +3,14 @@ import type { Account, AttachedFile } from "./types";
 export const STORAGE_ACCOUNTS = "muse-client.accounts";
 export const STORAGE_ACTIVE = "muse-client.activeId";
 export const STORAGE_SPLIT = "muse-client.split";
-export const STORAGE_SKILL_LIST = "muse-client.skillList";
-export const STORAGE_SKILLS = "muse-client.skills";
 export const STORAGE_ATTACHED = "muse-client.attached";
 // The GitHub repo to check for releases. Set this to the real repo once the
 // project is published; until then the check reports "no releases found".
 export const UPDATE_REPO = "Aayush0966/muse-client";
 // Must match SIDEBAR_WIDTH in src-tauri/src/lib.rs.
-export const SIDEBAR_WIDTH_PX = 220;
+export const SIDEBAR_WIDTH_PX = 256;
 // Must match TABSTRIP_HEIGHT in src-tauri/src/lib.rs.
-export const TABSTRIP_HEIGHT_PX = 34;
+export const TOOLBAR_HEIGHT_PX = 48;
 
 export function loadAccounts(): Account[] {
   try {
@@ -33,38 +31,6 @@ export function loadAccounts(): Account[] {
     { id: crypto.randomUUID(), label: "Account 1" },
     { id: crypto.randomUUID(), label: "Account 2" },
   ];
-}
-
-export function loadStringArray(key: string): string[] {
-  try {
-    const raw = localStorage.getItem(key);
-    if (raw) {
-      const parsed = JSON.parse(raw) as unknown;
-      if (Array.isArray(parsed)) return parsed.filter((s) => typeof s === "string");
-    }
-  } catch {
-    // ignore
-  }
-  return [];
-}
-
-export function loadSkillsByAccount(): Record<string, string[]> {
-  try {
-    const raw = localStorage.getItem(STORAGE_SKILLS);
-    if (raw) {
-      const parsed = JSON.parse(raw) as unknown;
-      if (parsed && typeof parsed === "object") {
-        const out: Record<string, string[]> = {};
-        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-          if (Array.isArray(v)) out[k] = v.filter((s) => typeof s === "string");
-        }
-        return out;
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return {};
 }
 
 export function loadAttached(): AttachedFile[] {
@@ -134,3 +100,10 @@ export function fileName(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
+
+/** Each Muse keeps one colour everywhere, so you can tell whose work is whose. */
+const MUSE_HUES = ["#9db4ff", "#f2a7c3", "#86d3b1", "#cdb0f7", "#8fd0e6", "#e6c98f"];
+export function hueFor(accounts: Account[], id: string): string {
+  const at = accounts.findIndex((a) => a.id === id);
+  return MUSE_HUES[Math.max(at, 0) % MUSE_HUES.length];
+}

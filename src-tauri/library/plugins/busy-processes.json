@@ -1,0 +1,18 @@
+{
+  "name": "busy-processes",
+  "title": "Busiest programs",
+  "group": "This computer",
+  "description": "What is using the most processor.",
+  "permission": "allow",
+  "params": {},
+  "command": {
+    "program": "ps",
+    "args": [
+      "-eo",
+      "comm,%cpu,%mem",
+      "--sort=-%cpu"
+    ],
+    "timeout_secs": 30,
+    "max_lines": 16
+  }
+}

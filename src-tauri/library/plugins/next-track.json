@@ -1,0 +1,15 @@
+{
+  "name": "next-track",
+  "title": "Next track",
+  "group": "Media",
+  "description": "Skip to the next track.",
+  "permission": "ask",
+  "params": {},
+  "command": {
+    "program": "playerctl",
+    "args": [
+      "next"
+    ],
+    "timeout_secs": 30
+  }
+}

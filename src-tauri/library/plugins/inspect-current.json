@@ -1,0 +1,13 @@
+{
+  "name": "inspect-current",
+  "title": "List forms and buttons",
+  "group": "Web",
+  "description": "List every field and button on the current tab.",
+  "params": {},
+  "steps": [
+    {
+      "call": "inspect",
+      "args": {}
+    }
+  ]
+}

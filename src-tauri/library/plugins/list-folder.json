@@ -1,0 +1,23 @@
+{
+  "name": "list-folder",
+  "title": "List a folder",
+  "group": "Files",
+  "description": "Names and sizes of what is in a folder.",
+  "permission": "ask",
+  "params": {
+    "folder": {
+      "label": "Folder",
+      "type": "folder"
+    }
+  },
+  "command": {
+    "program": "ls",
+    "args": [
+      "-lAh",
+      "--",
+      "{{folder}}"
+    ],
+    "timeout_secs": 30,
+    "max_lines": 200
+  }
+}

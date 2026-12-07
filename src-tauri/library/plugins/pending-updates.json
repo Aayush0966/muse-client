@@ -1,0 +1,17 @@
+{
+  "name": "pending-updates",
+  "title": "Available updates",
+  "group": "This computer",
+  "description": "Arch packages that have a newer version.",
+  "permission": "allow",
+  "params": {},
+  "command": {
+    "program": "checkupdates",
+    "args": [],
+    "timeout_secs": 30,
+    "ok_codes": [
+      0,
+      2
+    ]
+  }
+}

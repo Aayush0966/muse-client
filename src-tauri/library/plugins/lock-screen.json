@@ -1,0 +1,15 @@
+{
+  "name": "lock-screen",
+  "title": "Lock the screen",
+  "group": "Desktop",
+  "description": "Lock this session.",
+  "permission": "ask",
+  "params": {},
+  "command": {
+    "program": "loginctl",
+    "args": [
+      "lock-session"
+    ],
+    "timeout_secs": 30
+  }
+}

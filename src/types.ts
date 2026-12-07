@@ -23,15 +23,46 @@ export type TabStatus = {
   unread: boolean;
   /** The agent (account id) that claimed this tab. */
   claimed_by: string | null;
+  /** The chat is waiting for you to allow something. */
+  approval: string | null;
 };
-export type QuickItem = { key: string; label: string; sub: string; pick: () => void };
+
+export type Permission = "allow" | "ask" | "off";
+export type ToolInput = {
+  name: string;
+  label: string;
+  type: "repo" | "folder" | "url" | "choice" | "text";
+  options: { label: string; value: string }[];
+};
 // Mirrors get_agent_config in src-tauri/src/agents.rs.
-export type AgentConfig = {
-  plugins: { name: string; description: string; kind: "steps" | "command"; params: Record<string, string> }[];
-  plugin_errors: string[];
-  plugins_off: Record<string, string[]>;
-  inbox: Record<string, number>;
-  plugins_dir: string;
-  skills_dir: string;
+export type Tool = {
+  name: string;
+  title: string;
+  group: string;
+  description: string;
+  kind: "steps" | "command";
+  inputs: ToolInput[];
+  permissions: Record<string, Permission>;
 };
+export type AgentConfig = {
+  plugins: Tool[];
+  plugin_errors: string[];
+  inbox: Record<string, number>;
+};
+export type Places = { repos: string[]; folders: string[] };
+export type Skill = { name: string; title: string; description: string; enabled: boolean; content: string | null };
 export type Note = { value: string; by: string | null; at: number };
+export type Handoff = { id: number; from: string | null; to: string; message: string; at: number };
+// Mirrors src-tauri/src/approvals.rs.
+export type Approval = {
+  id: number;
+  account: string | null;
+  title: string;
+  detail: string;
+  tool: string | null;
+  at: number;
+};
+export type Activity = { account: string | null; text: string; outcome: string; at: number };
+export type Approvals = { pending: Approval[]; history: Activity[] };
+export type Settings = { notify_approvals: boolean; notify_finished: boolean; keep_running: boolean };
+export type View = "tools" | "skills" | "shared" | "settings";
