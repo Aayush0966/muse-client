@@ -95,7 +95,8 @@ export function LightChat({ accounts }: { accounts: Account[] }) {
       <p className="group-note">
         Talks to your Muse without loading the muse.ai website, using far less memory. It copies a muse.ai login from
         this computer into ~/.config/muse-client. It relies on Muse's private protocol, which can change without
-        notice; the website view is always one click away.
+        notice; the website view is always one click away. On Linux, restart the app after switching to get the full
+        memory saving.
       </p>
       <div className="list">
         {accounts.map((a) => {
