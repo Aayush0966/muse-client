@@ -27,15 +27,27 @@ available for every account.
 
 ## Memory
 
-With two accounts in light chat, side by side, after a minute:
+On Linux the light chats run in the interface's own WebKit process, and
+WebKit's DMABUF renderer is switched off while any account uses the light chat
+(set `WEBKIT_DISABLE_DMABUF_RENDERER` yourself to override). The second part
+takes effect at the next start, so **restart the app after switching**.
+
+Measured on build 37e8bb2, two light chats side by side with real history, on a
+hidden test display:
+
+| | Sum of `ps` RSS | Shared memory counted once (PSS) |
+|---|---|---|
+| Just opened | 455 MB | 261 MB |
+| After scrolling both chats through | 430 MB | 233 MB |
+
+The website view was 1.43 GB for two chats. Page tabs you open add their own
+process, and so does any account left on the website view. To measure yours:
 
 ```sh
 ps -eo rss=,args= | awk '/muse-client|WebKit(Web|Network)Process/ && !/awk/ {kb+=$1; n++} END {printf "%d processes, %.0f MB\n", n, kb/1024}'
 ```
 
-The target is well under 500 MB (the website view used 1.43 GB). RSS counts
-shared libraries once per process, so the true figure is lower than this. Close
-other WebKitGTK apps first, or they are counted too.
+Close other WebKitGTK apps first, or they are counted too.
 
 ## What is stored
 
