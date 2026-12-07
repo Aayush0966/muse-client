@@ -35,6 +35,9 @@ struct Saved {
     /// The user prefers the website view although a login is saved.
     #[serde(default)]
     website: bool,
+    /// The Muse computer the login opens, once it has connected.
+    #[serde(default)]
+    vm: String,
 }
 
 /// Everything the chat page draws.
@@ -195,14 +198,25 @@ impl Account {
                 let source = login::Source { id: saved(&self.id).source, label: String::new() };
                 match login::read(&source, &app_jar(app, &self.id)) {
                     Ok(fresh) if fresh != jar => {
+                        let gateway = Gateway::connect(&login::header(&fresh)).await?;
+                        // The browser may have switched to someone else.
+                        let before = saved(&self.id).vm;
+                        if !before.is_empty() && before != gateway.vm {
+                            return Err(error);
+                        }
                         login::save(&cookie_file(&self.id), &fresh)?;
-                        Gateway::connect(&login::header(&fresh)).await?
+                        gateway
                     }
                     _ => return Err(error),
                 }
             }
             other => other?,
         };
+        let mut kept = saved(&self.id);
+        if kept.vm != gateway.vm {
+            kept.vm = gateway.vm.clone();
+            store(&self.id, &kept)?;
+        }
         *slot = Some(gateway.clone());
         Ok(gateway)
     }
@@ -655,6 +669,8 @@ pub(crate) async fn chat_open(app: AppHandle, webview: tauri::Webview, url: Stri
 
 #[derive(Serialize)]
 pub(crate) struct Status {
+    /// Another light-chat account showing this same Muse.
+    same_as: Option<String>,
     id: String,
     signed_in: bool,
     light: bool,
@@ -670,7 +686,14 @@ pub(crate) async fn light_status(app: AppHandle, accounts: Vec<String>) -> std::
             .map(|id| {
                 let id = crate::sanitize_id(id);
                 let signed_in = cookie_file(&id).is_file();
+                let vm = saved(&id).vm;
+                let same_as = accounts
+                    .iter()
+                    .map(|other| crate::sanitize_id(other))
+                    .find(|other| *other != id && is_light(other) && is_light(&id) && !vm.is_empty() && saved(other).vm == vm)
+                    .map(|other| crate::account_label(&app, &other));
                 Status {
+                    same_as,
                     signed_in,
                     light: is_light(&id),
                     source: signed_in.then(|| saved(&id).source_label),
@@ -684,6 +707,35 @@ pub(crate) async fn light_status(app: AppHandle, accounts: Vec<String>) -> std::
     .map_err(|e| e.to_string())
 }
 
+/// The name of another account whose saved login opens Muse `vm`.
+async fn using(app: &AppHandle, id: &str, vm: &str) -> Option<String> {
+    for other in account_ids(app) {
+        if other == id || !cookie_file(&other).is_file() {
+            continue;
+        }
+        let mut theirs = saved(&other).vm;
+        if theirs.is_empty() {
+            // Signed in before this was recorded: ask.
+            let jar = login::load(&cookie_file(&other)).ok()?;
+            let client = super::auth::client().ok()?;
+            theirs = super::auth::vm_id(&client, &login::header(&jar)).await.unwrap_or_default();
+        }
+        if theirs == vm {
+            return Some(crate::account_label(app, &other));
+        }
+    }
+    None
+}
+
+/// The accounts the app currently has.
+fn account_ids(app: &AppHandle) -> Vec<String> {
+    app.state::<crate::AppState>()
+        .labels
+        .lock()
+        .map(|labels| labels.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
 /// Copy a login for this account, check it works, and switch to the light chat.
 #[tauri::command]
 pub(crate) async fn light_sign_in(app: AppHandle, account: String, source: String) -> std::result::Result<(), String> {
@@ -695,13 +747,19 @@ pub(crate) async fn light_sign_in(app: AppHandle, account: String, source: Strin
         .ok_or("that login is no longer there")?;
     let jar = login::read(&chosen, &jar_path).map_err(text)?;
     // Prove it before changing anything.
-    Gateway::connect(&login::header(&jar)).await.map_err(text)?;
+    let vm = Gateway::connect(&login::header(&jar)).await.map_err(text)?.vm;
+    if let Some(other) = using(&app, &id, &vm).await {
+        return Err(format!(
+            "That login opens the same Muse as {other}. Choose this account's website login, or sign its website view in to a different Muse first."
+        ));
+    }
     stop(&app, &id);
     login::save(&cookie_file(&id), &jar).map_err(text)?;
     let mut next = saved(&id);
     next.source = chosen.id;
     next.source_label = chosen.label;
     next.website = false;
+    next.vm = vm;
     if next.node_id.is_empty() {
         next.node_id = super::conn::request_id()[..16].to_string();
     }
