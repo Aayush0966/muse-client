@@ -2,7 +2,9 @@
 // calling /ask. The request blocks the agent's bridge call until the user
 // answers in the app or on the notification, and counts as "no" after two
 // minutes. Only the app's own interface and notifications can answer.
-use std::collections::VecDeque;
+// The light chat adds Muse's own approvals (gateway/service.rs) to the same
+// list; their answer goes back to the Muse server.
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,7 +29,17 @@ pub(crate) struct Request {
     pub(crate) detail: String,
     /// Set for tools, so "Always allow" can be offered.
     pub(crate) tool: Option<String>,
+    /// Whether "Always" can be offered.
+    pub(crate) always: bool,
     pub(crate) at: u64,
+}
+
+/// Where an answer goes.
+enum Reply {
+    /// A bridge call waiting on this computer.
+    Local(mpsc::SyncSender<bool>),
+    /// An approval held by the Muse server.
+    Muse(Box<crate::gateway::chat::Approval>),
 }
 
 #[derive(Serialize, Clone)]
@@ -41,8 +53,10 @@ pub(crate) struct Entry {
 #[derive(Default)]
 struct Inner {
     next: u64,
-    pending: Vec<(Request, mpsc::SyncSender<bool>)>,
+    pending: Vec<(Request, Reply)>,
     history: VecDeque<Entry>,
+    /// Muse approvals already notified, so a re-read doesn't repeat them.
+    told: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -82,7 +96,7 @@ pub(crate) fn ask(
     let request = {
         let state = app.state::<Approvals>();
         let mut inner = state.0.lock().map_err(|e| e.to_string())?;
-        if inner.pending.len() >= MAX_PENDING {
+        if inner.pending.iter().filter(|(_, r)| matches!(r, Reply::Local(_))).count() >= MAX_PENDING {
             return Err("too many requests are already waiting for the user".into());
         }
         inner.next += 1;
@@ -92,9 +106,10 @@ pub(crate) fn ask(
             title: title.to_string(),
             detail: detail.to_string(),
             tool: tool.map(String::from),
+            always: tool.is_some() && account.is_some(),
             at: now(),
         };
-        inner.pending.push((request.clone(), tx));
+        inner.pending.push((request.clone(), Reply::Local(tx)));
         request
     };
     super::bridge::publish("approval", json!({"id": request.id, "account_id": account, "title": title}));
@@ -121,7 +136,11 @@ pub(crate) fn answer(app: &AppHandle, id: u64, allow: bool, always: bool) {
         let at = inner.pending.iter().position(|(r, _)| r.id == id)?;
         Some(inner.pending.remove(at))
     });
-    let Some((request, tx)) = found else { return };
+    let Some((request, reply)) = found else { return };
+    let tx = match reply {
+        Reply::Local(tx) => tx,
+        Reply::Muse(approval) => return answer_muse(app, request, *approval, allow, always),
+    };
     if allow && always {
         if let (Some(account), Some(tool)) = (&request.account, &request.tool) {
             super::agents::store_permission(app, account, tool, super::agents::Permission::Allow);
@@ -135,6 +154,83 @@ pub(crate) fn answer(app: &AppHandle, id: u64, allow: bool, always: bool) {
         if allow { "allowed" } else { "denied" },
     );
     changed(app);
+}
+
+fn answer_muse(
+    app: &AppHandle,
+    request: Request,
+    approval: crate::gateway::chat::Approval,
+    allow: bool,
+    always: bool,
+) {
+    let account = request.account.clone().unwrap_or_default();
+    let Some(option) = approval.pick(allow, always).cloned() else {
+        // The server offers other choices: let the user pick in the chat.
+        record(app, request.account.as_deref(), request.title, "answer in the chat");
+        crate::notify::select(app, &account);
+        return changed(app);
+    };
+    changed(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let sent = crate::gateway::service::decide(&app, &account, &approval.id, &option.kind, option.scope.as_deref()).await;
+        let outcome = match sent {
+            Ok(()) if allow => "allowed",
+            Ok(()) => "denied",
+            Err(e) => {
+                eprintln!("Muse approval: {e}");
+                "could not send"
+            }
+        };
+        record(&app, Some(&account), request.title, outcome);
+        changed(&app);
+    });
+}
+
+/// The Muse approvals now waiting for `account`: add new ones, drop the ones
+/// answered elsewhere.
+pub(crate) fn sync_muse(app: &AppHandle, account: &str, waiting: &[crate::gateway::chat::Approval]) {
+    let state = app.state::<Approvals>();
+    let mut fresh = Vec::new();
+    let mut dropped = false;
+    if let Ok(mut inner) = state.0.lock() {
+        let before = inner.pending.len();
+        inner.pending.retain(|(request, reply)| match reply {
+            Reply::Muse(a) => request.account.as_deref() != Some(account) || waiting.iter().any(|w| w.id == a.id),
+            Reply::Local(_) => true,
+        });
+        dropped = before != inner.pending.len();
+        for approval in waiting {
+            if inner.pending.iter().any(|(_, r)| matches!(r, Reply::Muse(a) if a.id == approval.id)) {
+                continue;
+            }
+            inner.next += 1;
+            let mut detail: Vec<String> = approval.details.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+            if !approval.summary.is_empty() {
+                detail.insert(0, approval.summary.clone());
+            }
+            let request = Request {
+                id: inner.next,
+                account: Some(account.to_string()),
+                title: approval.title.clone(),
+                detail: detail.join("\n"),
+                tool: None,
+                always: approval.pick(true, true).is_some(),
+                at: now(),
+            };
+            inner.pending.push((request.clone(), Reply::Muse(Box::new(approval.clone()))));
+            if inner.told.insert(approval.id.clone()) {
+                fresh.push((request, approval.pick(true, false).is_some()));
+            }
+        }
+    }
+    if !fresh.is_empty() || dropped {
+        changed(app);
+    }
+    for (request, plain_allow) in fresh {
+        let readable = request.detail.chars().count() <= NOTIFICATION_DETAIL;
+        crate::notify::approval(app, &request, plain_allow && readable);
+    }
 }
 
 #[tauri::command]

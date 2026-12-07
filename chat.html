@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Chat</title>
+  </head>
+  <body>
+    <header>
+      <select id="chats" aria-label="Conversation"><option value="">Main chat</option></select>
+      <span id="state" role="status"></span>
+    </header>
+    <main id="scroll">
+      <button id="older" class="quiet" hidden>Load earlier messages</button>
+      <div id="log" aria-live="polite"></div>
+      <p id="empty" hidden></p>
+      <div id="working" hidden><i></i><i></i><i></i></div>
+    </main>
+    <div id="approvals"></div>
+    <footer>
+      <p id="problem" role="alert" hidden></p>
+      <div id="quote" hidden><span></span><button class="quiet" aria-label="Cancel reply">✕</button></div>
+      <form>
+        <textarea id="box" rows="1" aria-label="Message Muse" placeholder="Message Muse"></textarea>
+        <button id="send" type="submit">Send</button>
+      </form>
+    </footer>
+    <script type="module" src="/src/chat/main.ts"></script>
+  </body>
+</html>

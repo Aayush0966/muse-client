@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { Orb, Page, Switch } from "../components/bits";
 import { useCommand } from "../hooks";
 import { hueFor, UPDATE_REPO } from "../storage";
+import { LightChat } from "./LightChat";
 import type { Account, Settings } from "../types";
 
 function AccountRow({
@@ -156,6 +157,7 @@ export function SettingsView({
           ))}
         </div>
       </section>
+      <LightChat accounts={accounts} />
       {settings && (
         <section className="group">
           <h2>

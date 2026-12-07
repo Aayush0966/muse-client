@@ -738,6 +738,17 @@ pub(crate) async fn run_tool(
 /// and return the object it produces. Only fixed operations exist; no
 /// caller-supplied script is ever evaluated.
 fn page(app: &AppHandle, id: &str, data: Value) -> Result<Value, Error> {
+    // The light chat takes messages directly, loaded or not.
+    if data["op"] == "compose" && super::gateway::service::is_light(id) && super::pages::account_of(app, id).as_deref() == Some(id) {
+        let text = data["text"].as_str().unwrap_or_default();
+        let done = if data["submit"] == true {
+            tauri::async_runtime::block_on(super::gateway::service::send(app, id, text, None))
+        } else {
+            super::gateway::service::compose(app, id, text)
+        };
+        return done.map(|()| json!({"composed": true, "submitted": data["submit"] == true}))
+            .map_err(|e| Error::Bad(e.to_string()));
+    }
     // An account not opened yet, or a sleeping tab, comes to life first.
     super::ensure_tab(app, id).map_err(Error::NotFound)?;
     let wv = super::webview_for(app, id).map_err(Error::NotFound)?;
@@ -1025,10 +1036,25 @@ fn agent_action(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Er
             let allowed = super::approvals::ask(app, agent.as_deref(), &title, &message, None)?;
             Ok(json!({"allowed": allowed}))
         }
-        "skills" => Ok(json!({"skills": super::agents::skills_for(app, agent.as_deref())?})),
+        "skills" => {
+            let mut skills = super::agents::skills_for(app, agent.as_deref())?;
+            // Folder skills are long: an agent loads one with /skill when it
+            // needs it.
+            for skill in &mut skills {
+                if skill["files"].as_array().is_some_and(|f| !f.is_empty()) {
+                    skill["content"] = Value::Null;
+                }
+            }
+            Ok(json!({"skills": skills}))
+        }
         "skill" => {
             let name = str_arg(args, "name")?;
-            Ok(json!({"name": name, "content": super::agents::skill_text(app, name).map_err(Error::NotFound)?}))
+            if let Some(file) = args.get("file").and_then(Value::as_str) {
+                let content = super::agents::skill_extra(app, name, file).map_err(Error::NotFound)?;
+                return Ok(json!({"name": name, "file": file, "content": content}));
+            }
+            let content = super::agents::skill_text(app, name).map_err(Error::NotFound)?;
+            Ok(json!({"name": name, "content": content, "files": super::agents::skill_files(app, name)}))
         }
         _ => Err(Error::NotFound(format!("unknown endpoint /{action}"))),
     }

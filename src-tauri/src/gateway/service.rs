@@ -1,0 +1,834 @@
+// The light chat inside the app. Each signed-in account has one connection and
+// one watcher task: it reads history (the source of truth) and approvals,
+// tells the account's chat page what changed, and feeds the same "working",
+// unread and notification signals the website view produced.
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tauri::{AppHandle, Emitter, EventTarget, Manager};
+use tokio::sync::Notify;
+
+use super::chat::{self, Approval, Message};
+use super::conn::{Call, Gateway};
+use super::error::{Error, Kind, Result};
+use super::{login, ops, routes};
+
+const PAGE_SIZE: u32 = 40;
+const MAX_PAGE: u32 = 200;
+/// How long a send is shown as "working" without an answer.
+const REPLY_WAIT: Duration = Duration::from_secs(300);
+/// Muse often adds files a while after its text.
+const SETTLE: Duration = Duration::from_secs(8);
+const MAX_PREVIEW: usize = 25 * 1024 * 1024;
+
+/// What the account remembers besides the login itself.
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct Saved {
+    source: String,
+    source_label: String,
+    node_id: String,
+    /// The user prefers the website view although a login is saved.
+    #[serde(default)]
+    website: bool,
+}
+
+/// Everything the chat page draws.
+#[derive(Serialize, Clone, Default, PartialEq)]
+pub(crate) struct View {
+    account: String,
+    /// None is the main chat.
+    session: Option<String>,
+    messages: Vec<Message>,
+    approvals: Vec<Approval>,
+    /// "connecting", "online" or "offline".
+    connection: &'static str,
+    error: Option<String>,
+    name: Option<String>,
+    working: bool,
+    more: bool,
+}
+
+#[derive(Default)]
+struct Track {
+    view: View,
+    limit: u32,
+    newest: i64,
+    /// Old messages are not news.
+    primed: bool,
+    baseline: Option<i64>,
+    sent: Option<Instant>,
+    replied: Option<Instant>,
+    approvals_read: Option<Instant>,
+    /// Text waiting to appear in the message box.
+    draft: Option<String>,
+}
+
+pub(crate) struct Account {
+    id: String,
+    gateway: tokio::sync::Mutex<Option<Gateway>>,
+    track: Mutex<Track>,
+    wake: Notify,
+    stopped: AtomicBool,
+}
+
+#[derive(Default)]
+pub(crate) struct Light(Mutex<HashMap<String, Arc<Account>>>);
+
+fn dir(id: &str) -> PathBuf {
+    login::config_dir().join("accounts").join(crate::sanitize_id(id))
+}
+
+fn cookie_file(id: &str) -> PathBuf {
+    dir(id).join("cookies.txt")
+}
+
+fn saved(id: &str) -> Saved {
+    std::fs::read_to_string(dir(id).join("chat.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn store(id: &str, saved: &Saved) -> Result<()> {
+    let text = serde_json::to_string_pretty(saved).map_err(|e| Error::failed("save", e))?;
+    login::write_private(&dir(id).join("chat.json"), &text).map_err(|e| Error::failed("save", e))
+}
+
+/// The WebKit cookie jar of the account's website view.
+fn app_jar(app: &AppHandle, id: &str) -> PathBuf {
+    crate::profile_dir(app, id).map(|d| d.join("cookies")).unwrap_or_default()
+}
+
+/// Whether this account's chat tab is the light chat.
+pub(crate) fn is_light(id: &str) -> bool {
+    cookie_file(id).is_file() && !saved(id).website
+}
+
+fn existing(app: &AppHandle, id: &str) -> Option<Arc<Account>> {
+    app.state::<Light>().0.lock().ok()?.get(id).cloned()
+}
+
+/// The account's state, starting its watcher the first time.
+fn account(app: &AppHandle, id: &str) -> Result<Arc<Account>> {
+    if !is_light(id) {
+        return Err(Error::new("chat", Kind::Auth, "this Muse is not signed in to the light chat"));
+    }
+    let state = app.state::<Light>();
+    let mut accounts = state.0.lock().map_err(|e| Error::failed("chat", e))?;
+    if let Some(found) = accounts.get(id) {
+        return Ok(found.clone());
+    }
+    let created = Arc::new(Account {
+        id: id.to_string(),
+        gateway: Default::default(),
+        track: Mutex::new(Track {
+            view: View { account: id.to_string(), connection: "connecting", ..View::default() },
+            limit: PAGE_SIZE,
+            ..Track::default()
+        }),
+        wake: Notify::new(),
+        stopped: AtomicBool::new(false),
+    });
+    accounts.insert(id.to_string(), created.clone());
+    tauri::async_runtime::spawn(watch(app.clone(), created.clone()));
+    Ok(created)
+}
+
+/// Stop an account's watcher and drop its connection.
+fn stop(app: &AppHandle, id: &str) {
+    let removed = app.state::<Light>().0.lock().ok().and_then(|mut a| a.remove(id));
+    if let Some(account) = removed {
+        account.stopped.store(true, Ordering::Relaxed);
+        account.wake.notify_one();
+    }
+    crate::approvals::sync_muse(app, id, &[]);
+}
+
+/// The user removed the account: its saved login goes too.
+pub(crate) fn forget(app: &AppHandle, id: &str) {
+    stop(app, id);
+    let _ = std::fs::remove_dir_all(dir(id));
+}
+
+/// Called with the account list: watch the signed-in ones, even unopened, so
+/// approvals and replies reach the user.
+pub(crate) fn sync(app: &AppHandle, ids: &HashSet<String>) {
+    let running: Vec<String> = app
+        .state::<Light>()
+        .0
+        .lock()
+        .map(|a| a.keys().cloned().collect())
+        .unwrap_or_default();
+    for id in running.iter().filter(|id| !ids.contains(*id)) {
+        stop(app, id);
+    }
+    for id in ids.iter().filter(|id| is_light(id)) {
+        let _ = account(app, id);
+    }
+}
+
+impl Account {
+    /// The open connection, making one if needed.
+    async fn gateway(&self, app: &AppHandle) -> Result<Gateway> {
+        let mut slot = self.gateway.lock().await;
+        if let Some(gateway) = slot.as_ref().filter(|g| !g.is_closed()) {
+            return Ok(gateway.clone());
+        }
+        let jar = login::load(&cookie_file(&self.id))?;
+        let gateway = match Gateway::connect(&login::header(&jar)).await {
+            // The browser may hold a newer login than the copy.
+            Err(error) if error.kind == Kind::Auth => {
+                let source = login::Source { id: saved(&self.id).source, label: String::new() };
+                match login::read(&source, &app_jar(app, &self.id)) {
+                    Ok(fresh) if fresh != jar => {
+                        login::save(&cookie_file(&self.id), &fresh)?;
+                        Gateway::connect(&login::header(&fresh)).await?
+                    }
+                    _ => return Err(error),
+                }
+            }
+            other => other?,
+        };
+        *slot = Some(gateway.clone());
+        Ok(gateway)
+    }
+
+    fn change<T>(&self, f: impl FnOnce(&mut Track) -> T) -> Option<T> {
+        self.track.lock().ok().map(|mut t| f(&mut t))
+    }
+
+    fn view(&self) -> View {
+        self.change(|t| t.view.clone()).unwrap_or_default()
+    }
+
+    fn publish(&self, app: &AppHandle) {
+        let target = EventTarget::webview(crate::webview_label(&self.id));
+        let _ = app.emit_to(target, "chat://state", self.view());
+    }
+}
+
+/// For the tab monitor: is this Muse busy, and what is it called.
+pub(crate) fn status(app: &AppHandle, id: &str) -> (bool, Option<String>) {
+    existing(app, id)
+        .and_then(|a| a.change(|t| (t.view.working, t.view.name.clone())))
+        .unwrap_or((false, None))
+}
+
+fn is_working(track: &Track, now: Instant) -> bool {
+    let recent = |at: Option<Instant>, span: Duration| at.is_some_and(|at| now.duration_since(at) < span);
+    let drafting = track
+        .view
+        .messages
+        .last()
+        .is_some_and(|m| !m.done && ops::now_ms() - m.at_ms < 10 * 60 * 1000);
+    let awaiting = track.replied.is_none() && recent(track.sent, REPLY_WAIT);
+    drafting || awaiting || recent(track.replied, SETTLE)
+}
+
+/// Fold a history read into the state; returns the messages that are new.
+fn absorb(track: &mut Track, messages: Vec<Message>, newest: i64, now: Instant) -> Vec<Message> {
+    let fresh: Vec<Message> = if track.primed {
+        // A draft becomes news once it is finished.
+        let unfinished: HashSet<i64> = track.view.messages.iter().filter(|m| !m.done).map(|m| m.seq).collect();
+        messages
+            .iter()
+            .filter(|m| m.done && (m.seq > track.newest || unfinished.contains(&m.seq)))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if let Some(baseline) = track.baseline {
+        if track.replied.is_none() && messages.iter().any(|m| chat::is_reply(m, baseline)) {
+            track.replied = Some(now);
+        }
+    }
+    track.newest = track.newest.max(newest);
+    track.primed = true;
+    track.view.more = messages.len() >= (track.limit / 2) as usize && track.limit < MAX_PAGE;
+    track.view.messages = messages;
+    track.view.connection = "online";
+    track.view.error = None;
+    fresh
+}
+
+async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
+    let gateway = account.gateway(app).await?;
+    let (session, limit, named, approvals_due) = account
+        .change(|t| {
+            let due = t.approvals_read.is_none_or(|at| at.elapsed() > Duration::from_secs(if t.view.working { 3 } else { 9 }));
+            (t.view.session.clone(), t.limit, t.view.name.is_some(), due)
+        })
+        .ok_or_else(|| Error::failed("chat", "state unavailable"))?;
+    let (messages, newest) = match ops::history(&gateway, session.as_deref(), limit).await {
+        // The side chat was deleted somewhere else.
+        Err(e) if e.kind == Kind::Status(404) && session.is_some() => {
+            account.change(|t| switch(t, None));
+            ops::history(&gateway, None, limit).await?
+        }
+        other => other?,
+    };
+    let name = if named {
+        None
+    } else {
+        gateway.call("identity", json!({})).await.ok().and_then(|v| v["name"].as_str().map(String::from))
+    };
+    // A sentinel that fails must not take the chat down.
+    let waiting = if approvals_due { ops::approvals(&gateway).await.ok() } else { None };
+    let fresh = account
+        .change(|t| {
+            // The user switched chats while this was loading.
+            if t.view.session != session {
+                return Vec::new();
+            }
+            let before = t.view.clone();
+            let fresh = absorb(t, messages, newest, Instant::now());
+            if let Some(name) = name {
+                t.view.name = Some(name);
+            }
+            if approvals_due {
+                t.approvals_read = Some(Instant::now());
+            }
+            if let Some(waiting) = &waiting {
+                t.view.approvals = waiting.clone();
+            }
+            t.view.working = is_working(t, Instant::now());
+            if before == t.view { Vec::new() } else { fresh_or_marker(fresh) }
+        })
+        .unwrap_or_default();
+    if let Some(waiting) = waiting {
+        crate::approvals::sync_muse(app, &account.id, &waiting);
+    }
+    announce(app, account, &fresh);
+    Ok(())
+}
+
+/// Keep "something changed" even when no message is new.
+fn fresh_or_marker(fresh: Vec<Message>) -> Vec<Message> {
+    if fresh.is_empty() { vec![Message::default()] } else { fresh }
+}
+
+/// Tell the page, and the user when they are not looking.
+fn announce(app: &AppHandle, account: &Account, changed: &[Message]) {
+    if changed.is_empty() {
+        return;
+    }
+    account.publish(app);
+    let from_muse: Vec<&Message> = changed.iter().filter(|m| m.role == "assistant").collect();
+    if from_muse.is_empty() || crate::tabs::watching(app, &account.id) {
+        return;
+    }
+    crate::tabs::mark_unread(app, &account.id);
+    // Replies to the user are announced by the "finished" notification; a
+    // message Muse sends on its own needs its own.
+    if let Some(push) = from_muse.iter().find(|m| m.push) {
+        if crate::agents::settings(app).notify_finished {
+            let who = account.view().name.unwrap_or_else(|| crate::account_label(app, &account.id));
+            let preview: String = push.text.chars().take(200).collect();
+            crate::notify::tab(app, &format!("{who} sent a message"), &preview, &account.id);
+        }
+    }
+}
+
+async fn next_live(live: &mut Option<Call>) -> Result<Option<Value>> {
+    match live {
+        Some(call) => call.record().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn watch(app: AppHandle, account: Arc<Account>) {
+    let mut live: Option<Call> = None;
+    let mut failures = 0u32;
+    while !account.stopped.load(Ordering::Relaxed) {
+        let delay = match refresh(&app, &account).await {
+            Ok(()) => {
+                failures = 0;
+                if live.is_none() {
+                    // Live events only say "read again": history has the content.
+                    if let Ok(gateway) = account.gateway(&app).await {
+                        live = gateway
+                            .open("chat.subscribe", &json!({"capabilities": ["chat_cancel", "delta_stream"]}))
+                            .ok();
+                    }
+                }
+                let working = account.change(|t| t.view.working).unwrap_or(false);
+                if working {
+                    Duration::from_millis(1500)
+                } else if crate::tabs::watching(&app, &account.id) {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(15)
+                }
+            }
+            Err(error) => {
+                failures += 1;
+                live = None;
+                let changed = account
+                    .change(|t| {
+                        let message = Some(error.to_string());
+                        let changed = t.view.error != message;
+                        t.view.error = message;
+                        t.view.connection = "offline";
+                        t.view.working = false;
+                        changed
+                    })
+                    .unwrap_or(false);
+                if changed {
+                    eprintln!("Muse light chat: {error}");
+                    account.publish(&app);
+                }
+                // A login that stopped working needs the user, not retries.
+                let slow = if error.kind == Kind::Auth { 300 } else { 3 * u64::from(failures.min(20)) };
+                Duration::from_secs(slow)
+            }
+        };
+        let started = Instant::now();
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = account.wake.notified() => {}
+            record = next_live(&mut live) => {
+                match record {
+                    Ok(Some(record)) => {
+                        if record.to_string().contains("approvals.") {
+                            account.change(|t| t.approvals_read = None);
+                        }
+                    }
+                    _ => live = None,
+                }
+                // Many events arrive together; read once for all of them.
+                tokio::time::sleep(Duration::from_millis(700).saturating_sub(started.elapsed())).await;
+            }
+        }
+    }
+}
+
+fn switch(track: &mut Track, session: Option<String>) {
+    track.view.session = session;
+    track.view.messages.clear();
+    track.limit = PAGE_SIZE;
+    track.newest = 0;
+    track.primed = false;
+    track.baseline = None;
+    track.sent = None;
+    track.replied = None;
+}
+
+/// Send `text` as the user.
+pub(crate) async fn send(app: &AppHandle, id: &str, text: &str, in_reply_to: Option<&str>) -> Result<()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(Error::failed("chat.stream", "nothing to send"));
+    }
+    let account = account(app, id)?;
+    let gateway = account.gateway(app).await?;
+    let session = account.view().session;
+    let node = saved(id).node_id;
+    let baseline = ops::send(&gateway, &node, session.as_deref(), text, in_reply_to).await?;
+    account.change(|t| {
+        t.baseline = Some(baseline);
+        t.sent = Some(Instant::now());
+        t.replied = None;
+        t.view.working = true;
+    });
+    account.publish(app);
+    account.wake.notify_one();
+    Ok(())
+}
+
+/// Put text in the message box without sending it.
+pub(crate) fn compose(app: &AppHandle, id: &str, text: &str) -> Result<()> {
+    let account = account(app, id)?;
+    account.change(|t| t.draft = Some(text.to_string()));
+    let _ = app.emit_to(EventTarget::webview(crate::webview_label(id)), "chat://compose", ());
+    Ok(())
+}
+
+/// Answer a Muse approval with one of the options it offered.
+pub(crate) async fn decide(app: &AppHandle, id: &str, approval: &str, kind: &str, scope: Option<&str>) -> Result<()> {
+    let account = account(app, id)?;
+    let found = account
+        .view()
+        .approvals
+        .into_iter()
+        .find(|a| a.id == approval)
+        .ok_or_else(|| Error::failed("egress.approval.decide", "that request is no longer waiting"))?;
+    let gateway = account.gateway(app).await?;
+    ops::decide(&gateway, &found, kind, scope).await?;
+    account.change(|t| {
+        t.view.approvals.retain(|a| a.id != approval);
+        t.approvals_read = None;
+    });
+    crate::approvals::sync_muse(app, id, &account.view().approvals);
+    account.publish(app);
+    account.wake.notify_one();
+    Ok(())
+}
+
+async fn connected(app: &AppHandle, id: &str) -> Result<Gateway> {
+    account(app, id)?.gateway(app).await
+}
+
+// ---- Commands for the chat page. The account is the page's own, taken from
+// its webview label, so one chat can never act as another. ----
+
+fn own(webview: &tauri::Webview) -> std::result::Result<String, String> {
+    let local = webview.url().is_ok_and(|u| u.path() == "/chat.html" && u.scheme() != "https");
+    webview
+        .label()
+        .strip_prefix("muse-")
+        .filter(|id| local && !crate::pages::is_page_id(id))
+        .map(String::from)
+        .ok_or_else(|| "only the chat page may do this".to_string())
+}
+
+fn text(error: Error) -> String {
+    error.to_string()
+}
+
+#[derive(Serialize)]
+pub(crate) struct Subscription {
+    view: View,
+    draft: Option<String>,
+}
+
+/// Start (or rejoin) this chat's updates; they arrive as `chat://state`.
+#[tauri::command]
+pub(crate) async fn subscribe(app: AppHandle, webview: tauri::Webview) -> std::result::Result<Subscription, String> {
+    let account = account(&app, &own(&webview)?).map_err(text)?;
+    account.wake.notify_one();
+    let draft = account.change(|t| t.draft.take()).flatten();
+    Ok(Subscription { view: account.view(), draft })
+}
+
+#[tauri::command]
+pub(crate) async fn send_message(
+    app: AppHandle,
+    webview: tauri::Webview,
+    message: String,
+    in_reply_to: Option<String>,
+) -> std::result::Result<(), String> {
+    send(&app, &own(&webview)?, &message, in_reply_to.as_deref()).await.map_err(text)
+}
+
+/// Load further back.
+#[tauri::command]
+pub(crate) async fn get_history(app: AppHandle, webview: tauri::Webview) -> std::result::Result<(), String> {
+    let account = account(&app, &own(&webview)?).map_err(text)?;
+    account.change(|t| t.limit = (t.limit + PAGE_SIZE * 2).min(MAX_PAGE));
+    account.wake.notify_one();
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn chat_sessions(app: AppHandle, webview: tauri::Webview) -> std::result::Result<Value, String> {
+    let gateway = connected(&app, &own(&webview)?).await.map_err(text)?;
+    let reply = gateway.call("sessions.list", json!({})).await.map_err(text)?;
+    let sessions: Vec<Value> = reply["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["archived"] != Value::Bool(true) && s["is_thread"] == Value::Bool(true))
+        .map(|s| json!({"id": s["session_id"], "title": s["title"], "unread": s["unread_count"]}))
+        .collect();
+    Ok(Value::Array(sessions))
+}
+
+#[tauri::command]
+pub(crate) async fn chat_switch(
+    app: AppHandle,
+    webview: tauri::Webview,
+    session: Option<String>,
+) -> std::result::Result<(), String> {
+    let account = account(&app, &own(&webview)?).map_err(text)?;
+    account.change(|t| switch(t, session.filter(|s| !s.is_empty())));
+    account.publish(&app);
+    account.wake.notify_one();
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn chat_decide(
+    app: AppHandle,
+    webview: tauri::Webview,
+    approval: String,
+    kind: String,
+    scope: Option<String>,
+) -> std::result::Result<(), String> {
+    decide(&app, &own(&webview)?, &approval, &kind, scope.as_deref()).await.map_err(text)
+}
+
+async fn fetch(app: &AppHandle, id: &str, path: &str) -> std::result::Result<Vec<u8>, String> {
+    let media = chat::media_path(path).ok_or("that is not a file on Muse's computer")?;
+    connected(app, id).await.map_err(text)?.media(media).await.map_err(text)
+}
+
+/// A file's bytes, for showing an image or playing audio in the page.
+#[tauri::command]
+pub(crate) async fn chat_file(
+    app: AppHandle,
+    webview: tauri::Webview,
+    path: String,
+) -> std::result::Result<tauri::ipc::Response, String> {
+    let bytes = fetch(&app, &own(&webview)?, &path).await?;
+    if bytes.len() > MAX_PREVIEW {
+        return Err("too large to show here; use Save".into());
+    }
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// A name that is safe to create, chosen by Muse.
+fn safe_name(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '_' } else { c })
+        .collect();
+    let clean = clean.trim().trim_start_matches('.');
+    // Keep the extension when a name is very long.
+    let count = clean.chars().count();
+    let clean: String = clean.chars().skip(count.saturating_sub(120)).collect();
+    if clean.is_empty() { "file".into() } else { clean }
+}
+
+/// Create a new file without replacing anything already there.
+fn create_new(folder: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    std::fs::create_dir_all(folder)?;
+    let (stem, extension) = match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    };
+    for n in 1..1000 {
+        let candidate = if n == 1 { folder.join(name) } else { folder.join(format!("{stem} ({n}){extension}")) };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("too many files with that name"))
+}
+
+/// Save a file to Downloads and show it there. It is never opened or run.
+#[tauri::command]
+pub(crate) async fn chat_save(
+    app: AppHandle,
+    webview: tauri::Webview,
+    path: String,
+) -> std::result::Result<String, String> {
+    let bytes = fetch(&app, &own(&webview)?, &path).await?;
+    let folder = app.path().download_dir().map_err(|e| e.to_string())?;
+    let saved = create_new(&folder, &safe_name(&chat::file_name(&path)), &bytes).map_err(|e| e.to_string())?;
+    let _ = tauri_plugin_opener::reveal_item_in_dir(&saved);
+    Ok(saved.display().to_string())
+}
+
+/// A link in the chat opens as a tab under this Muse.
+#[tauri::command]
+pub(crate) async fn chat_open(app: AppHandle, webview: tauri::Webview, url: String) -> std::result::Result<(), String> {
+    let id = own(&webview)?;
+    let url = chat::web_link(&url).ok_or("only web links can be opened")?;
+    let url = crate::pages::web_url(&url).map_err(|_| "not a web address".to_string())?;
+    let tab = crate::pages::open(&app, &id, url, false, true, None)?;
+    crate::notify::select(&app, &tab);
+    Ok(())
+}
+
+// ---- Commands for the app's own interface. ----
+
+#[derive(Serialize)]
+pub(crate) struct Status {
+    id: String,
+    signed_in: bool,
+    light: bool,
+    source: Option<String>,
+    sources: Vec<login::Source>,
+}
+
+#[tauri::command]
+pub(crate) async fn light_status(app: AppHandle, accounts: Vec<String>) -> std::result::Result<Vec<Status>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        accounts
+            .iter()
+            .map(|id| {
+                let id = crate::sanitize_id(id);
+                let signed_in = cookie_file(&id).is_file();
+                Status {
+                    signed_in,
+                    light: is_light(&id),
+                    source: signed_in.then(|| saved(&id).source_label),
+                    sources: login::sources(&app_jar(&app, &id)),
+                    id,
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Copy a login for this account, check it works, and switch to the light chat.
+#[tauri::command]
+pub(crate) async fn light_sign_in(app: AppHandle, account: String, source: String) -> std::result::Result<(), String> {
+    let id = crate::sanitize_id(&account);
+    let jar_path = app_jar(&app, &id);
+    let chosen = login::sources(&jar_path)
+        .into_iter()
+        .find(|s| s.id == source)
+        .ok_or("that login is no longer there")?;
+    let jar = login::read(&chosen, &jar_path).map_err(text)?;
+    // Prove it before changing anything.
+    Gateway::connect(&login::header(&jar)).await.map_err(text)?;
+    stop(&app, &id);
+    login::save(&cookie_file(&id), &jar).map_err(text)?;
+    let mut next = saved(&id);
+    next.source = chosen.id;
+    next.source_label = chosen.label;
+    next.website = false;
+    if next.node_id.is_empty() {
+        next.node_id = super::conn::request_id()[..16].to_string();
+    }
+    store(&id, &next).map_err(text)?;
+    reopen(&app, &id).await?;
+    self::account(&app, &id).map_err(text)?;
+    Ok(())
+}
+
+/// Switch between the light chat and the website view, keeping the login.
+#[tauri::command]
+pub(crate) async fn light_use_website(app: AppHandle, account: String, website: bool) -> std::result::Result<(), String> {
+    let id = crate::sanitize_id(&account);
+    let mut next = saved(&id);
+    next.website = website;
+    store(&id, &next).map_err(text)?;
+    if website {
+        stop(&app, &id);
+    }
+    reopen(&app, &id).await?;
+    if !website && is_light(&id) {
+        self::account(&app, &id).map_err(text)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn light_sign_out(app: AppHandle, account: String) -> std::result::Result<(), String> {
+    let id = crate::sanitize_id(&account);
+    stop(&app, &id);
+    match std::fs::remove_file(cookie_file(&id)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+        _ => {}
+    }
+    reopen(&app, &id).await
+}
+
+/// Replace the account's chat webview after its mode changed.
+async fn reopen(app: &AppHandle, id: &str) -> std::result::Result<(), String> {
+    if let Some(webview) = app.get_webview(&crate::webview_label(id)) {
+        webview.close().map_err(|e| e.to_string())?;
+        // Closing is asynchronous; wait for the label to be free.
+        for _ in 0..50 {
+            if app.get_webview(&crate::webview_label(id)).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+    let visible = app
+        .state::<crate::AppState>()
+        .visible_ids
+        .lock()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|v| v == id);
+    if visible {
+        crate::ensure_chat(app, id)?;
+    }
+    crate::layout_visible(app)?;
+    crate::tabs::changed(app);
+    Ok(())
+}
+
+/// Call any gateway method by name: the escape hatch for what has no button.
+#[tauri::command]
+pub(crate) async fn gateway_raw(
+    app: AppHandle,
+    account: String,
+    method: String,
+    params: Option<Value>,
+) -> std::result::Result<Value, String> {
+    let gateway = connected(&app, &crate::sanitize_id(&account)).await.map_err(text)?;
+    let route = routes::find(&method).map_err(text)?;
+    let body = gateway.bytes(route, &params.unwrap_or(Value::Null), None).await.map_err(text)?;
+    Ok(serde_json::from_slice(&body).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned())))
+}
+
+#[tauri::command]
+pub(crate) async fn muse_skills(app: AppHandle, account: String) -> std::result::Result<Vec<String>, String> {
+    let gateway = connected(&app, &crate::sanitize_id(&account)).await.map_err(text)?;
+    ops::installed_skills(&gateway).await.map_err(text)
+}
+
+/// Copy a skill from the library onto the Muse computer.
+#[tauri::command]
+pub(crate) async fn muse_skill_add(app: AppHandle, account: String, name: String) -> std::result::Result<String, String> {
+    let (folder, files) = crate::agents::skill_package(&app, &name)?;
+    let gateway = connected(&app, &crate::sanitize_id(&account)).await.map_err(text)?;
+    ops::install_skill(&gateway, &folder, &files).await.map_err(text)
+}
+
+#[tauri::command]
+pub(crate) async fn muse_skill_remove(app: AppHandle, account: String, name: String) -> std::result::Result<(), String> {
+    let (folder, _) = crate::agents::skill_package(&app, &name)?;
+    let gateway = connected(&app, &crate::sanitize_id(&account)).await.map_err(text)?;
+    ops::remove_skill(&gateway, &folder).await.map_err(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(seq: i64, role: &'static str, done: bool) -> Message {
+        Message { seq, role, done, text: "x".into(), at_ms: ops::now_ms(), ..Message::default() }
+    }
+
+    #[test]
+    fn working_lasts_from_send_until_the_reply_settles() {
+        let start = Instant::now();
+        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
+        assert!(absorb(&mut track, vec![message(1, "assistant", true)], 1, start).is_empty(), "old is not news");
+        assert!(!is_working(&track, start));
+        track.baseline = Some(1);
+        track.sent = Some(start);
+        assert!(is_working(&track, start));
+        let draft = vec![message(2, "user", true), message(3, "assistant", false)];
+        let fresh = absorb(&mut track, draft, 3, start);
+        assert_eq!(fresh.iter().map(|m| m.seq).collect::<Vec<_>>(), [2]);
+        let done = vec![message(2, "user", true), message(3, "assistant", true)];
+        let fresh = absorb(&mut track, done, 3, start);
+        assert_eq!(fresh.iter().map(|m| m.seq).collect::<Vec<_>>(), [3], "a finished draft is news");
+        assert!(is_working(&track, start));
+        assert!(!is_working(&track, start + SETTLE));
+    }
+
+    #[test]
+    fn saved_files_never_escape_or_replace() {
+        assert_eq!(safe_name("../../.bashrc"), "_.._.bashrc");
+        assert_eq!(safe_name(".bashrc"), "bashrc");
+        assert!(safe_name(&"a".repeat(500)).len() <= 120);
+        let folder = std::env::temp_dir().join(format!("muse-dl-{}", super::super::conn::request_id()));
+        let first = create_new(&folder, "a.txt", b"1").unwrap();
+        let second = create_new(&folder, "a.txt", b"2").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(first).unwrap(), b"1");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+}
