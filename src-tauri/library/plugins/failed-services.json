@@ -1,0 +1,17 @@
+{
+  "name": "failed-services",
+  "title": "Failed services",
+  "group": "This computer",
+  "description": "Background services that stopped with an error.",
+  "permission": "allow",
+  "params": {},
+  "command": {
+    "program": "systemctl",
+    "args": [
+      "--user",
+      "--failed",
+      "--no-pager"
+    ],
+    "timeout_secs": 30
+  }
+}

@@ -5,108 +5,31 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>New tab</title>
     <style>
+      @font-face { font-family: Figtree; src: url("/figtree.woff2") format("woff2"); font-weight: 300 900; }
       * { box-sizing: border-box; }
-      html, body {
-        height: 100%;
-        margin: 0;
-        background: #0f0f0f;
-        color: #e8e8e8;
-        font-family: Inter, system-ui, -apple-system, sans-serif;
-      }
-      body {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 24px;
-      }
-      .card {
-        width: 100%;
-        max-width: 540px;
-        display: flex;
-        flex-direction: column;
-        gap: 14px;
-      }
-      h1 {
-        margin: 0;
-        font-size: 18px;
-        font-weight: 600;
-        color: #fff;
-      }
-      form {
-        display: flex;
-        gap: 8px;
-      }
-      input {
-        flex: 1;
-        min-width: 0;
-        background: #1a1a1a;
-        color: #f0f0f0;
-        border: 1px solid #2e2e2e;
-        border-radius: 8px;
-        padding: 10px 12px;
-        font-size: 14px;
-        outline: none;
-      }
-      input:focus {
-        border-color: #4fa3ff;
-      }
-      button {
-        background: #232323;
-        color: #f0f0f0;
-        border: 1px solid #333;
-        border-radius: 8px;
-        padding: 10px 16px;
-        font-size: 14px;
-        cursor: pointer;
-      }
-      button:hover {
-        background: #2e2e2e;
-      }
-      .links {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 8px;
-      }
-      .links a {
-        text-decoration: none;
-        background: #161616;
-        color: #c9c9c9;
-        border: 1px solid #262626;
-        border-radius: 6px;
-        padding: 6px 10px;
-        font-size: 12px;
-      }
-      .links a:hover {
-        background: #202020;
-        color: #fff;
-      }
-      .hint {
-        font-size: 12px;
-        color: #777;
-      }
+      html, body { height: 100%; margin: 0; background: #121318; color: #ecebf1; font: 14px Figtree, system-ui, sans-serif; color-scheme: dark; }
+      body { display: flex; align-items: center; justify-content: center; padding: 24px; }
+      main { width: 100%; max-width: 520px; display: flex; flex-direction: column; gap: 16px; }
+      input { width: 100%; height: 46px; padding: 0 18px; border-radius: 23px; border: 1px solid #2a2d38; background: #17181f; color: inherit; font: inherit; outline: none; }
+      input:focus { border-color: #9db4ff; }
+      nav { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; }
+      a { padding: 6px 12px; border-radius: 8px; color: #a2a3b1; text-decoration: none; }
+      a:hover, a:focus-visible { background: #1f212a; color: #ecebf1; }
     </style>
   </head>
   <body>
-    <main class="card">
-      <h1>New tab</h1>
+    <main>
       <form id="go-form">
-        <input
-          id="addr"
-          type="text"
-          autocomplete="off"
-          spellcheck="false"
-          placeholder="Enter a URL or search…"
-          autofocus
-        />
-        <button type="submit">Go</button>
+        <input id="addr" type="text" autocomplete="off" spellcheck="false" aria-label="Address or search" placeholder="Search or enter an address" autofocus />
       </form>
-      <div class="links">
+      <nav>
         <a href="https://muse.ai">Muse</a>
         <a href="https://www.google.com">Google</a>
         <a href="https://github.com">GitHub</a>
+        <a href="https://mail.google.com">Mail</a>
+        <a href="https://calendar.google.com">Calendar</a>
         <a href="https://www.youtube.com">YouTube</a>
-      </div>
-      <div class="hint">Press Ctrl+Tab anytime to open another tab.</div>
+      </nav>
     </main>
     <script src="/newtab.js"></script>
   </body>

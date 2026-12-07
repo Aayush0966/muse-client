@@ -1,0 +1,17 @@
+{
+  "name": "now-playing",
+  "title": "Now playing",
+  "group": "Media",
+  "description": "The song or video playing right now.",
+  "permission": "allow",
+  "params": {},
+  "command": {
+    "program": "playerctl",
+    "args": [
+      "metadata",
+      "--format",
+      "{{artist}} - {{title}} ({{status}})"
+    ],
+    "timeout_secs": 30
+  }
+}

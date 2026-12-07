@@ -174,5 +174,34 @@
     if (tm) pickName(tm[1]);
   }
 
-  return { working, muse_name: museName };
+  // 8. A permission question: a yes button beside a no button.
+  const yesRe = /^(?:allow(?: once| always| this time| for this chat| all)?|always allow|approve|accept|authori[sz]e|grant(?: access)?|confirm|yes,? (?:allow|approve|continue|proceed|do it))$/i;
+  const noRe = /^(?:deny|don.t allow|do not allow|reject|decline|cancel|not now|no(?:,? thanks)?|block|skip|dismiss)$/i;
+  const labelOf = (b) => tidy(b.innerText || b.getAttribute("aria-label"), 40);
+  const usable = (b) =>
+    visible(b) && !isLanding(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true";
+  let approval = null;
+  const buttons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(usable);
+  for (let i = buttons.length - 1; i >= 0 && !approval; i--) {
+    if (!yesRe.test(labelOf(buttons[i]))) continue;
+    let box = buttons[i].parentElement;
+    for (let up = 0; box && box !== document.body && up < 6; up++, box = box.parentElement) {
+      const no = Array.from(box.querySelectorAll('button, [role="button"]')).some(
+        (b) => usable(b) && noRe.test(labelOf(b)),
+      );
+      if (!no) continue;
+      // Leave out the buttons' own words, so only the question remains.
+      let text = tidy(box.innerText, 600);
+      for (const b of box.querySelectorAll('button, [role="button"]')) {
+        const word = labelOf(b);
+        if (word) text = tidy(text.replace(word, " "), 600);
+      }
+      if (/\bcookies?\b/i.test(text)) break;
+      if (text.length < 8) continue;
+      approval = text.slice(0, 240);
+      break;
+    }
+  }
+
+  return { working, muse_name: museName, approval };
 }

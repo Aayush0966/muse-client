@@ -32,6 +32,14 @@ struct Tab {
     last_used: Option<Instant>,
     /// Live working signal extracted from the https://muse.ai chat DOM.
     web_working: bool,
+    /// When the current stretch of web work began, and how many samples in a
+    /// row have been idle since.
+    web_since: Option<Instant>,
+    idle_samples: u8,
+    /// The permission question the chat is showing, if any.
+    approval: Option<String>,
+    /// The last question notified, so a re-render doesn't notify twice.
+    notified: Option<(String, Instant)>,
     /// Assistant/Muse name extracted from the account's https://muse.ai chat.
     muse_name: Option<String>,
     takeover: bool,
@@ -90,6 +98,8 @@ pub(crate) struct TabStatus {
     unread: bool,
     /// The agent (account id) that claimed the tab, if any.
     claimed_by: Option<String>,
+    /// The chat is waiting for the user to allow something.
+    approval: Option<String>,
 }
 
 pub(crate) fn changed(app: &AppHandle) {
@@ -100,13 +110,14 @@ pub(crate) fn changed(app: &AppHandle) {
 /// Something in a tab is waiting for the user: a new tab Muse opened, a
 /// "Muse needs you" request, or a chat that changed out of sight.
 pub(crate) fn needs_user(app: &AppHandle) -> bool {
-    with(app, |inner| {
-        inner
-            .tabs
-            .values()
-            .any(|t| t.unread || t.attention.is_some() || t.unseen)
-    })
-    .unwrap_or(false)
+    super::approvals::waiting(app)
+        || with(app, |inner| {
+            inner
+                .tabs
+                .values()
+                .any(|t| t.unread || t.attention.is_some() || t.approval.is_some() || t.unseen)
+        })
+        .unwrap_or(false)
 }
 
 fn event(kind: &str, data: serde_json::Value) {
@@ -313,6 +324,90 @@ fn set_web_status(app: &AppHandle, id: &str, web_working: bool, muse_name: Optio
     }
 }
 
+/// A "finished" notification is only worth it for work that took a while.
+const WORTH_REPORTING: Duration = Duration::from_secs(8);
+/// Idle samples in a row before the work counts as finished.
+const SETTLED: u8 = 3;
+const RENOTIFY_AFTER: Duration = Duration::from_secs(10 * 60);
+
+#[derive(PartialEq, Debug)]
+enum Alert {
+    Approval(String),
+    Finished,
+}
+
+/// Feed one sample of the chat into its tab; says what to tell the user.
+fn track(tab: &mut Tab, working: bool, approval: Option<String>, now: Instant) -> Option<Alert> {
+    let mut alert = None;
+    if working {
+        tab.web_since.get_or_insert(now);
+        tab.idle_samples = 0;
+    } else if let Some(since) = tab.web_since {
+        tab.idle_samples = tab.idle_samples.saturating_add(1);
+        if tab.idle_samples >= SETTLED {
+            tab.web_since = None;
+            if approval.is_none() && now.duration_since(since) >= WORTH_REPORTING {
+                alert = Some(Alert::Finished);
+            }
+        }
+    }
+    if let Some(question) = &approval {
+        let repeat = tab
+            .notified
+            .as_ref()
+            .is_some_and(|(q, at)| q == question && now.duration_since(*at) < RENOTIFY_AFTER);
+        if !repeat {
+            tab.notified = Some((question.clone(), now));
+            alert = Some(Alert::Approval(question.clone()));
+        }
+    }
+    tab.approval = approval;
+    alert
+}
+
+/// The user is looking at this tab right now.
+fn watching(app: &AppHandle, id: &str) -> bool {
+    let state = app.state::<super::AppState>();
+    let focused = app
+        .get_window("main")
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false);
+    let account = super::pages::account_of(app, id).unwrap_or_else(|| id.to_string());
+    focused
+        && !state.covered.load(std::sync::atomic::Ordering::Relaxed)
+        && state.visible_ids.lock().is_ok_and(|v| v.contains(&account))
+        && super::pages::shown_tab(app, &account) == id
+}
+
+fn sample_attention(app: &AppHandle, id: &str, working: bool, approval: Option<String>) {
+    let (alert, differs, name) = with(app, |inner| {
+        let tab = inner.tabs.entry(id.to_string()).or_default();
+        let differs = tab.approval != approval;
+        let alert = track(tab, working, approval, Instant::now());
+        (alert, differs, tab.muse_name.clone())
+    })
+    .unwrap_or((None, false, None));
+    if differs {
+        changed(app);
+    }
+    let Some(alert) = alert else { return };
+    let who = name.unwrap_or_else(|| super::account_label(app, id));
+    let settings = super::agents::settings(app);
+    match alert {
+        Alert::Approval(question) => {
+            event("approval_needed", serde_json::json!({"tab_id": id, "message": question}));
+            if settings.notify_approvals && !watching(app, id) {
+                super::notify::tab(app, &format!("{who} needs your OK"), &question, id);
+            }
+        }
+        Alert::Finished => {
+            if settings.notify_finished && !watching(app, id) {
+                super::notify::tab(app, &format!("{who} finished"), "Click to see the result.", id);
+            }
+        }
+    }
+}
+
 fn is_newtab_url(u: &url::Url) -> bool {
     (u.scheme() == "tauri" && u.path() == "/newtab.html")
         || (u.host_str() == Some("localhost") && u.path() == "/newtab.html")
@@ -341,6 +436,7 @@ pub(crate) fn start_monitor(app: AppHandle) {
                 };
                 if !super::is_muse_url(&url) {
                     set_web_status(&app, &id, false, None);
+                    sample_attention(&app, &id, false, None);
                     continue;
                 }
                 let (tx, rx) = mpsc::sync_channel(1);
@@ -375,6 +471,13 @@ pub(crate) fn start_monitor(app: AppHandle) {
                     .filter(|s| !s.is_empty())
                     .map(String::from);
                 set_web_status(&app, &id, working, muse_name);
+                let approval = v
+                    .get("approval")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(240).collect::<String>());
+                sample_attention(&app, &id, working, approval);
             }
         });
 }
@@ -444,7 +547,11 @@ pub(crate) fn title_changed(app: &AppHandle, label: &str, title: String) {
             .get_window("main")
             .and_then(|w| w.is_focused().ok())
             .unwrap_or(false);
-        !visible || !focused || super::pages::shown_tab(app, id) != id
+        let covered = app
+            .state::<super::AppState>()
+            .covered
+            .load(std::sync::atomic::Ordering::Relaxed);
+        covered || !visible || !focused || super::pages::shown_tab(app, id) != id
     };
     let newly_unread = with(app, |inner| {
         let tab = inner.tabs.entry(id.to_string()).or_default();
@@ -574,6 +681,7 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
                     asleep: sleeping.is_some(),
                     unread: tab.is_some_and(|t| t.unread),
                     claimed_by: tab.and_then(|t| t.claimed_by.clone()),
+                    approval: tab.and_then(|t| t.approval.clone()),
                 }
             })
             .collect()
@@ -644,6 +752,22 @@ mod tests {
         assert_eq!(apply_web_status(&mut inner, "acct-1", false, None), (true, true));
         assert!(!inner.tabs["acct-1"].web_working);
         assert_eq!(inner.tabs["acct-1"].muse_name.as_deref(), Some("Veda"));
+    }
+
+    #[test]
+    fn alerts_once_per_question_and_after_real_work() {
+        let mut tab = Tab::default();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        assert_eq!(track(&mut tab, true, None, at(0)), None);
+        assert_eq!(track(&mut tab, false, None, at(20)), None);
+        assert_eq!(track(&mut tab, false, None, at(21)), None);
+        assert_eq!(track(&mut tab, false, None, at(22)), Some(Alert::Finished));
+        let q = Some("Run ls?".to_string());
+        assert_eq!(track(&mut tab, false, q.clone(), at(30)), Some(Alert::Approval("Run ls?".into())));
+        assert_eq!(track(&mut tab, false, q.clone(), at(31)), None);
+        assert_eq!(track(&mut tab, false, None, at(32)), None);
+        assert_eq!(track(&mut tab, false, q, at(33)), None);
     }
 
     #[test]

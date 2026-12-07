@@ -1,0 +1,24 @@
+{
+  "name": "git-status",
+  "title": "Git status",
+  "group": "Code",
+  "description": "What has changed in a repository.",
+  "permission": "ask",
+  "params": {
+    "repo": {
+      "label": "Repository",
+      "type": "repo"
+    }
+  },
+  "command": {
+    "program": "git",
+    "args": [
+      "-C",
+      "{{repo}}",
+      "status",
+      "--short",
+      "--branch"
+    ],
+    "timeout_secs": 30
+  }
+}

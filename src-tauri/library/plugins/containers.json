@@ -1,0 +1,17 @@
+{
+  "name": "containers",
+  "title": "Running containers",
+  "group": "This computer",
+  "description": "Docker containers that are up.",
+  "permission": "ask",
+  "params": {},
+  "command": {
+    "program": "docker",
+    "args": [
+      "ps",
+      "--format",
+      "table {{.Names}}\t{{.Image}}\t{{.Status}}"
+    ],
+    "timeout_secs": 30
+  }
+}

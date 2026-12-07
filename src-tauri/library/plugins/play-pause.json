@@ -1,0 +1,15 @@
+{
+  "name": "play-pause",
+  "title": "Play or pause",
+  "group": "Media",
+  "description": "Toggle the media player.",
+  "permission": "ask",
+  "params": {},
+  "command": {
+    "program": "playerctl",
+    "args": [
+      "play-pause"
+    ],
+    "timeout_secs": 30
+  }
+}

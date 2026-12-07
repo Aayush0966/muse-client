@@ -1,0 +1,28 @@
+{
+  "name": "github-notifications",
+  "title": "GitHub notifications",
+  "group": "Web",
+  "description": "Open your GitHub notifications and read them.",
+  "params": {},
+  "steps": [
+    {
+      "call": "navigate",
+      "args": {
+        "url": "https://github.com/notifications"
+      }
+    },
+    {
+      "call": "wait",
+      "args": {
+        "timeout_ms": 15000
+      }
+    },
+    {
+      "call": "read_tab",
+      "args": {
+        "max_chars": 12000,
+        "links": true
+      }
+    }
+  ]
+}

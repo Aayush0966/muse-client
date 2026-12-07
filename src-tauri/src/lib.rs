@@ -36,7 +36,10 @@
 // creation and is never taken on the main thread).
 
 mod agents;
+mod approvals;
 mod bridge;
+mod library;
+mod notify;
 mod pages;
 mod tabs;
 mod tray;
@@ -49,22 +52,22 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
 use tauri::{
-    LogicalPosition, LogicalSize, Manager, Position, Rect, Size, WebviewUrl, Window,
+    Emitter, LogicalPosition, LogicalSize, Manager, Position, Rect, Size, WebviewUrl, Window,
 };
 use tauri::webview::WebviewBuilder;
 use url::Url;
 
 // Width of the React sidebar in logical pixels.
 // Must match SIDEBAR_WIDTH_PX in src/App.tsx.
-const SIDEBAR_WIDTH: f64 = 220.0;
-// Height of the tab strip the shell draws above each pane.
+const SIDEBAR_WIDTH: f64 = 256.0;
+// Height of the toolbar the shell draws above each pane.
 // Must match TABSTRIP_HEIGHT_PX in src/App.tsx.
-const TABSTRIP_HEIGHT: f64 = 34.0;
+const TABSTRIP_HEIGHT: f64 = 48.0;
 const MUSE_URL: &str = "https://muse.ai";
 
 #[derive(Deserialize, Clone)]
@@ -101,6 +104,9 @@ struct AppState {
     /// Account id -> the page tab its pane shows. Absent = the chat.
     shown: Mutex<HashMap<String, String>>,
     next_page: AtomicU64,
+    /// The interface is showing a screen or dialog of its own, so every
+    /// pane is hidden (they are drawn above the interface).
+    covered: AtomicBool,
 }
 
 fn webview_label(id: &str) -> String {
@@ -229,6 +235,20 @@ fn install_shortcuts(window: &Window) {
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
         let super_key = state.contains(gdk::ModifierType::SUPER_MASK);
         let key = ev.keyval();
+        // Ctrl+K and Ctrl+1..9 belong to the interface even while a page has
+        // the keyboard.
+        if ctrl && !alt && !shift && !super_key {
+            if let Some(c) = key.to_unicode() {
+                if c.eq_ignore_ascii_case(&'k') {
+                    let _ = app.emit("app://palette", ());
+                    return gtk::glib::Propagation::Stop;
+                }
+                if let Some(n @ 1..=9) = c.to_digit(10) {
+                    let _ = app.emit("app://account", n - 1);
+                    return gtk::glib::Propagation::Stop;
+                }
+            }
+        }
         let is_tab =
             key == gdk::keys::constants::Tab || key == gdk::keys::constants::ISO_Left_Tab;
         if ctrl && !alt && !shift && !super_key && is_tab {
@@ -242,8 +262,9 @@ fn install_shortcuts(window: &Window) {
             if let Some(account) = account {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(e) = pages::open_blank(&handle, &account) {
-                        eprintln!("Muse: could not open new tab: {e}");
+                    match pages::open_blank(&handle, &account) {
+                        Ok(tab) => notify::select(&handle, &tab),
+                        Err(e) => eprintln!("Muse: could not open new tab: {e}"),
                     }
                 });
             }
@@ -321,13 +342,14 @@ fn layout_visible(app: &tauri::AppHandle) -> Result<(), String> {
         return Ok(());
     };
     let count = visible.len().max(1);
+    let covered = app.state::<AppState>().covered.load(Ordering::Relaxed);
     let mut on_screen = Vec::new();
     for (i, account) in visible.iter().enumerate() {
         let tab = pages::shown_tab(app, account);
         if let Some(wv) = app.get_webview(&webview_label(&tab)) {
             let bounds = pane_bounds(&window, i, count)?;
             wv.set_bounds(bounds).map_err(|e| e.to_string())?;
-            let _ = wv.show();
+            let _ = if covered { wv.hide() } else { wv.show() };
         }
         on_screen.push(tab);
     }
@@ -561,6 +583,20 @@ async fn set_active_account(app: tauri::AppHandle, id: String) -> Result<(), Str
     set_visible_accounts(app, vec![id]).await
 }
 
+/// Hide every pane while the interface shows a screen of its own, or bring
+/// them back.
+#[tauri::command]
+async fn set_covered(app: tauri::AppHandle, covered: bool) -> Result<(), String> {
+    app.state::<AppState>().covered.store(covered, Ordering::Relaxed);
+    layout_visible(&app)?;
+    if covered {
+        if let Some(main) = app.get_webview("main") {
+            let _ = main.set_focus();
+        }
+    }
+    Ok(())
+}
+
 /// Store an account's enabled skill names inside that account's webview
 /// session storage, so the preference lives with the session.
 //
@@ -571,15 +607,11 @@ async fn set_active_account(app: tauri::AppHandle, id: String) -> Result<(), Str
 // kept in the shell's localStorage. It is a preference + injection hook,
 // not server-side enforcement.
 #[tauri::command]
-async fn set_account_skills(
-    app: tauri::AppHandle,
-    id: String,
-    skills: Vec<String>,
-) -> Result<(), String> {
-    agents::set_skills(&app, &sanitize_id(&id), skills.clone());
+async fn set_account_skills(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    let skills = agents::enabled_skills(&app, &sanitize_id(&id));
     let wv = match webview_for(&app, &id) {
         Ok(wv) => wv,
-        // Webview not created yet; the shell keeps the preference.
+        // Webview not created yet; /skills still reports the choice.
         Err(_) => return Ok(()),
     };
     let json = serde_json::to_string(&skills).map_err(|e| e.to_string())?;
@@ -639,6 +671,15 @@ pub(crate) async fn run_program(
     args: Vec<String>,
     timeout_secs: Option<u64>,
 ) -> Result<String, String> {
+    run_program_codes(program, args, timeout_secs, &[0]).await
+}
+
+pub(crate) async fn run_program_codes(
+    program: String,
+    args: Vec<String>,
+    timeout_secs: Option<u64>,
+    ok_codes: &[i32],
+) -> Result<String, String> {
     let timeout = Duration::from_secs(timeout_secs.unwrap_or(COMMAND_TIMEOUT_SECS).clamp(1, 600));
     let child = tokio::process::Command::new(&program)
         .args(&args)
@@ -659,7 +700,7 @@ pub(crate) async fn run_program(
         }
         out
     };
-    if output.status.success() {
+    if output.status.code().is_some_and(|c| ok_codes.contains(&c)) {
         Ok(text(&output.stdout))
     } else {
         let stderr = text(&output.stderr);
@@ -743,6 +784,7 @@ pub fn run() {
         .manage(AppState::default())
         .manage(tabs::Tabs::default())
         .manage(agents::Agents::default())
+        .manage(approvals::Approvals::default())
         .setup(|app| {
             // Localhost bridge (BRIDGE.md). Never blocks startup.
             agents::load(app.handle());
@@ -765,6 +807,14 @@ pub fn run() {
                         let _ = layout_visible(&handle);
                     }
                     tauri::WindowEvent::Focused(true) => tabs::seen_on_screen(&handle),
+                    tauri::WindowEvent::CloseRequested { api, .. }
+                        if agents::settings(&handle).keep_running =>
+                    {
+                        api.prevent_close();
+                        if let Some(window) = handle.get_window("main") {
+                            let _ = window.hide();
+                        }
+                    }
                     _ => {}
                 });
             }
@@ -812,10 +862,22 @@ pub fn run() {
             read_file,
             write_file,
             notify,
+            set_covered,
+            bridge::send_to_chat,
+            bridge::run_tool,
+            approvals::get_approvals,
+            approvals::answer_approval,
+            notify::test_notification,
             agents::get_agent_config,
-            agents::set_plugin_enabled,
+            agents::set_permission,
+            agents::get_places,
+            agents::get_skills,
+            agents::set_skill_enabled,
+            agents::get_settings,
+            agents::set_settings,
             agents::open_agent_folder,
             agents::get_notes,
+            agents::get_inbox,
             agents::clear_inbox
         ])
         .run(tauri::generate_context!())

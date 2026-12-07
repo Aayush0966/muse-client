@@ -1,0 +1,33 @@
+{
+  "name": "research-page",
+  "title": "Read a web page",
+  "group": "Web",
+  "description": "Open a page in a new tab and read it with its links.",
+  "params": {
+    "url": {
+      "label": "Page address",
+      "type": "url"
+    }
+  },
+  "steps": [
+    {
+      "call": "navigate",
+      "args": {
+        "url": "{{url}}"
+      }
+    },
+    {
+      "call": "wait",
+      "args": {
+        "timeout_ms": 15000
+      }
+    },
+    {
+      "call": "read_tab",
+      "args": {
+        "max_chars": 12000,
+        "links": true
+      }
+    }
+  ]
+}

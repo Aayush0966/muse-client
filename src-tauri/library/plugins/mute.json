@@ -1,0 +1,17 @@
+{
+  "name": "mute",
+  "title": "Mute or unmute",
+  "group": "Media",
+  "description": "Toggle the speakers.",
+  "permission": "ask",
+  "params": {},
+  "command": {
+    "program": "wpctl",
+    "args": [
+      "set-mute",
+      "@DEFAULT_AUDIO_SINK@",
+      "toggle"
+    ],
+    "timeout_secs": 30
+  }
+}

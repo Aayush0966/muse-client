@@ -216,6 +216,7 @@ fn run(app: &AppHandle, name: &str, args: &Value) -> Result<Value, &'static str>
                 &u,
                 json!({"op":"target","label":label,"click":is_click}),
             )?;
+            super::notify::tab(app, "Muse needs your OK", "A dialog is waiting for your answer.", &g.tab);
             if !safe_local_approval(
                 &g.origin,
                 if is_click { "click" } else { "type" },

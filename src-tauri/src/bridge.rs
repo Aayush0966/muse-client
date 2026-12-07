@@ -417,6 +417,15 @@ enum Error {
     Conflict(String),
 }
 
+impl Error {
+    fn message(self) -> String {
+        match self {
+            Error::NotFound(m) | Error::Bad(m) | Error::Conflict(m) => m,
+            Error::Takeover => super::tabs::TAKEOVER_ERROR.to_string(),
+        }
+    }
+}
+
 impl From<String> for Error {
     fn from(s: String) -> Self {
         Error::Bad(s)
@@ -676,10 +685,53 @@ pub(crate) async fn call_muse_to_tab(
     tauri::async_runtime::spawn_blocking(move || summon_muse(&app, &tab, &account, message, true))
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| match e {
-            Error::NotFound(m) | Error::Bad(m) | Error::Conflict(m) => m,
-            Error::Takeover => super::tabs::TAKEOVER_ERROR.to_string(),
+        .map_err(Error::message)
+}
+
+/// Type `text` into an account's Muse chat, and send it if `submit`.
+#[tauri::command]
+pub(crate) async fn send_to_chat(
+    app: AppHandle,
+    account_id: String,
+    text: String,
+    submit: bool,
+) -> Result<(), String> {
+    let account = super::sanitize_id(&account_id);
+    tauri::async_runtime::spawn_blocking(move || {
+        page(&app, &account, json!({"op": "compose", "text": text, "submit": submit}))
+            .map(|_| ())
+            .map_err(Error::message)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// A tool the user clicked in the app. The click is the permission.
+#[tauri::command]
+pub(crate) async fn run_tool(
+    app: AppHandle,
+    name: String,
+    params: serde_json::Map<String, Value>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let plugin = super::agents::find_plugin(&app, &name)?;
+        super::agents::check_params(&plugin, &params)?;
+        if let Some(spec) = &plugin.command {
+            return super::agents::run_command_plugin(spec, &params);
+        }
+        let result = run_steps(&app, &plugin, &params, None, None).map_err(Error::message)?;
+        // Show what was read; otherwise the raw result.
+        let last = result["steps"]
+            .as_array()
+            .and_then(|s| s.last())
+            .map(|s| &s["result"]);
+        Ok(match last.and_then(|r| r["text"].as_str()) {
+            Some(text) => text.to_string(),
+            None => serde_json::to_string_pretty(&last).unwrap_or_default(),
         })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Run the bundled bridge.js helper in a webview with `data` as its argument
@@ -786,8 +838,8 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error>
             let message: String = str_arg(args, "message")?.chars().take(300).collect();
             let (tab, account) = target_tab(app, args)?;
             super::tabs::request_attention(app, &tab, message.clone());
-            // Desktop notification on any OS, best effort.
-            let _ = super::notify_user(app, "Muse needs you", &message);
+            // Desktop notification, best effort.
+            super::notify::tab(app, "Muse needs you", &message, &tab);
             Ok(json!({"tab_id": tab, "account_id": account}))
         }
         "get_active_tab" => {
@@ -843,7 +895,8 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error>
 
 /// Endpoints for two agents working side by side (agents.rs).
 fn agent_action(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error> {
-    let agent = agent_of(args);
+    // An id that is no account counts as no id, so it can't dodge a choice.
+    let agent = agent_of(args).filter(|a| known_ids(app).contains(a));
     let account_arg = |key: &str| -> Result<String, Error> {
         let id = super::sanitize_id(str_arg(args, key)?);
         if known_ids(app).contains(&id) {
@@ -929,63 +982,48 @@ fn agent_action(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Er
             let plugins: Vec<Value> = list
                 .iter()
                 .map(|p| {
-                    json!({
-                        "name": p.name,
-                        "description": p.description,
-                        "params": p.params,
-                        "kind": if p.command.is_some() { "command" } else { "steps" },
-                        "enabled": super::agents::plugin_enabled(app, agent.as_deref(), &p.name),
-                    })
+                    let permission = super::agents::permission(app, agent.as_deref(), p);
+                    let mut v = p.describe();
+                    v["permission"] = json!(permission);
+                    v["enabled"] = json!(permission != super::agents::Permission::Off);
+                    v
                 })
                 .collect();
             Ok(json!({"plugins": plugins, "errors": errors}))
         }
         "run_plugin" => {
+            use super::agents::Permission;
             let name = str_arg(args, "name")?;
             let plugin = super::agents::find_plugin(app, name).map_err(Error::NotFound)?;
-            if !super::agents::plugin_enabled(app, agent.as_deref(), name) {
+            let permission = super::agents::permission(app, agent.as_deref(), &plugin);
+            if permission == Permission::Off {
                 return Err(Error::Bad(format!("plugin {name} is turned off for this account")));
             }
             let params = args.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
             super::agents::check_params(&plugin, &params)?;
+            if permission == Permission::Ask {
+                let detail = match &plugin.command {
+                    Some(spec) => super::agents::command_line(spec, &params)?.join(" "),
+                    None => format!("{} {}", plugin.description, Value::Object(params.clone())),
+                };
+                let title = if plugin.title.is_empty() { name } else { &plugin.title };
+                if !super::approvals::ask(app, agent.as_deref(), title, &detail, Some(name))? {
+                    return Err(Error::Conflict("the user did not allow it".into()));
+                }
+            }
             publish("plugin", json!({"name": name, "agent": agent}));
+            super::approvals::record(app, agent.as_deref(), format!("Ran {name}"), "ran");
             if let Some(spec) = &plugin.command {
                 let output = super::agents::run_command_plugin(spec, &params)?;
                 return Ok(json!({"name": name, "output": output}));
             }
-            // A macro: each step is a bridge call. The tab a step lands in
-            // carries on to the next step unless that step names its own.
-            let mut results = Vec::new();
-            let mut tab: Option<String> = opt_str(args, "tab_id").map(String::from);
-            for (i, step) in plugin.steps.iter().enumerate() {
-                if matches!(step.call.as_str(), "run_plugin" | "handoff" | "note_delete") {
-                    return Err(Error::Bad(format!("step {i}: /{} is not allowed in a plugin", step.call)));
-                }
-                let mut call_args = super::agents::fill(&step.args, &params);
-                if !call_args.is_object() {
-                    call_args = json!({});
-                }
-                // (For /navigate, a tab_id only names the account, so an explicit
-                // account_id wins.)
-                let opens = matches!(step.call.as_str(), "navigate" | "open_tab");
-                if let (Some(t), None) = (&tab, call_args.get("tab_id")) {
-                    if !opens || call_args.get("account_id").is_none() {
-                        call_args["tab_id"] = json!(t);
-                    }
-                }
-                if let Some(a) = &agent {
-                    call_args["agent"] = json!(a);
-                }
-                let result = dispatch(app, &step.call, &call_args).map_err(|e| match e {
-                    Error::Bad(m) => Error::Bad(format!("step {i} (/{}): {m}", step.call)),
-                    other => other,
-                })?;
-                if let Some(t) = result.get("tab_id").and_then(Value::as_str) {
-                    tab = Some(t.to_string());
-                }
-                results.push(json!({"call": step.call, "result": result}));
-            }
-            Ok(json!({"name": name, "steps": results, "tab_id": tab}))
+            run_steps(app, &plugin, &params, agent.as_deref(), opt_str(args, "tab_id"))
+        }
+        "ask" => {
+            let message: String = str_arg(args, "message")?.chars().take(600).collect();
+            let title: String = message.chars().take(80).collect();
+            let allowed = super::approvals::ask(app, agent.as_deref(), &title, &message, None)?;
+            Ok(json!({"allowed": allowed}))
         }
         "skills" => Ok(json!({"skills": super::agents::skills_for(app, agent.as_deref())?})),
         "skill" => {
@@ -994,6 +1032,49 @@ fn agent_action(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Er
         }
         _ => Err(Error::NotFound(format!("unknown endpoint /{action}"))),
     }
+}
+
+/// A browser-steps plugin: each step is a bridge call. The tab a step lands
+/// in carries on to the next step unless that step names its own.
+fn run_steps(
+    app: &AppHandle,
+    plugin: &super::agents::Plugin,
+    params: &serde_json::Map<String, Value>,
+    agent: Option<&str>,
+    start_tab: Option<&str>,
+) -> Result<Value, Error> {
+    let mut results = Vec::new();
+    let mut tab: Option<String> = start_tab.map(String::from);
+    for (i, step) in plugin.steps.iter().enumerate() {
+        // No nesting, and nothing that waits on or speaks for the user.
+        if matches!(step.call.as_str(), "run_plugin" | "handoff" | "note_delete" | "ask") {
+            return Err(Error::Bad(format!("step {i}: /{} is not allowed in a plugin", step.call)));
+        }
+        let mut call_args = super::agents::fill(&step.args, params);
+        if !call_args.is_object() {
+            call_args = json!({});
+        }
+        // (For /navigate, a tab_id only names the account, so an explicit
+        // account_id wins.)
+        let opens = matches!(step.call.as_str(), "navigate" | "open_tab");
+        if let (Some(t), None) = (&tab, call_args.get("tab_id")) {
+            if !opens || call_args.get("account_id").is_none() {
+                call_args["tab_id"] = json!(t);
+            }
+        }
+        if let Some(a) = agent {
+            call_args["agent"] = json!(a);
+        }
+        let result = dispatch(app, &step.call, &call_args).map_err(|e| match e {
+            Error::Bad(m) => Error::Bad(format!("step {i} (/{}): {m}", step.call)),
+            other => other,
+        })?;
+        if let Some(t) = result.get("tab_id").and_then(Value::as_str) {
+            tab = Some(t.to_string());
+        }
+        results.push(json!({"call": step.call, "result": result}));
+    }
+    Ok(json!({"name": plugin.name, "steps": results, "tab_id": tab}))
 }
 
 /// The visible part of a tab as PNG, from WebKitGTK's snapshot API.

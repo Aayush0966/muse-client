@@ -1,0 +1,13 @@
+{
+  "name": "uptime",
+  "title": "Uptime and load",
+  "group": "This computer",
+  "description": "How long the laptop has been on and how busy it is.",
+  "permission": "allow",
+  "params": {},
+  "command": {
+    "program": "uptime",
+    "args": [],
+    "timeout_secs": 30
+  }
+}

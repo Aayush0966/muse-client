@@ -1,0 +1,23 @@
+{
+  "name": "git-pull",
+  "title": "Pull latest",
+  "group": "Code",
+  "description": "Fast-forward a repository to its remote.",
+  "permission": "ask",
+  "params": {
+    "repo": {
+      "label": "Repository",
+      "type": "repo"
+    }
+  },
+  "command": {
+    "program": "git",
+    "args": [
+      "-C",
+      "{{repo}}",
+      "pull",
+      "--ff-only"
+    ],
+    "timeout_secs": 30
+  }
+}

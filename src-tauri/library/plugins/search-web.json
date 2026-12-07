@@ -1,0 +1,63 @@
+{
+  "name": "search-web",
+  "title": "Search the web",
+  "group": "Web",
+  "description": "Search and read the results.",
+  "params": {
+    "site": {
+      "label": "Where",
+      "type": "choice",
+      "options": [
+        {
+          "label": "Google",
+          "value": "https://www.google.com/search?q="
+        },
+        {
+          "label": "DuckDuckGo",
+          "value": "https://duckduckgo.com/?q="
+        },
+        {
+          "label": "GitHub",
+          "value": "https://github.com/search?type=repositories&q="
+        },
+        {
+          "label": "YouTube",
+          "value": "https://www.youtube.com/results?search_query="
+        },
+        {
+          "label": "Wikipedia",
+          "value": "https://en.wikipedia.org/w/index.php?search="
+        },
+        {
+          "label": "Stack Overflow",
+          "value": "https://stackoverflow.com/search?q="
+        }
+      ]
+    },
+    "query": {
+      "label": "Search for",
+      "type": "text"
+    }
+  },
+  "steps": [
+    {
+      "call": "navigate",
+      "args": {
+        "url": "{{site}}{{query|url}}"
+      }
+    },
+    {
+      "call": "wait",
+      "args": {
+        "timeout_ms": 15000
+      }
+    },
+    {
+      "call": "read_tab",
+      "args": {
+        "max_chars": 12000,
+        "links": true
+      }
+    }
+  ]
+}
