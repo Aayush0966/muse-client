@@ -146,12 +146,23 @@ async fn find_action(client: &wreq::Client, cookies: &str) -> Option<String> {
     }
 }
 
+/// Whether a failed usage ask is worth re-discovering the action id for.
+/// The site answers 409 for an action id from an older deploy, and 404 when
+/// it no longer knows it: either way the id is stale. A login that stopped
+/// working needs the user, not a new id.
+fn stale_id(error: &Error) -> bool {
+    error.kind != Kind::Auth
+}
+
 pub async fn read(cookies: &str) -> Result<Usage> {
     let client = auth::client()?;
     let kept = login::config_dir().join("usage-action");
     let known = std::fs::read_to_string(&kept).unwrap_or_else(|_| ACTION.into());
-    if let Some(usage) = ask(&client, cookies, known.trim()).await? {
-        return Ok(usage);
+    match ask(&client, cookies, known.trim()).await {
+        Ok(Some(usage)) => return Ok(usage),
+        Ok(None) => {}
+        Err(error) if stale_id(&error) => {}
+        Err(error) => return Err(error),
     }
     let found = find_action(&client, cookies)
         .await
@@ -178,6 +189,16 @@ mod tests {
         assert_eq!(usage.main, Meter { label: "Free plan".into(), value: "12% used".into(), percent: Some(12.0) });
         assert_eq!(usage.extra.unwrap().percent, Some(25.0));
         assert!(parse("1:{\"success\":false}").is_none());
+    }
+
+    #[test]
+    fn a_stale_action_id_is_retried_but_a_dead_login_is_not() {
+        let stale = Error::new("usage", Kind::Status(409), "muse.ai did not answer");
+        assert!(stale_id(&stale));
+        let gone = Error::new("usage", Kind::Status(404), "x");
+        assert!(stale_id(&gone));
+        let auth = Error::new("usage", Kind::Auth, "HTTP 401; sign in again");
+        assert!(!stale_id(&auth));
     }
 
     #[test]

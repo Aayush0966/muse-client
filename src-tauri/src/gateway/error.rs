@@ -22,6 +22,15 @@ pub struct Error {
     pub detail: String,
 }
 
+impl Kind {
+    /// A failure that may heal on its own: the Muse computer asleep,
+    /// restarting, or briefly unreachable. Retrying — on a fresh connection —
+    /// is the right answer, not showing the raw failure.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Kind::Unavailable | Kind::Timeout | Kind::Status(502..=504))
+    }
+}
+
 impl Error {
     pub fn new(method: &str, kind: Kind, detail: impl Into<String>) -> Self {
         let mut detail: String = detail.into();
@@ -48,3 +57,21 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_means_the_computer_may_come_back() {
+        assert!(Kind::Status(502).is_transient());
+        assert!(Kind::Status(503).is_transient());
+        assert!(Kind::Status(504).is_transient());
+        assert!(Kind::Unavailable.is_transient());
+        assert!(Kind::Timeout.is_transient());
+        assert!(!Kind::Status(404).is_transient());
+        assert!(!Kind::Status(409).is_transient());
+        assert!(!Kind::Auth.is_transient());
+        assert!(!Kind::Failed.is_transient());
+    }
+}

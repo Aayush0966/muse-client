@@ -266,6 +266,15 @@ pub(crate) fn sync(app: &AppHandle, ids: &HashSet<String>) {
 }
 
 impl Account {
+    /// Drop the cached connection so the next use reconnects (and wakes the
+    /// Muse computer). A 502 from the computer does not close the tunnel, so
+    /// without this a sleeping computer would fail every read on the same
+    /// connection forever.
+    async fn drop_gateway(&self) {
+        let mut slot = self.gateway.lock().await;
+        *slot = None;
+    }
+
     /// The open connection, making one if needed.
     async fn gateway(&self, app: &AppHandle) -> Result<Gateway> {
         let mut slot = self.gateway.lock().await;
@@ -471,7 +480,7 @@ fn absorb(track: &mut Track, messages: Vec<Message>, newest: i64, now: Instant) 
 }
 
 async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
-    let gateway = account.gateway(app).await?;
+    let mut gateway = account.gateway(app).await?;
     let (session, limit, named) = account
         .change(|t| (t.view.session.clone(), t.limit, t.view.name.is_some()))
         .ok_or_else(|| Error::failed("chat", "state unavailable"))?;
@@ -480,6 +489,14 @@ async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
         Err(e) if e.kind == Kind::Status(404) && session.is_some() => {
             account.change(|t| switch(t, None));
             ops::history(&gateway, None, limit).await?
+        }
+        // The Muse computer is asleep or restarting: the tunnel stays open
+        // but answers 502, so reconnect (which wakes it) and try once more
+        // instead of failing on the same connection forever.
+        Err(e) if e.kind.is_transient() => {
+            account.drop_gateway().await;
+            gateway = account.gateway(app).await?;
+            ops::history(&gateway, session.as_deref(), limit).await?
         }
         other => other?,
     };
@@ -807,9 +824,21 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
             Err(error) => {
                 failures += 1;
                 live = None;
+                // A 502 does not close the tunnel, so drop the cached
+                // connection here too: the next refresh reconnects and wakes
+                // the computer instead of failing on the same one.
+                if error.kind.is_transient() {
+                    account.drop_gateway().await;
+                }
                 let changed = account
                     .change(|t| {
-                        let message = Some(error.to_string());
+                        // A waking computer is a wait, not a failure: say so
+                        // instead of the raw method error.
+                        let message = Some(if error.kind.is_transient() {
+                            "Muse's computer is waking up \u{2014} retrying\u{2026}".to_string()
+                        } else {
+                            error.to_string()
+                        });
                         let changed = t.view.error != message;
                         t.view.error = message;
                         t.view.connection = if error.kind == Kind::Auth { "expired" } else { "offline" };
