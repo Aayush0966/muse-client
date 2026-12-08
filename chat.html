@@ -78,11 +78,27 @@
             <button id="use" class="icon" type="button" aria-label="Use a skill or tool" title="Use a skill or tool (type / or @)" aria-expanded="false">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.200 6.300L20.500 12l-6.300 2.700L12 21l-2.200-6.300L3.500 12l6.300-2.700z" /></svg>
             </button>
-            <select id="approval-mode" aria-label="Approvals for this chat" title="Approvals for this chat" disabled>
-              <option value="ask">Ask every time</option>
-              <option value="routine">Approve routine tools</option>
-              <option value="all">Approve all in chat</option>
-            </select>
+            <div id="approval-mode" class="mode">
+              <button id="mode-button" type="button" aria-haspopup="true" aria-expanded="false" aria-label="Approvals for this chat" title="Approvals for this chat" disabled>
+                <span id="mode-dot" class="mode-dot" aria-hidden="true"></span>
+                <span id="mode-label">Ask every time</span>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+              </button>
+              <div id="mode-menu" role="menu" aria-label="Approvals for this chat" hidden>
+                <button type="button" role="menuitemradio" data-mode="ask" aria-checked="true">
+                  <b>Ask every time</b>
+                  <small>Muse asks before running any tool.</small>
+                </button>
+                <button type="button" role="menuitemradio" data-mode="routine" aria-checked="false">
+                  <b>Approve routine tools</b>
+                  <small>Everyday tools run without asking; the rest still ask.</small>
+                </button>
+                <button type="button" role="menuitemradio" data-mode="all" aria-checked="false">
+                  <b>Approve all in chat</b>
+                  <small>Everything in this chat runs without asking.</small>
+                </button>
+              </div>
+            </div>
             <span class="hint">Enter to send · Shift+Enter for a new line</span>
             <button id="mic" class="icon" type="button" aria-label="Dictate a message" title="Dictate (Escape cancels)" aria-pressed="false">
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" /></svg>

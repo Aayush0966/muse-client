@@ -63,7 +63,9 @@ const scroller = $("scroll");
 const log = $("log");
 const box = $<HTMLTextAreaElement>("box");
 const quote = $("quote");
-const approvalMode = $<HTMLSelectElement>("approval-mode");
+const modeButton = $<HTMLButtonElement>("mode-button");
+const modeLabel = $<HTMLSpanElement>("mode-label");
+const modeMenu = $<HTMLDivElement>("mode-menu");
 let changingApproval: Promise<void> | null = null;
 
 // Only this webview's events and account (the module that names it would
@@ -389,6 +391,7 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   if (quoted?.text) node.append(el("blockquote", "quoted", quoted.text.slice(0, 160)));
   if (message.push) node.append(el("span", "note", `${museName()} wrote first`));
   if (message.uses?.length) node.append(usesView(message.uses));
+  if (message.role === "assistant" && message.text) node.append(msgHead());
   if (message.text) {
     const body = el("div", "body");
     if (message.role === "assistant") body.append(markdown(message.text, open));
@@ -461,6 +464,22 @@ function usesView(titles: string[]): HTMLElement {
   const row = el("div", "used");
   row.append(...titles.map((title) => el("span", "", title)));
   return row;
+}
+
+/** Who said it, above an assistant reply's card. */
+function msgHead(): HTMLElement {
+  const head = el("div", "msg-head");
+  const mark = el("span", "mark");
+  if (portrait) {
+    const img = el("img");
+    img.alt = "";
+    img.src = portrait;
+    mark.append(img);
+  } else {
+    mark.textContent = museName().slice(0, 1);
+  }
+  head.append(mark, el("span", "", museName()));
+  return head;
 }
 
 const day = (ms: number) => new Date(ms).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
@@ -775,24 +794,66 @@ function keepDraft() {
 }
 let lastError: string | null = null;
 
-approvalMode.addEventListener("change", (event) => {
-  if (!event.isTrusted || !view || changingApproval) return;
-  approvalMode.disabled = true;
+const MODE_TEXT: Record<ApprovalMode, string> = {
+  ask: "Ask every time",
+  routine: "Approve routine tools",
+  all: "Approve all in chat",
+};
+let currentMode: ApprovalMode = "ask";
+
+let menuOpen = false;
+function modeOpen(open: boolean) {
+  menuOpen = open;
+  modeMenu.hidden = !open;
+  modeButton.setAttribute("aria-expanded", String(open));
+}
+function setModeUI(mode: ApprovalMode) {
+  currentMode = mode;
+  modeLabel.textContent = MODE_TEXT[mode];
+  modeButton.dataset.mode = mode;
+  for (const option of modeMenu.querySelectorAll<HTMLButtonElement>("[data-mode]")) {
+    option.setAttribute("aria-checked", String(option.dataset.mode === mode));
+  }
+}
+function setModeDisabled(disabled: boolean) {
+  modeButton.disabled = disabled;
+  if (disabled) modeOpen(false);
+}
+/** Pick a mode: same invoke and same recovery as the old selector. */
+function pickMode(mode: ApprovalMode) {
+  modeOpen(false);
+  if (!view || changingApproval || mode === currentMode) return;
+  setModeDisabled(true);
   const session = view.session;
-  const mode = approvalMode.value as ApprovalMode;
   changingApproval = invoke("chat_approval_mode", { session, mode });
   void changingApproval.then(
     () => {
       changingApproval = null;
-      approvalMode.disabled = !view || view.connection !== "online";
+      setModeDisabled(!view || view.connection !== "online");
     },
     (error) => {
       changingApproval = null;
-      approvalMode.value = view?.approval_mode ?? "ask";
-      approvalMode.disabled = !view || view.connection !== "online";
+      setModeUI(view?.approval_mode ?? "ask");
+      setModeDisabled(!view || view.connection !== "online");
       problem(error);
     },
   );
+}
+modeButton.addEventListener("click", (event) => {
+  if (!event.isTrusted || modeButton.disabled) return;
+  modeOpen(!menuOpen);
+});
+for (const option of modeMenu.querySelectorAll<HTMLButtonElement>("[data-mode]")) {
+  option.addEventListener("click", (event) => {
+    if (!event.isTrusted) return;
+    void pickMode(option.dataset.mode as ApprovalMode);
+  });
+}
+document.addEventListener("click", (event) => {
+  if (menuOpen && !(event.target as HTMLElement).closest("#approval-mode")) modeOpen(false);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && menuOpen) modeOpen(false);
 });
 
 function show(next: View) {
@@ -807,8 +868,8 @@ function show(next: View) {
   }
   const first = !view?.messages.length;
   const expired = next.connection === "expired" && view !== null && view.connection !== "expired";
-  if (opened || view?.approval_mode !== next.approval_mode) approvalMode.value = next.approval_mode;
-  approvalMode.disabled = changingApproval !== null || next.connection !== "online";
+  if (opened || view?.approval_mode !== next.approval_mode) setModeUI(next.approval_mode);
+  setModeDisabled(changingApproval !== null || next.connection !== "online");
   view = next;
   if (opened) {
     box.value = localStorage.getItem(draftKey(next.session)) ?? "";

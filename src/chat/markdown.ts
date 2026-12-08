@@ -1,7 +1,10 @@
 // Markdown to DOM nodes. The text comes from Muse, which reads untrusted web
 // pages, so nothing is ever parsed as HTML: marked only splits it into
 // tokens and every piece of text is set as text. Remote images are links, so
-// showing a message never contacts a server.
+// showing a message never contacts a server. Code is highlighted with
+// highlight.js, which escapes what it colours, so highlighted code is text
+// too — never innerHTML from Muse.
+import hljs from "highlight.js/lib/common";
 import { marked, type Token, type Tokens } from "marked";
 
 export type Open = (url: string) => void;
@@ -17,7 +20,7 @@ export function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
-const NAMED: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+const NAMED: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
 
 function decode(text: string): string {
   return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, name: string) => {
@@ -53,14 +56,105 @@ export function copyButton(text: string): HTMLButtonElement {
   return copy;
 }
 
+/** Highlighted code, or null when the language is unknown. */
+function highlight(code: string, language: string): HTMLElement | null {
+  if (!language || !hljs.getLanguage(language)) return null;
+  try {
+    const node = el("code");
+    node.append(document.createRange().createContextualFragment(hljs.highlight(code, { language }).value));
+    return node;
+  } catch {
+    return null;
+  }
+}
+
+/** Long blocks fold so a wall of code never swallows the reply. */
+const FOLD_AFTER = 18;
+
 function codeBlock(code: string, language: string): HTMLElement {
   const wrap = el("div", "code");
   const head = el("div", "code-head");
-  head.append(el("span", "", language || "Code"), copyButton(code));
+  const lines = code.replace(/\n$/, "").split("\n").length;
+  const actions = el("span", "code-actions");
+  if (lines > FOLD_AFTER) {
+    wrap.classList.add("folded");
+    const toggle = el("button", "", `Show all ${lines} lines`);
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.addEventListener("click", () => {
+      const folded = wrap.classList.toggle("folded");
+      toggle.textContent = folded ? `Show all ${lines} lines` : "Show less";
+      toggle.setAttribute("aria-expanded", String(!folded));
+    });
+    actions.append(toggle);
+  }
+  actions.append(copyButton(code));
+  head.append(el("span", "", language || "Code"), actions);
   const pre = el("pre");
-  pre.append(el("code", "", code));
+  pre.append(highlight(code, language) ?? el("code", "", code));
   wrap.append(head, pre);
   return wrap;
+}
+
+type CalloutKind = "note" | "tip" | "important" | "warning" | "caution" | "result" | "key";
+
+/** GitHub-style `> [!NOTE]` markers, and paragraphs that lead with a
+    keyword ("Important:", "TL;DR", "Result:") — what matters stands out
+    instead of reading like the rest of the reply. */
+const GH_CALLOUT: Record<string, { kind: CalloutKind; title: string }> = {
+  NOTE: { kind: "note", title: "Note" },
+  TIP: { kind: "tip", title: "Tip" },
+  IMPORTANT: { kind: "important", title: "Important" },
+  WARNING: { kind: "warning", title: "Warning" },
+  CAUTION: { kind: "caution", title: "Caution" },
+};
+
+const LEAD_CALLOUT: Record<string, { kind: CalloutKind; title: string }> = {
+  note: { kind: "note", title: "Note" },
+  tip: { kind: "tip", title: "Tip" },
+  important: { kind: "important", title: "Important" },
+  warning: { kind: "warning", title: "Warning" },
+  result: { kind: "result", title: "Result" },
+  "key takeaway": { kind: "key", title: "Key takeaway" },
+  "tl;dr": { kind: "key", title: "TL;DR" },
+};
+
+function calloutBox(kind: CalloutKind, title: string): HTMLElement {
+  const box = el("div", `callout callout-${kind}`);
+  box.append(el("div", "callout-head", title));
+  return box;
+}
+
+/** A paragraph whose first word is a strong keyword becomes a callout.
+    Returns the box contents (tokens after the keyword) or null. */
+function leadCallout(token: Tokens.Paragraph): { kind: CalloutKind; title: string; rest: Token[] } | null {
+  const tokens = token.tokens ?? [];
+  const first = tokens[0];
+  if (first?.type !== "strong") return null;
+  const word = (first as Tokens.Strong).text.replace(/:$/, "").toLowerCase();
+  const found = LEAD_CALLOUT[word];
+  if (!found) return null;
+  const rest = tokens.slice(1);
+  const next = rest[0];
+  if (next?.type === "text") rest[0] = { ...next, text: next.text.replace(/^:\s*/, "") };
+  return { ...found, rest };
+}
+
+/** A `> [!NOTE]` blockquote becomes a callout, marker stripped. */
+function ghCallout(token: Tokens.Blockquote): { kind: CalloutKind; title: string; rest: Token[] } | null {
+  const first = token.tokens?.[0];
+  if (first?.type !== "paragraph") return null;
+  const inline = (first as Tokens.Paragraph).tokens ?? [];
+  const head = inline[0];
+  if (head?.type !== "text") return null;
+  const match = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i.exec(head.text);
+  if (!match) return null;
+  const found = GH_CALLOUT[match[1].toUpperCase()];
+  const stripped = {
+    ...first,
+    tokens: [{ ...head, text: head.text.slice(match[0].length) }, ...inline.slice(1)],
+  };
+  return { ...found, rest: [stripped, ...(token.tokens ?? []).slice(1)] };
 }
 
 function build(tokens: Token[], parent: Node, open: Open) {
@@ -72,9 +166,19 @@ function build(tokens: Token[], parent: Node, open: Open) {
   };
   for (const token of tokens) {
     switch (token.type) {
-      case "paragraph":
-        nest("p", token.tokens);
+      case "paragraph": {
+        const callout = leadCallout(token as Tokens.Paragraph);
+        if (!callout) {
+          nest("p", token.tokens);
+          break;
+        }
+        const box = calloutBox(callout.kind, callout.title);
+        const body = el("p");
+        build(callout.rest, body, open);
+        box.append(body);
+        parent.appendChild(box);
         break;
+      }
       case "heading":
         nest((token as Tokens.Heading).depth < 3 ? "h2" : "h3", token.tokens);
         break;
@@ -106,9 +210,17 @@ function build(tokens: Token[], parent: Node, open: Open) {
       case "hr":
         parent.appendChild(el("hr"));
         break;
-      case "blockquote":
-        nest("blockquote", token.tokens);
+      case "blockquote": {
+        const callout = ghCallout(token as Tokens.Blockquote);
+        if (!callout) {
+          nest("blockquote", token.tokens);
+          break;
+        }
+        const box = calloutBox(callout.kind, callout.title);
+        build(callout.rest, box, open);
+        parent.appendChild(box);
         break;
+      }
       case "link": {
         const a = link(token.href, open);
         build(token.tokens ?? [], a, open);

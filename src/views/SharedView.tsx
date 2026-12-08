@@ -35,6 +35,7 @@ export function SharedView({
   accounts,
   activeId,
   museName,
+  onAsk,
   files,
   onRemoveFile,
   onSent,
@@ -42,6 +43,7 @@ export function SharedView({
   accounts: Account[];
   activeId: string;
   museName: string;
+  onAsk: () => void;
   files: AttachedFile[];
   onRemoveFile: (path: string) => void;
   onSent: () => void;
@@ -50,7 +52,15 @@ export function SharedView({
   const nameOf = (id: string | null) => accounts.find((a) => a.id === id)?.label ?? "Muse";
   const entries = Object.entries(notes ?? {}).sort((a, b) => b[1].at - a[1].at);
   return (
-    <Page title="Shared" intro="Files you hand over and notes both Muses keep.">
+    <Page
+      title="Shared"
+      intro="Files you hand over and notes both Muses keep."
+      actions={
+        <button className="button" onClick={onAsk}>
+          Ask Muse about this tab
+        </button>
+      }
+    >
       {accounts.map((a) => (
         <Inbox key={a.id} account={a} />
       ))}
