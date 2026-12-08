@@ -101,10 +101,14 @@ export default function App() {
   // tabs://changed event, plus one timer for when a "working" state ends.
   const tabsReady = useRef(false);
   const tabsTimer = useRef<number | undefined>(undefined);
+  const tabReads = useRef({ started: 0, applied: 0 });
   const refreshTabs = useCallback(async () => {
     if (!tabsReady.current) return;
+    const version = ++tabReads.current.started;
     try {
       const list = await invoke<TabStatus[]>("get_tabs_status");
+      if (version < tabReads.current.applied) return;
+      tabReads.current.applied = version;
       setTabs(list);
       window.clearTimeout(tabsTimer.current);
       const left = list.filter((t) => t.working && t.working_ms_left > 0).map((t) => t.working_ms_left);
@@ -323,6 +327,7 @@ export default function App() {
               <Toolbar
                 key={id}
                 accountId={id}
+                accounts={accounts}
                 tab={shownTab(id)}
                 hue={hueFor(accounts, id)}
                 museName={nameOf(id)}

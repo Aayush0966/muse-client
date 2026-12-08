@@ -1,5 +1,6 @@
 export type Account = { id: string; label: string };
 export type AttachedFile = { path: string; name: string };
+export type MuseActivity = { account_id: string; name: string | null; action: string | null };
 // Mirrors TabStatus in src-tauri/src/tabs.rs.
 export type TabStatus = {
   tab_id: string;
@@ -12,6 +13,7 @@ export type TabStatus = {
   takeover: boolean;
   muse_here: boolean;
   muse_by: string | null;
+  muses: MuseActivity[];
   muse_name: string | null;
   shown: boolean;
   by_muse: boolean;

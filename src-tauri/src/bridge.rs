@@ -9,6 +9,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Manager};
 
+use super::approvals::ApprovalMode;
+
 pub(crate) const PORT: u16 = 8899;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -392,7 +394,7 @@ fn serve(app: &AppHandle, mut stream: TcpStream, token: &str, port: u16) -> std:
                 match args {
                     Err(msg) => fail(400, msg),
                     Ok(args) if !args.is_object() => fail(400, "body must be a JSON object".into()),
-                    Ok(args) => match dispatch(app, req.path.trim_start_matches('/'), &args) {
+                    Ok(args) => match dispatch(app, req.path.trim_start_matches('/'), &args, ApprovalMode::Ask) {
                         Ok(result) => (200, json!({"ok": true, "result": result})),
                         Err(Error::NotFound(m)) => fail(404, m),
                         Err(Error::Bad(m)) => fail(400, m),
@@ -533,14 +535,13 @@ fn open_new_tab(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Er
                 "the chat tab is never navigated by Muse; use a page tab".into(),
             ));
         }
-        super::tabs::begin_action(app, &tab, agent.as_deref()).map_err(takeover_error)?;
+        let _action = super::tabs::begin_action(app, &tab, agent.as_deref(), "Navigating").map_err(takeover_error)?;
         super::ensure_tab(app, &tab).map_err(Error::NotFound)?;
         let prev_url = super::webview_for(app, &tab)
             .ok()
             .and_then(|wv| wv.url().ok())
             .map(|u| u.to_string());
         block(super::browser_navigate(app.clone(), tab.clone(), url.to_string()))?;
-        super::tabs::finish_action(app, &tab);
         let mut out = json!({
             "tab_id": tab,
             "account_id": account,
@@ -582,10 +583,9 @@ fn open_below(
     super::tabs::may_open(app).map_err(takeover_error)?;
     let below = super::pages::shown_tab(app, account);
     let show = !super::tabs::in_takeover(app, &below);
-    let tab = super::pages::open(app, account, url.clone(), true, show, Some(&below))?;
-    // Muse is here now: the marker moves to the new tab.
-    super::tabs::begin_action(app, &tab, agent.as_deref()).map_err(takeover_error)?;
-    super::tabs::finish_action(app, &tab);
+    let actor = super::tabs::actor_for(app, account, agent.as_deref());
+    let tab = super::pages::open(app, account, url.clone(), Some(&actor), show, Some(&below))?;
+    let _action = super::tabs::begin_action(app, &tab, agent.as_deref(), "Opening page").map_err(takeover_error)?;
     let mut out = json!({
         "tab_id": tab,
         "account_id": account,
@@ -745,6 +745,12 @@ fn page(app: &AppHandle, id: &str, data: Value) -> Result<Value, Error> {
     }
 }
 
+pub(crate) fn clear_cursor(app: &AppHandle, id: &str) {
+    if let Ok(webview) = super::webview_for(app, id) {
+        let _ = webview.eval("document.getElementById('muse-client-cursor')?.remove()");
+    }
+}
+
 fn block<T>(f: impl std::future::Future<Output = Result<T, String>>) -> Result<T, Error> {
     tauri::async_runtime::block_on(f).map_err(Error::Bad)
 }
@@ -768,6 +774,21 @@ const TAB_ACTIONS: &[&str] = &[
     "screenshot",
 ];
 
+fn action_label(action: &str) -> &'static str {
+    match action {
+        "back" | "forward" | "reload" => "Navigating",
+        "read_tab" | "inspect" => "Reading page",
+        "click" => "Clicking",
+        "type" => "Typing",
+        "select" => "Selecting",
+        "press_key" | "key" => "Pressing a key",
+        "scroll" => "Scrolling",
+        "wait" => "Waiting for page",
+        "screenshot" => "Taking a screenshot",
+        _ => "Working",
+    }
+}
+
 /// What a request written in the chat (gateway/apptools.rs) may call.
 const APP_ACTIONS: &[&str] = &[
     "open_tab", "read_tab", "inspect", "click", "type", "select", "press_key", "scroll", "wait", "screenshot", "back",
@@ -788,7 +809,7 @@ fn last_page(app: &AppHandle, account: &str) -> Option<String> {
 /// A request Muse wrote in its chat. It gets the checks of a bridge call, and
 /// can only act for its own account and in page tabs, never in a chat (where
 /// it could type and send as the user).
-pub(crate) fn app_call(app: &AppHandle, account: &str, action: &str, mut args: Value) -> Result<Value, String> {
+pub(crate) fn app_call(app: &AppHandle, account: &str, action: &str, mut args: Value, mode: ApprovalMode) -> Result<Value, String> {
     if !is_app_action(action) {
         return Err(format!("there is no tool named {action}"));
     }
@@ -815,7 +836,7 @@ pub(crate) fn app_call(app: &AppHandle, account: &str, action: &str, mut args: V
             args.remove("tab_id");
         }
     }
-    let mut result = dispatch(app, action, &args).map_err(Error::message)?;
+    let mut result = dispatch(app, action, &args, mode).map_err(Error::message)?;
     if action == "list_tabs" {
         if let Some(tabs) = result["tabs"].as_array_mut() {
             tabs.retain(|t| t["account_id"] == account && t["kind"] == "page");
@@ -838,15 +859,16 @@ pub(crate) fn app_plugin(
     account: &str,
     name: &str,
     params: serde_json::Map<String, Value>,
+    mode: ApprovalMode,
 ) -> Result<Value, String> {
     let mut args = json!({"name": name, "params": params, "agent": account, "pages_only": true});
     if let Some(tab) = last_page(app, account) {
         args["tab_id"] = json!(tab);
     }
-    dispatch(app, "run_plugin", &args).map_err(Error::message)
+    dispatch(app, "run_plugin", &args, mode).map_err(Error::message)
 }
 
-fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error> {
+fn dispatch(app: &AppHandle, action: &str, args: &Value, mode: ApprovalMode) -> Result<Value, Error> {
     // Safeguard: opening a website never replaces the Muse chat.
     // /navigate (without in_place) and /open_tab create a new tab below the one on screen.
     if action == "open_tab" || action == "navigate" {
@@ -859,11 +881,9 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error>
         if args["pages_only"] == true && !super::pages::is_page_id(&tab) {
             return Err(Error::Bad("open a page first".into()));
         }
-        super::tabs::begin_action(app, &tab, agent_of(args).as_deref()).map_err(takeover_error)?;
-        let result = act_on_tab(app, action, args, &tab, &account);
-        if result.is_ok() {
-            super::tabs::finish_action(app, &tab);
-        }
+        let work = super::tabs::begin_action(app, &tab, agent_of(args).as_deref(), action_label(action))
+            .map_err(takeover_error)?;
+        let result = act_on_tab(app, action, args, &tab, &account, &work.actor);
         return result.map(|mut v| {
             v["tab_id"] = json!(tab);
             v["account_id"] = json!(account);
@@ -953,12 +973,12 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error>
             let _ = app.emit("bridge://visible-accounts", &ids);
             Ok(json!({"visible_ids": visible_ids(app)}))
         }
-        _ => agent_action(app, action, args),
+        _ => agent_action(app, action, args, mode),
     }
 }
 
 /// Endpoints for two agents working side by side (agents.rs).
-fn agent_action(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error> {
+fn agent_action(app: &AppHandle, action: &str, args: &Value, mode: ApprovalMode) -> Result<Value, Error> {
     // An id that is no account counts as no id, so it can't dodge a choice.
     let agent = agent_of(args).filter(|a| known_ids(app).contains(a));
     let account_arg = |key: &str| -> Result<String, Error> {
@@ -1071,7 +1091,8 @@ fn agent_action(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Er
                     None => format!("{} {}", plugin.description, Value::Object(params.clone())),
                 };
                 let title = if plugin.title.is_empty() { name } else { &plugin.title };
-                if !super::approvals::ask(app, agent.as_deref(), title, &detail, Some(name))? {
+                let auto = mode.auto_approves(mode == ApprovalMode::Routine && plugin.is_routine(&params));
+                if !super::approvals::ask(app, agent.as_deref(), title, &detail, Some(name), auto)? {
                     return Err(Error::Conflict("the user did not allow it".into()));
                 }
             }
@@ -1087,7 +1108,7 @@ fn agent_action(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Er
         "ask" => {
             let message: String = str_arg(args, "message")?.chars().take(600).collect();
             let title: String = message.chars().take(80).collect();
-            let allowed = super::approvals::ask(app, agent.as_deref(), &title, &message, None)?;
+            let allowed = super::approvals::ask(app, agent.as_deref(), &title, &message, None, mode.auto_approves(false))?;
             Ok(json!({"allowed": allowed}))
         }
         "skills" => {
@@ -1151,7 +1172,7 @@ fn run_steps(
             call_args["account_id"] = json!(account);
             call_args["pages_only"] = json!(true);
         }
-        let result = dispatch(app, &step.call, &call_args).map_err(|e| match e {
+        let result = dispatch(app, &step.call, &call_args, ApprovalMode::Ask).map_err(|e| match e {
             Error::Bad(m) => Error::Bad(format!("step {i} (/{}): {m}", step.call)),
             other => other,
         })?;
@@ -1319,12 +1340,19 @@ fn act_on_tab(
     args: &Value,
     target: &str,
     account: &str,
+    actor: &str,
 ) -> Result<Value, Error> {
     let a = app.clone();
     // A sleeping tab, or an account never opened, comes to life first.
     super::ensure_tab(app, target).map_err(Error::NotFound)?;
     // A chat tab: the user's conversation, which the bridge never moves off.
     let chat = !super::pages::is_page_id(target);
+    let interact = |mut data: Value| {
+        if !chat {
+            data["muse_cursor"] = json!(super::tabs::muse_name(app, actor));
+        }
+        page(app, target, data)
+    };
     match action {
         "back" | "forward" | "reload" if chat => Err(Error::Bad(
             "the chat tab is never navigated or reloaded by Muse; use a page tab".into(),
@@ -1371,15 +1399,12 @@ fn act_on_tab(
             )
         }
         "click" => {
-            let id = target.to_string();
             let selector = opt_str(args, "selector");
             let text = opt_str(args, "text");
             if selector.is_none() && text.is_none() {
                 return Err(Error::Bad("give \"selector\" or \"text\"".into()));
             }
-            let v = page(
-                app,
-                &id,
+            let v = interact(
                 json!({
                     "op": "click",
                     "selector": selector,
@@ -1399,16 +1424,13 @@ fn act_on_tab(
             Ok(v)
         }
         "type" => {
-            let id = target.to_string();
             let text = str_arg(args, "text")?;
             let field_match = opt_str(args, "label")
                 .or_else(|| opt_str(args, "placeholder"))
                 .or_else(|| opt_str(args, "name"))
                 .or_else(|| opt_str(args, "field"))
                 .or_else(|| opt_str(args, "target"));
-            let v = page(
-                app,
-                &id,
+            let v = interact(
                 json!({
                     "op": "type",
                     "selector": opt_str(args, "selector"),
@@ -1424,14 +1446,11 @@ fn act_on_tab(
             Ok(v)
         }
         "select" => {
-            let id = target.to_string();
             let field_match = opt_str(args, "label")
                 .or_else(|| opt_str(args, "name"))
                 .or_else(|| opt_str(args, "field"))
                 .or_else(|| opt_str(args, "target"));
-            page(
-                app,
-                &id,
+            interact(
                 json!({
                     "op": "select",
                     "selector": opt_str(args, "selector"),
@@ -1446,12 +1465,9 @@ fn act_on_tab(
             )
         }
         "press_key" | "key" => {
-            let id = target.to_string();
             let key = str_arg(args, "key")?;
             let target_match = opt_str(args, "label").or_else(|| opt_str(args, "text"));
-            page(
-                app,
-                &id,
+            interact(
                 json!({
                     "op": "key",
                     "key": key,
@@ -1468,7 +1484,6 @@ fn act_on_tab(
             )
         }
         "scroll" => {
-            let id = target.to_string();
             let pixels = args.get("pixels").and_then(Value::as_i64);
             let direction = opt_str(args, "direction").unwrap_or("down");
             if !matches!(direction, "up" | "down" | "top" | "bottom") {
@@ -1476,12 +1491,7 @@ fn act_on_tab(
             }
             let pixels = pixels.map(|p| if direction == "up" { -p.saturating_abs() } else { p });
             let to = matches!(direction, "top" | "bottom").then_some(direction);
-            let v = page(
-                app,
-                &id,
-                json!({"op": "scroll", "pixels": pixels, "up": direction == "up", "to": to}),
-            )?;
-            Ok(v)
+            interact(json!({"op": "scroll", "pixels": pixels, "up": direction == "up", "to": to}))
         }
         "screenshot" => {
             let id = target.to_string();

@@ -417,21 +417,21 @@ pub(crate) fn tab_builder(
         if features.size().is_some() || !matches!(url.scheme(), "http" | "https") {
             return tauri::webview::NewWindowResponse::Allow;
         }
+        let actor = tabs::working_actor(&handle, &source);
         let (app, source, owner) = (handle.clone(), source.clone(), owner.clone());
         // add_child waits for the main thread, which is running this
         // callback: create the tab from a worker instead.
         tauri::async_runtime::spawn(async move {
             // A link the bridge clicked opens in the background; a link the
             // user clicked in the tab on screen opens in front.
-            let by_muse = tabs::is_working(&app, &source);
-            let on_screen = !by_muse
+            let on_screen = actor.is_none()
                 && app
                     .state::<AppState>()
                     .visible_ids
                     .lock()
                     .is_ok_and(|v| v.contains(&owner))
                 && pages::shown_tab(&app, &owner) == source;
-            if let Err(e) = pages::open(&app, &owner, url, by_muse, on_screen, None) {
+            if let Err(e) = pages::open(&app, &owner, url, actor.as_deref(), on_screen, None) {
                 eprintln!("Muse: could not open tab: {e}");
             }
         });
@@ -949,6 +949,7 @@ pub fn run() {
             gateway::service::chat_sessions,
             gateway::service::chat_switch,
             gateway::service::chat_decide,
+            gateway::service::chat_approval_mode,
             gateway::service::chat_file,
             gateway::service::chat_save,
             gateway::service::chat_open,

@@ -124,7 +124,7 @@ pub(crate) fn open_url(
     app: &AppHandle,
     account: &str,
     webview_url: WebviewUrl,
-    by_muse: bool,
+    actor: Option<&str>,
     show: bool,
     below: Option<&str>,
     focus: bool,
@@ -154,7 +154,7 @@ pub(crate) fn open_url(
     // Shown in a pane that is not on screen still counts as unseen.
     let on_screen = show
         && state.visible_ids.lock().is_ok_and(|v| v.contains(&account));
-    super::tabs::page_opened(app, &id, &account, by_muse, !on_screen);
+    super::tabs::page_opened(app, &id, &account, actor, !on_screen);
     if show {
         self::show(app, &id)?;
         if focus {
@@ -171,11 +171,11 @@ pub(crate) fn open(
     app: &AppHandle,
     account: &str,
     url: Url,
-    by_muse: bool,
+    actor: Option<&str>,
     show: bool,
     below: Option<&str>,
 ) -> Result<String, String> {
-    open_url(app, account, WebviewUrl::External(url), by_muse, show, below, false)
+    open_url(app, account, WebviewUrl::External(url), actor, show, below, false)
 }
 
 /// Open a new built-in New Tab page directly below the tab `account`'s pane
@@ -191,7 +191,7 @@ pub(crate) fn open_blank(app: &AppHandle, account: &str) -> Result<String, Strin
         app,
         &account,
         WebviewUrl::App("newtab.html".into()),
-        false,
+        None,
         true,
         Some(&below),
         true,
@@ -258,7 +258,7 @@ pub(crate) fn sleep_idle(app: &AppHandle) {
                 && p.last_active.elapsed() >= SLEEP_AFTER
                 && !on_screen.contains(&p.id)
                 && !super::tabs::in_takeover(app, &p.id)
-                && !super::tabs::is_working(app, &p.id)
+                && super::tabs::working_actor(app, &p.id).is_none()
         })
         .map(|p| p.id)
         .collect();
@@ -402,7 +402,7 @@ pub(crate) async fn open_tab(
     url: String,
     show: bool,
 ) -> Result<String, String> {
-    open(&app, &account_id, web_url(&url)?, false, show, None)
+    open(&app, &account_id, web_url(&url)?, None, show, None)
 }
 
 #[tauri::command]

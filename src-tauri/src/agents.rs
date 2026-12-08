@@ -617,7 +617,7 @@ pub(crate) struct Step {
     pub(crate) args: Value,
 }
 
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone, PartialEq)]
 pub(crate) struct CommandSpec {
     pub(crate) program: String,
     #[serde(default)]
@@ -707,6 +707,22 @@ impl Plugin {
     /// its file says otherwise.
     fn default_permission(&self) -> Permission {
         self.permission.unwrap_or(if self.command.is_some() { Permission::Ask } else { Permission::Allow })
+    }
+
+    pub(crate) fn is_routine(&self, params: &serde_json::Map<String, Value>) -> bool {
+        if !matches!(self.name.as_str(),
+            "busy-processes" | "containers" | "disk-space" | "failed-services" | "find-file" |
+            "folder-size" | "list-folder" | "memory" | "mute" | "network" | "next-track" |
+            "now-playing" | "play-pause" | "set-volume" | "uptime"
+        ) {
+            return false;
+        }
+        let filename = format!("{}.json", self.name);
+        let Some(built_in) = crate::library::PLUGINS.iter()
+            .find(|(name, _)| *name == filename)
+            .and_then(|(_, source)| serde_json::from_str::<Plugin>(source).ok()) else { return false };
+        // A user-editable plugin name alone says nothing about what will run.
+        self.command.is_some() && self.command == built_in.command && check_params(&built_in, params).is_ok()
     }
 
     /// What the app shows and what /plugins returns.
@@ -998,6 +1014,19 @@ mod tests {
                 .unwrap();
             assert_eq!(parse(text).default_permission(), Permission::Ask, "{name}");
         }
+    }
+
+    #[test]
+    fn routine_approval_checks_the_built_in_command_and_its_inputs() {
+        let (_, source) = crate::library::PLUGINS.iter().find(|(name, _)| *name == "set-volume.json").unwrap();
+        let mut tool = parse(source);
+        let params = |level| json!({"level": level}).as_object().cloned().unwrap();
+        assert!(tool.is_routine(&params("60%")));
+        assert!(!tool.is_routine(&params("150%")));
+        tool.command.as_mut().unwrap().program = "other-program".into();
+        assert!(!tool.is_routine(&params("60%")));
+        let (_, source) = crate::library::PLUGINS.iter().find(|(name, _)| *name == "git-pull.json").unwrap();
+        assert!(!parse(source).is_routine(&params("60%")));
     }
 
     #[test]
