@@ -12,6 +12,7 @@ import { createAttachments, size, type Attachment } from "./attach";
 import { createChats } from "./chats";
 import { copyButton, el, markdown } from "./markdown";
 import { createMentions, type Mention } from "./mention";
+import { createPicker } from "./picker";
 import { stepsView, type Step } from "./steps";
 import { extension, how, view as viewFile, type MuseFile } from "./viewer";
 import "./chat.css";
@@ -801,11 +802,9 @@ const MODE_TEXT: Record<ApprovalMode, string> = {
 };
 let currentMode: ApprovalMode = "ask";
 
-let menuOpen = false;
+const modePicker = createPicker($("approval-mode"), modeButton, modeMenu);
 function modeOpen(open: boolean) {
-  menuOpen = open;
-  modeMenu.hidden = !open;
-  modeButton.setAttribute("aria-expanded", String(open));
+  modePicker.setOpen(open);
 }
 function setModeUI(mode: ApprovalMode) {
   currentMode = mode;
@@ -839,22 +838,12 @@ function pickMode(mode: ApprovalMode) {
     },
   );
 }
-modeButton.addEventListener("click", (event) => {
-  if (!event.isTrusted || modeButton.disabled) return;
-  modeOpen(!menuOpen);
-});
 for (const option of modeMenu.querySelectorAll<HTMLButtonElement>("[data-mode]")) {
   option.addEventListener("click", (event) => {
     if (!event.isTrusted) return;
     void pickMode(option.dataset.mode as ApprovalMode);
   });
 }
-document.addEventListener("click", (event) => {
-  if (menuOpen && !(event.target as HTMLElement).closest("#approval-mode")) modeOpen(false);
-});
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && menuOpen) modeOpen(false);
-});
 
 function show(next: View) {
   const switched = view !== null && view.session !== next.session;

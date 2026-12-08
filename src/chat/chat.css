@@ -13,7 +13,7 @@ header {
 header .mark { --size: 34px; }
 header .thread { position: absolute; inset: auto 0 0; height: 1px; }
 .tools { display: flex; align-items: center; gap: 2px; min-width: 0; max-width: 56%; }
-.tools select { margin-right: 4px; min-width: 0; }
+#chat-picker { margin-right: 4px; }
 .icon { flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r); color: var(--faint); transition: background var(--move), color var(--move); }
 .icon:hover:not(:disabled), .icon[aria-expanded="true"] { background: var(--high); color: var(--text); }
 .icon svg, #send svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
@@ -21,15 +21,6 @@ header .thread { position: absolute; inset: auto 0 0; height: 1px; }
 .who h1 { font: 500 22px/1.2 var(--serif); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .who span { color: var(--faint); font-size: 12px; white-space: nowrap; }
 #state { color: var(--wait); font-size: 12px; white-space: nowrap; }
-select {
-  appearance: none; -webkit-appearance: none; max-width: 100%; height: 30px; padding: 0 28px 0 11px;
-  border: 1px solid var(--line); border-radius: var(--r); color: var(--soft); font-size: 12.5px; text-overflow: ellipsis;
-  background:
-    linear-gradient(45deg, transparent 50%, var(--faint) 50%) right 14px center / 4px 4px no-repeat,
-    linear-gradient(135deg, var(--faint) 50%, transparent 50%) right 10px center / 4px 4px no-repeat,
-    var(--panel);
-}
-select:hover { border-color: var(--edge); color: var(--text); }
 
 main { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; padding: 6px 22px 20px; }
 main > *, #approvals, footer { width: 100%; max-width: 760px; margin-left: auto; margin-right: auto; flex: none; }
@@ -155,22 +146,32 @@ textarea { width: 100%; box-sizing: border-box; min-width: 0; resize: none; bord
 textarea:focus-visible { outline: none; }
 textarea::placeholder { color: var(--faint); }
 .actions { display: flex; align-items: center; gap: 2px; }
-/* Approvals: a pill showing the mode, opening a menu that says what each
-   mode does — instead of a bare native dropdown. */
-#approval-mode { position: relative; min-width: 0; margin-left: 4px; }
-#mode-button { display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); color: var(--soft); font-size: 12px; white-space: nowrap; transition: border-color var(--move), color var(--move); }
-#mode-button:hover:not(:disabled) { border-color: var(--edge); color: var(--text); }
-#mode-button svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+/* Pickers: a pill button opening a menu — the shared pattern for the
+   header selectors (approval mode, conversation), instead of a bare
+   native dropdown. The menu opens up from the composer pill and down
+   from the header picker. */
+.picker { position: relative; min-width: 0; }
+.picker-button { display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); color: var(--soft); font-size: 12px; white-space: nowrap; transition: border-color var(--move), color var(--move); }
+.picker-button:hover:not(:disabled) { border-color: var(--edge); color: var(--text); }
+.picker-button svg { flex: none; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.picker-menu { position: absolute; z-index: 5; width: 284px; max-width: 80vw; padding: 6px; border-radius: var(--r-l); background: var(--raised); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); }
+.picker-menu button { display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 8px 10px; border-radius: var(--r); text-align: left; }
+.picker-menu button:hover { background: var(--high); }
+.picker-menu button b { font-size: 13px; font-weight: 600; }
+.picker-menu button small { color: var(--faint); font-size: 12px; }
+.picker-menu button[aria-checked="true"] { background: color-mix(in srgb, var(--hue) 14%, var(--raised)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 55%, transparent); }
+.picker-menu button[aria-checked="true"] b::after { content: " \2713"; color: var(--hue); }
+/* Approvals: the pill in the composer; its menu opens upwards. */
+#approval-mode { margin-left: 4px; }
 .mode-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--wait); }
 #mode-button[data-mode="routine"] .mode-dot { background: var(--focus); }
 #mode-button[data-mode="all"] .mode-dot { background: var(--good); }
-#mode-menu { position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 5; width: 284px; padding: 6px; border-radius: var(--r-l); background: var(--raised); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); }
-#mode-menu button { display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 8px 10px; border-radius: var(--r); text-align: left; }
-#mode-menu button:hover { background: var(--high); }
-#mode-menu button b { font-size: 13px; font-weight: 600; }
-#mode-menu button small { color: var(--faint); font-size: 12px; }
-#mode-menu button[aria-checked="true"] { background: color-mix(in srgb, var(--hue) 14%, var(--raised)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 55%, transparent); }
-#mode-menu button[aria-checked="true"] b::after { content: " \2713"; color: var(--hue); }
+#mode-menu { bottom: calc(100% + 8px); left: 0; }
+/* Conversation: the picker in the header; its menu opens downwards. */
+#chats-button { max-width: 220px; }
+#chats-label { overflow: hidden; text-overflow: ellipsis; }
+#chats-menu { top: calc(100% + 8px); right: 0; width: 260px; }
+#chats-menu button b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hint { flex: 1; min-width: 0; padding: 0 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: right; color: var(--faint); font-size: 11.5px; opacity: 0; transition: opacity var(--move); }
 #composer:focus-within .hint { opacity: 0.75; }
 #mic[aria-pressed="true"] { background: color-mix(in srgb, var(--bad) 18%, var(--raised)); color: var(--bad); box-shadow: inset 0 0 0 1px var(--bad); }

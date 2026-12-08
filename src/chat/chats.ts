@@ -2,6 +2,7 @@
 // chats, and searching what was said.
 import { invoke } from "@tauri-apps/api/core";
 import { el } from "./markdown";
+import { createPicker } from "./picker";
 
 type Session = { id: string; title: string | null; unread: number | null };
 type Hit = {
@@ -40,7 +41,11 @@ export function createChats(
   jump: (session: string | null, messageId: string | null) => void,
   problem: (e: unknown) => void,
 ) {
-  const select = $<HTMLSelectElement>("chats");
+  const picker = $("chat-picker");
+  const button = $<HTMLButtonElement>("chats-button");
+  const label = $<HTMLSpanElement>("chats-label");
+  const menu = $<HTMLDivElement>("chats-menu");
+  const chatPicker = createPicker(picker, button, menu);
   const rename = $<HTMLButtonElement>("chat-rename");
   const remove = $<HTMLButtonElement>("chat-delete");
   let sessions: Session[] = [];
@@ -51,13 +56,32 @@ export function createChats(
     if (session && !sessions.some((s) => s.id === session)) {
       sessions.push({ id: session, title: null, unread: null });
     }
-    const options = [new Option("Main chat", ""), ...sessions.map((s) => new Option(s.title || "New chat", s.id))];
-    const key = JSON.stringify(options.map((o) => [o.value, o.text]));
-    if (select.dataset.key !== key) {
-      select.dataset.key = key;
-      select.replaceChildren(...options);
+    const items = [{ id: "", title: "Main chat" }, ...sessions.map((s) => ({ id: s.id, title: s.title || "New chat" }))];
+    const key = JSON.stringify(items.map((i) => [i.id, i.title]));
+    if (menu.dataset.key !== key) {
+      menu.dataset.key = key;
+      menu.replaceChildren(
+        ...items.map((item) => {
+          const row = document.createElement("button");
+          row.type = "button";
+          row.role = "menuitemradio";
+          row.dataset.session = item.id;
+          const name = document.createElement("b");
+          name.textContent = item.title;
+          row.append(name);
+          row.addEventListener("click", (event) => {
+            if (!event.isTrusted) return;
+            chatPicker.setOpen(false);
+            void go(item.id || null);
+          });
+          return row;
+        }),
+      );
     }
-    select.value = session;
+    for (const row of menu.querySelectorAll<HTMLButtonElement>("button")) {
+      row.setAttribute("aria-checked", String(row.dataset.session === session));
+    }
+    label.textContent = items.find((i) => i.id === session)?.title ?? "Main chat";
     rename.hidden = remove.hidden = !session;
   }
 
@@ -68,8 +92,7 @@ export function createChats(
 
   const go = (session: string | null) => invoke("chat_switch", { session }).catch(problem);
 
-  select.addEventListener("focus", () => void load().catch(problem));
-  select.addEventListener("change", () => void go(select.value || null));
+  button.addEventListener("focus", () => void load().catch(problem));
   $("chat-new").addEventListener("click", () => {
     invoke("chat_new").then(() => void load().catch(() => {}), problem);
   });
