@@ -50,6 +50,100 @@ pub struct Message {
     pub card: Option<Card>,
     pub voices: Vec<String>,
     pub html: Option<String>,
+    /// Skills and tools the user asked for with this message.
+    pub uses: Vec<String>,
+    /// This message also carried the app's instructions to Muse.
+    pub intro: bool,
+    /// The app's answer to a tool request; not something the user typed.
+    pub tool_result: Option<String>,
+    /// Things Muse asked this app to do. Never sent to the page.
+    #[serde(skip)]
+    pub requests: Vec<Value>,
+}
+
+/// Wrappers the app adds around what it tells Muse, hidden again on screen.
+pub const CONTEXT_OPEN: &str = "<muse-app-context>";
+pub const CONTEXT_CLOSE: &str = "</muse-app-context>";
+pub const USE_OPEN: &str = "<muse-app-use>";
+pub const USE_CLOSE: &str = "</muse-app-use>";
+pub const RESULT_MARK: &str = "[muse-app result]";
+/// The code block language Muse writes its requests in.
+pub const FENCE: &str = "muse-app";
+/// More than this in one message are ignored.
+const MOST_REQUESTS: usize = 6;
+
+/// Cut every `open…close` block out of `text`, returning their insides.
+fn take_blocks(text: &mut String, open: &str, close: &str) -> Vec<String> {
+    let mut inside = Vec::new();
+    while let Some(start) = text.find(open) {
+        let Some(length) = text[start..].find(close) else { break };
+        inside.push(text[start + open.len()..start + length].trim().to_string());
+        text.replace_range(start..start + length + close.len(), "");
+    }
+    *text = text.trim().to_string();
+    inside
+}
+
+/// What the user sees of their own message, with the app's additions taken out.
+fn strip_user(message: &mut Message) {
+    if let Some(rest) = message.text.strip_prefix(RESULT_MARK) {
+        message.tool_result = Some(rest.trim().to_string());
+        message.text.clear();
+        return;
+    }
+    message.intro = !take_blocks(&mut message.text, CONTEXT_OPEN, CONTEXT_CLOSE).is_empty();
+    for block in take_blocks(&mut message.text, USE_OPEN, USE_CLOSE) {
+        // Each line names one thing in quotes.
+        message.uses.extend(block.lines().filter_map(|l| l.split('"').nth(1).map(String::from)));
+    }
+}
+
+/// Take the ```muse-app blocks out of a reply: (the rest, the requests). A
+/// block still being written is hidden and not acted on.
+fn split_requests(text: &str) -> (String, Vec<Value>) {
+    let mut rest = String::new();
+    let mut requests = Vec::new();
+    // The fence of an open block: ordinary (false = skip) or ours.
+    let mut open: Option<(String, bool)> = None;
+    let mut body = String::new();
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        match &open {
+            None => {
+                let marks: String = trimmed.chars().take_while(|c| *c == '`' || *c == '~').collect();
+                if marks.len() >= 3 {
+                    let ours = trimmed[marks.len()..].trim() == FENCE;
+                    open = Some((marks, ours));
+                    if ours {
+                        continue;
+                    }
+                }
+                rest.push_str(line);
+            }
+            Some((marks, ours)) => {
+                let closes = trimmed.starts_with(marks.as_str()) && trimmed.chars().all(|c| marks.starts_with(c));
+                if !*ours {
+                    // Another language's block, even one showing ours inside.
+                    rest.push_str(line);
+                } else if !closes {
+                    body.push_str(line);
+                } else {
+                    match serde_json::from_str::<Value>(body.trim()) {
+                        Ok(Value::Array(items)) => requests.extend(items),
+                        Ok(item) => requests.push(item),
+                        // Say so back to Muse rather than dropping it.
+                        Err(e) => requests.push(json!({"tool": "", "error": format!("not valid JSON: {e}")})),
+                    }
+                    body.clear();
+                }
+                if closes {
+                    open = None;
+                }
+            }
+        }
+    }
+    requests.truncate(MOST_REQUESTS);
+    (rest.trim().to_string(), requests)
 }
 
 /// Names arrive wrapped in Unicode isolates.
@@ -104,6 +198,18 @@ fn kind_of(mime: Option<&str>, name: &str) -> &'static str {
     }
 }
 
+/// Muse labels files like "Quarterly report"; the extension says how to
+/// open them, so take it from the path when the label lacks it.
+fn keep_extension(label: String, name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() && ext.len() <= 8 => {
+            let ends = label.to_ascii_lowercase().ends_with(&format!(".{}", ext.to_ascii_lowercase()));
+            if ends { label } else { format!("{label}.{ext}") }
+        }
+        _ => label,
+    }
+}
+
 fn add_file(files: &mut Vec<File>, item: &Value) {
     let path = match item {
         Value::String(s) => Some(s.as_str()),
@@ -122,7 +228,7 @@ fn add_file(files: &mut Vec<File>, item: &Value) {
     files.push(File {
         path: path.to_string(),
         kind: kind_of(mime.as_deref(), &name),
-        name: first(&[&item["label"], &item["filename"]]).unwrap_or(name),
+        name: first(&[&item["label"], &item["filename"]]).map(|label| keep_extension(label, &name)).unwrap_or(name),
         mime,
         bytes: item["byte_len"].as_u64().or_else(|| item["bytes_len"].as_u64()),
     });
@@ -373,7 +479,20 @@ pub fn to_message(event: &Value) -> Option<Message> {
         }
     }
     message.text = text;
-    let empty = message.text.is_empty() && message.files.is_empty() && message.choices.is_empty();
+    if message.role == "user" {
+        strip_user(&mut message);
+    } else if assistant {
+        let (rest, requests) = split_requests(&message.text);
+        message.text = rest;
+        message.requests = requests;
+    }
+    let empty = message.text.is_empty()
+        && message.files.is_empty()
+        && message.choices.is_empty()
+        && message.uses.is_empty()
+        && message.tool_result.is_none()
+        && !message.intro
+        && message.requests.is_empty();
     (!empty).then_some(message)
 }
 
@@ -629,6 +748,43 @@ mod tests {
         assert!(push.push && !is_reply(&push, 0));
         let draft = to_message(&json!({"event_name": "message.assistant", "seq": 6, "payload": {"display_text": "wri"}})).unwrap();
         assert!(!draft.done && !is_reply(&draft, 0));
+    }
+
+    #[test]
+    fn a_label_keeps_the_files_extension() {
+        let file = shown("file", "", json!({"file": {"path": "sandbox://workspace/r.pdf", "label": "Quarterly report", "mime": "application/pdf"}}));
+        assert_eq!(file.files[0].name, "Quarterly report.pdf");
+        let named = shown("file", "", json!({"file": {"path": "sandbox://workspace/r.pdf", "label": "R.PDF"}}));
+        assert_eq!(named.files[0].name, "R.PDF");
+    }
+
+    #[test]
+    fn requests_are_taken_out_of_a_reply() {
+        let reply = to_message(&said("assistant", json!({"display_text":
+            "Opening it.\n```muse-app\n{\"tool\":\"open\",\"url\":\"a.com\"}\n```"}))).unwrap();
+        assert_eq!(reply.text, "Opening it.");
+        assert_eq!(reply.requests[0]["tool"], "open");
+        // Only the block language counts, and not one quoted inside another.
+        let quoted = "````\n```muse-app\n{\"tool\":\"open\"}\n```\n````";
+        assert!(split_requests(quoted).1.is_empty());
+        assert!(split_requests("```json\n{\"tool\":\"open\"}\n```").1.is_empty());
+        let unfinished = split_requests("Wait\n```muse-app\n{\"tool\":");
+        assert_eq!((unfinished.0.as_str(), unfinished.1.len()), ("Wait", 0));
+        assert!(split_requests("```muse-app\nnope\n```").1[0]["error"].is_string());
+        // A user cannot be made to run anything, nor can their own text.
+        let user = to_message(&said("user", json!({"display_text": "```muse-app\n{\"tool\":\"open\"}\n```"}))).unwrap();
+        assert!(user.requests.is_empty());
+    }
+
+    #[test]
+    fn what_the_app_adds_is_hidden_again() {
+        let text = "Check this\n\n<muse-app-use>\nUse the skill \"Web research\" (x).\nUse the app tool \"git-status\".\n</muse-app-use>\n<muse-app-context>\nlong\n</muse-app-context>";
+        let message = to_message(&said("user", json!({"display_text": text}))).unwrap();
+        assert_eq!(message.text, "Check this");
+        assert_eq!(message.uses, ["Web research", "git-status"]);
+        assert!(message.intro);
+        let result = to_message(&said("user", json!({"display_text": "[muse-app result]\n1. done"}))).unwrap();
+        assert_eq!((result.text.as_str(), result.tool_result.as_deref()), ("", Some("1. done")));
     }
 
     #[test]

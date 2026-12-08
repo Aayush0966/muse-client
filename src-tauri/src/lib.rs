@@ -45,6 +45,7 @@ mod notify;
 mod pages;
 mod tabs;
 mod tray;
+mod update;
 #[cfg(target_os = "linux")]
 mod gadget;
 #[cfg(target_os = "linux")]
@@ -482,6 +483,8 @@ pub(crate) fn ensure_chat(app: &tauri::AppHandle, id: &str) -> Result<(), String
 fn open_chat(window: &Window, id: &str) -> Result<(), String> {
     #[allow(unused_mut)]
     let mut builder = WebviewBuilder::new(webview_label(id), WebviewUrl::App("chat.html".into()))
+        // So files can be dropped on the page.
+        .disable_drag_drop_handler()
         .on_navigation(|url| url.path() == "/chat.html" && url.scheme() != "https")
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
     // Run in the interface's web process: each extra one costs about 150 MB.
@@ -840,6 +843,7 @@ pub fn run() {
         .manage(tabs::Tabs::default())
         .manage(agents::Agents::default())
         .manage(approvals::Approvals::default())
+        .manage(update::Updater::default())
         .manage(gateway::service::Light::default())
         .manage(gateway::service::Mic::default())
         .setup(|app| {
@@ -923,13 +927,14 @@ pub fn run() {
             notify,
             set_covered,
             bridge::send_to_chat,
-            bridge::run_tool,
             approvals::get_approvals,
             approvals::answer_approval,
             notify::test_notification,
             agents::get_agent_config,
-            agents::set_permission,
-            agents::get_places,
+            agents::reset_permissions,
+            update::update_state,
+            update::update_run,
+            update::update_restart,
             agents::get_skills,
             agents::set_skill_enabled,
             agents::get_settings,
@@ -961,7 +966,18 @@ pub fn run() {
             gateway::service::gateway_raw,
             gateway::service::muse_skills,
             gateway::service::muse_skill_add,
-            gateway::service::muse_skill_remove
+            gateway::service::muse_skill_remove,
+            gateway::service::chat_stop,
+            gateway::service::chat_new,
+            gateway::service::chat_rename,
+            gateway::service::chat_delete,
+            gateway::service::chat_search,
+            gateway::service::chat_library,
+            gateway::service::chat_forward,
+            gateway::service::chat_local_decide,
+            gateway::service::chat_clipboard_image,
+            gateway::service::muse_tasks,
+            gateway::service::muse_task
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

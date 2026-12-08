@@ -13,9 +13,11 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, EventTarget, Manager};
 use tokio::sync::Notify;
 
+use super::apptools::{self, Mention, Memory, Outcome};
 use super::chat::{self, Approval, Message};
 use super::conn::{Call, Gateway};
 use super::error::{Error, Kind, Result};
+use super::progress::{self, Activity, Effect};
 use super::{login, ops, routes};
 
 const PAGE_SIZE: u32 = 40;
@@ -25,6 +27,10 @@ const REPLY_WAIT: Duration = Duration::from_secs(300);
 /// Muse often adds files a while after its text.
 const SETTLE: Duration = Duration::from_secs(8);
 const MAX_PREVIEW: usize = 25 * 1024 * 1024;
+/// A status not repeated for this long is stale.
+const STATUS_MS: i64 = 10 * 60 * 1000;
+/// Tool entries the page is given.
+const SHOWN_ACTIVITY: usize = 120;
 
 /// What the account remembers besides the login itself.
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -53,6 +59,13 @@ pub(crate) struct View {
     avatar: Option<String>,
     working: bool,
     more: bool,
+    // Filled in when the view is handed out.
+    /// What Muse is doing right now.
+    status: Option<progress::Status>,
+    /// Tools it used in this chat.
+    activity: Vec<Activity>,
+    /// Questions from tools on this computer.
+    local: Vec<crate::approvals::Request>,
 }
 
 #[derive(Default)]
@@ -68,6 +81,19 @@ struct Track {
     approvals_read: Option<Instant>,
     /// Text waiting to appear in the message box.
     draft: Option<String>,
+    /// Status of each chat.
+    statuses: HashMap<String, progress::Status>,
+    log: Vec<Activity>,
+    log_dirty: bool,
+    memory: Memory,
+    /// Tool rounds since the user last spoke.
+    rounds: u32,
+    /// Running what Muse asked for.
+    acting: bool,
+    /// Raised by Stop, so a running request is not answered.
+    halts: u64,
+    /// The instructions on the Muse computer are up to date.
+    context_checked: bool,
 }
 
 pub(crate) struct Account {
@@ -137,6 +163,34 @@ async fn keep_avatar(gateway: &Gateway, id: &str, identity: &Value) {
     }
 }
 
+fn kept<T: serde::de::DeserializeOwned + Default>(id: &str, name: &str) -> T {
+    std::fs::read_to_string(dir(id).join(name))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn keep<T: Serialize>(id: &str, name: &str, value: &T) {
+    match serde_json::to_string(value) {
+        Ok(text) => {
+            if let Err(e) = login::write_private(&dir(id).join(name), text) {
+                eprintln!("Muse light chat: could not save {name}: {e}");
+            }
+        }
+        Err(e) => eprintln!("Muse light chat: could not save {name}: {e}"),
+    }
+}
+
+/// The tool list as saved, with nothing left "running" from before.
+fn saved_activity(id: &str) -> Vec<Activity> {
+    let mut log: Vec<Activity> = kept(id, "activity.json");
+    for entry in log.iter_mut().filter(|a| a.state == "running") {
+        entry.state = "failed".into();
+        entry.output = "the app closed before this finished".into();
+    }
+    log
+}
+
 fn existing(app: &AppHandle, id: &str) -> Option<Arc<Account>> {
     app.state::<Light>().0.lock().ok()?.get(id).cloned()
 }
@@ -157,6 +211,8 @@ fn account(app: &AppHandle, id: &str) -> Result<Arc<Account>> {
         track: Mutex::new(Track {
             view: View { account: id.to_string(), connection: "connecting", ..View::default() },
             limit: PAGE_SIZE,
+            log: saved_activity(id),
+            memory: kept(id, "app.json"),
             ..Track::default()
         }),
         wake: Notify::new(),
@@ -247,9 +303,96 @@ impl Account {
         self.change(|t| t.view.clone()).unwrap_or_default()
     }
 
+    /// The view with the live extras.
+    fn snapshot(&self, app: &AppHandle) -> View {
+        let mut view = self
+            .change(|t| {
+                let mut view = t.view.clone();
+                let key = apptools::key(view.session.as_deref());
+                view.status = t.statuses.get(&key).filter(|s| s.busy && ops::now_ms() - s.at_ms < STATUS_MS).cloned();
+                let mine: Vec<&Activity> = t.log.iter().filter(|a| a.session == view.session).collect();
+                view.activity = mine[mine.len().saturating_sub(SHOWN_ACTIVITY)..].iter().map(|a| (*a).clone()).collect();
+                view
+            })
+            .unwrap_or_default();
+        view.local = crate::approvals::local_for(app, &self.id);
+        view
+    }
+
     fn publish(&self, app: &AppHandle) {
         let target = EventTarget::webview(crate::webview_label(&self.id));
-        let _ = app.emit_to(target, "chat://state", self.view());
+        let _ = app.emit_to(target, "chat://state", self.snapshot(app));
+    }
+
+    /// Write the tool list and the app's memory of this Muse.
+    fn persist(&self) {
+        if let Some((log, memory)) = self.change(|t| (std::mem::take(&mut t.log_dirty).then(|| t.log.clone()), t.memory.clone())) {
+            if let Some(log) = log {
+                keep(&self.id, "activity.json", &log);
+            }
+            keep(&self.id, "app.json", &memory);
+        }
+    }
+
+    fn persist_log(&self) {
+        if self.change(|t| t.log_dirty) == Some(true) {
+            self.persist();
+        }
+    }
+
+    /// A tool of this app changed state.
+    fn log(&self, app: &AppHandle, entry: Activity) {
+        self.change(|t| {
+            progress::upsert(&mut t.log, entry);
+            t.log_dirty = true;
+        });
+        self.publish(app);
+    }
+
+    /// A record from the live subscription.
+    fn observe(&self, app: &AppHandle, record: &Value) -> Effect {
+        let effect = self
+            .change(|t| {
+                if record["event"].as_str().is_some_and(|e| e.starts_with("approvals.")) {
+                    t.approvals_read = None;
+                }
+                let mut status = None;
+                let effect = progress::apply(record, ops::now_ms(), &mut status, &mut t.log);
+                if let Some(status) = status {
+                    if !status.busy && progress::settle(&mut t.log, &status.session, ops::now_ms()) {
+                        t.log_dirty = true;
+                    }
+                    t.statuses.insert(apptools::key(status.session.as_deref()), status);
+                } else if effect == Effect::Show {
+                    t.log_dirty = true;
+                }
+                t.view.working = is_working(t, Instant::now());
+                effect
+            })
+            .unwrap_or(Effect::Nothing);
+        if effect == Effect::Show {
+            self.publish(app);
+        }
+        effect
+    }
+}
+
+/// Something shown beside the messages changed.
+pub(crate) fn publish_all(app: &AppHandle) {
+    let accounts: Vec<Arc<Account>> =
+        app.state::<Light>().0.lock().map(|a| a.values().cloned().collect()).unwrap_or_default();
+    for account in accounts {
+        account.publish(app);
+    }
+}
+
+/// Settings or skills changed: write the instructions on each Muse again.
+pub(crate) fn context_changed(app: &AppHandle) {
+    let accounts: Vec<Arc<Account>> =
+        app.state::<Light>().0.lock().map(|a| a.values().cloned().collect()).unwrap_or_default();
+    for account in accounts {
+        account.change(|t| t.context_checked = false);
+        account.wake.notify_one();
     }
 }
 
@@ -272,7 +415,11 @@ fn is_working(track: &Track, now: Instant) -> bool {
         .last()
         .is_some_and(|m| !m.done && ops::now_ms() - m.at_ms < 10 * 60 * 1000);
     let awaiting = track.replied.is_none() && recent(track.sent, REPLY_WAIT);
-    drafting || awaiting || recent(track.replied, SETTLE)
+    let busy = track
+        .statuses
+        .get(&apptools::key(track.view.session.as_deref()))
+        .is_some_and(|s| s.busy && ops::now_ms() - s.at_ms < STATUS_MS);
+    drafting || awaiting || busy || track.acting || recent(track.replied, SETTLE)
 }
 
 /// Fold a history read into the state; returns the messages that are new.
@@ -357,7 +504,163 @@ async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
         crate::approvals::sync_muse(app, &account.id, &waiting);
     }
     announce(app, account, &fresh);
+    if fresh.iter().any(|m| m.role == "user" && m.tool_result.is_none()) {
+        account.change(|t| t.rounds = 0);
+    }
     Ok(())
+}
+
+/// Start whatever Muse newly asked the app to do in the open chat.
+fn pick_up(app: &AppHandle, account: &Arc<Account>) {
+    let found = account.change(|t| {
+        // Wait until the last lot is answered.
+        if t.acting || !t.primed {
+            return None;
+        }
+        let session = t.view.session.clone();
+        let key = apptools::key(session.as_deref());
+        let mark = t.memory.marks.get(&key).copied();
+        let (requests, next) = apptools::due(mark, &t.view.messages, t.newest, ops::now_ms());
+        let moved = mark != Some(next);
+        t.memory.marks.insert(key, next);
+        t.acting = !requests.is_empty();
+        Some((moved, session, requests, t.halts))
+    });
+    let Some(Some((moved, session, requests, halts))) = found else { return };
+    // Saved before running, so a request is never run twice.
+    if moved {
+        account.persist();
+    }
+    if !requests.is_empty() {
+        tauri::async_runtime::spawn(act(app.clone(), account.clone(), session, requests, halts));
+    }
+}
+
+/// Run what Muse asked for and tell it how that went.
+async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, requests: Vec<Value>, halts: u64) {
+    let rounds = account
+        .change(|t| {
+            t.rounds += 1;
+            t.view.working = true;
+            t.rounds
+        })
+        .unwrap_or(u32::MAX);
+    let stopped = |account: &Account| {
+        account.stopped.load(Ordering::Relaxed) || account.change(|t| t.halts != halts).unwrap_or(true)
+    };
+    let mut results = Vec::new();
+    let mut images = Vec::new();
+    // One note that it went too far, then silence ends the loop.
+    for request in requests.into_iter().take(if rounds > apptools::MOST_ROUNDS + 1 { 0 } else { usize::MAX }) {
+        if stopped(&account) {
+            break;
+        }
+        let (title, detail) = apptools::describe(Some(&app), &request);
+        let mut entry = Activity {
+            id: format!("app-{}", &super::conn::request_id()[..12]),
+            session: session.clone(),
+            at_ms: ops::now_ms(),
+            source: "app".into(),
+            title: title.clone(),
+            detail,
+            state: "running".into(),
+            ..Activity::default()
+        };
+        account.log(&app, entry.clone());
+        let outcome = if rounds > apptools::MOST_ROUNDS {
+            let text = "Stopped: too many steps without the user. Tell them where you are and wait.".to_string();
+            Outcome { ok: false, text, image: None }
+        } else {
+            let (app, id) = (app.clone(), account.id.clone());
+            tauri::async_runtime::spawn_blocking(move || apptools::run(&app, &id, &request))
+                .await
+                .unwrap_or_else(|e| Outcome { ok: false, text: e.to_string(), image: None })
+        };
+        entry.done_ms = Some(ops::now_ms());
+        entry.state = if outcome.ok { "done" } else { "failed" }.into();
+        entry.output = progress::short(&outcome.text);
+        account.log(&app, entry);
+        if let Some(data) = outcome.image {
+            if images.len() < 2 {
+                images.push(ops::Upload { name: "screenshot.png".into(), mime: "image/png".into(), data });
+            }
+        }
+        results.push((title, outcome.ok, outcome.text));
+    }
+    if !results.is_empty() && !stopped(&account) {
+        let sent = async {
+            let gateway = account.gateway(&app).await?;
+            let items = ops::items(&gateway, &apptools::answer(&results), &images).await?;
+            ops::send(&gateway, &saved(&account.id).node_id, session.as_deref(), items, None).await
+        }
+        .await;
+        match sent {
+            Ok(baseline) => {
+                account.change(|t| {
+                    if t.view.session == session {
+                        t.baseline = Some(baseline);
+                        t.sent = Some(Instant::now());
+                        t.replied = None;
+                    }
+                });
+            }
+            Err(error) => {
+                eprintln!("Muse app tools: could not answer: {error}");
+                account.log(&app, Activity {
+                    id: format!("app-{}", &super::conn::request_id()[..12]),
+                    session,
+                    at_ms: ops::now_ms(),
+                    source: "app".into(),
+                    title: "Could not tell Muse the result".into(),
+                    state: "failed".into(),
+                    output: error.to_string(),
+                    ..Activity::default()
+                });
+            }
+        }
+    }
+    account.change(|t| t.acting = false);
+    account.persist();
+    account.wake.notify_one();
+}
+
+/// Keep the instructions on the Muse computer matching this app.
+async fn sync_context(app: &AppHandle, account: &Account) {
+    if account.change(|t| std::mem::replace(&mut t.context_checked, true)) != Some(false) {
+        return;
+    }
+    let wanted = crate::agents::settings(app).app_tools;
+    let had = account.change(|t| t.memory.context.clone()).unwrap_or_default();
+    if !wanted && had.is_empty() {
+        return;
+    }
+    let result = async {
+        let gateway = account.gateway(app).await?;
+        if !wanted {
+            ops::remove_skill(&gateway, apptools::SKILL).await?;
+            return Ok(String::new());
+        }
+        let installed = ops::installed_skills(&gateway).await?;
+        let skills: Vec<(String, String, String)> = crate::agents::skill_list(app)
+            .into_iter()
+            .filter(|(folder, ..)| installed.contains(folder))
+            .map(|(folder, _, title, about)| (folder, title, about))
+            .collect();
+        let file = apptools::skill_file(&apptools::tools(app, &account.id), &skills);
+        let mark = apptools::fingerprint(&file);
+        if had != mark || !installed.iter().any(|n| n == apptools::SKILL) {
+            ops::install_skill(&gateway, apptools::SKILL, &[("SKILL.md".to_string(), file)]).await?;
+        }
+        Ok::<_, Error>(mark)
+    }
+    .await;
+    match result {
+        Ok(mark) => {
+            account.change(|t| t.memory.context = mark);
+            account.persist();
+        }
+        Err(error) => eprintln!("Muse app instructions: {error}"),
+    }
 }
 
 /// Keep "something changed" even when no message is new.
@@ -371,7 +674,9 @@ fn announce(app: &AppHandle, account: &Account, changed: &[Message]) {
         return;
     }
     account.publish(app);
-    let from_muse: Vec<&Message> = changed.iter().filter(|m| m.role == "assistant").collect();
+    // A bare tool request is not something to read.
+    let from_muse: Vec<&Message> =
+        changed.iter().filter(|m| m.role == "assistant" && (m.requests.is_empty() || !m.text.is_empty())).collect();
     if from_muse.is_empty() || crate::tabs::watching(app, &account.id) {
         return;
     }
@@ -401,8 +706,12 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
         let delay = match refresh(&app, &account).await {
             Ok(()) => {
                 failures = 0;
+                pick_up(&app, &account);
+                sync_context(&app, &account).await;
+                account.persist_log();
                 if live.is_none() {
-                    // Live events only say "read again": history has the content.
+                    // History has the content; live events say when to read it
+                    // and what Muse is doing meanwhile.
                     if let Ok(gateway) = account.gateway(&app).await {
                         live = gateway
                             .open("chat.subscribe", &json!({"capabilities": ["chat_cancel", "delta_stream"]}))
@@ -440,21 +749,33 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
                 Duration::from_secs(slow)
             }
         };
-        let started = Instant::now();
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
-            _ = account.wake.notified() => {}
-            record = next_live(&mut live) => {
-                match record {
-                    Ok(Some(record)) => {
-                        if record.to_string().contains("approvals.") {
-                            account.change(|t| t.approvals_read = None);
-                        }
+        let until = tokio::time::Instant::now() + delay;
+        // Status and tool events are shown at once; the rest ends the wait.
+        let mut read = false;
+        while !read {
+            tokio::select! {
+                _ = tokio::time::sleep_until(until) => break,
+                _ = account.wake.notified() => break,
+                record = next_live(&mut live) => match record {
+                    Ok(Some(record)) => read = account.observe(&app, &record) == Effect::Read,
+                    _ => {
+                        live = None;
+                        read = true;
                     }
-                    _ => live = None,
+                },
+            }
+        }
+        if read {
+            // Many events arrive together; read once for all of them.
+            let until = tokio::time::Instant::now() + Duration::from_millis(700);
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(until) => break,
+                    record = next_live(&mut live) => match record {
+                        Ok(Some(record)) => { account.observe(&app, &record); }
+                        _ => live = None,
+                    },
                 }
-                // Many events arrive together; read once for all of them.
-                tokio::time::sleep(Duration::from_millis(700).saturating_sub(started.elapsed())).await;
             }
         }
     }
@@ -473,21 +794,77 @@ fn switch(track: &mut Track, session: Option<String>) {
 
 /// Send `text` as the user.
 pub(crate) async fn send(app: &AppHandle, id: &str, text: &str, in_reply_to: Option<&str>) -> Result<()> {
-    let text = text.trim();
-    if text.is_empty() {
+    send_with(app, id, text, in_reply_to, &[], &[]).await
+}
+
+/// Mentioned skills must be on the Muse computer before it is told to use them.
+async fn install_mentioned(app: &AppHandle, account: &Account, gateway: &Gateway, mentions: &[Mention]) -> Result<()> {
+    let wanted: Vec<&Mention> = mentions.iter().filter(|m| m.kind == "skill").collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let installed = ops::installed_skills(gateway).await?;
+    for mention in wanted {
+        if installed.contains(&crate::agents::skill_folder(&mention.name)) {
+            continue;
+        }
+        let (folder, files) = crate::agents::skill_package(app, &mention.name).map_err(|e| Error::failed("skill", e))?;
+        ops::install_skill(gateway, &folder, &files).await?;
+        let _ = crate::agents::set_skill_enabled(app.clone(), account.id.clone(), mention.name.clone(), true);
+        account.change(|t| t.context_checked = false);
+    }
+    Ok(())
+}
+
+async fn send_with(
+    app: &AppHandle,
+    id: &str,
+    text: &str,
+    in_reply_to: Option<&str>,
+    uploads: &[ops::Upload],
+    mentions: &[Mention],
+) -> Result<()> {
+    let mut full = text.trim().to_string();
+    if full.is_empty() && uploads.is_empty() && mentions.is_empty() {
         return Err(Error::failed("chat.stream", "nothing to send"));
     }
     let account = account(app, id)?;
     let gateway = account.gateway(app).await?;
     let session = account.view().session;
-    let node = saved(id).node_id;
-    let baseline = ops::send(&gateway, &node, session.as_deref(), text, in_reply_to).await?;
+    install_mentioned(app, &account, &gateway, mentions).await?;
+    let add = |full: &mut String, block: &str| {
+        if !block.is_empty() {
+            if !full.is_empty() {
+                full.push_str("\n\n");
+            }
+            full.push_str(block);
+        }
+    };
+    add(&mut full, &apptools::mentions(mentions));
+    // The first message of a chat says what the app can do.
+    let key = apptools::key(session.as_deref());
+    let mut introduced = None;
+    if crate::agents::settings(app).app_tools {
+        let note = apptools::introduction(&apptools::tools(app, id));
+        let mark = apptools::fingerprint(&note);
+        if account.change(|t| t.memory.introduced.get(&key) != Some(&mark)) == Some(true) {
+            add(&mut full, &note);
+            introduced = Some(mark);
+        }
+    }
+    let items = ops::items(&gateway, &full, uploads).await?;
+    let baseline = ops::send(&gateway, &saved(id).node_id, session.as_deref(), items, in_reply_to).await?;
     account.change(|t| {
+        if let Some(mark) = introduced {
+            t.memory.introduced.insert(key, mark);
+        }
+        t.rounds = 0;
         t.baseline = Some(baseline);
         t.sent = Some(Instant::now());
         t.replied = None;
         t.view.working = true;
     });
+    account.persist();
     account.publish(app);
     account.wake.notify_one();
     Ok(())
@@ -567,7 +944,7 @@ pub(crate) async fn subscribe(app: AppHandle, webview: tauri::Webview) -> std::r
     let account = account(&app, &id).map_err(text)?;
     account.wake.notify_one();
     let draft = account.change(|t| t.draft.take()).flatten();
-    let view = account.view();
+    let view = account.snapshot(&app);
     let sources = if view.connection == "expired" { sources(&app, &id).await } else { Vec::new() };
     Ok(Subscription { view, draft, sources })
 }
@@ -590,8 +967,175 @@ pub(crate) async fn send_message(
     webview: tauri::Webview,
     message: String,
     in_reply_to: Option<String>,
+    files: Option<Vec<ops::Upload>>,
+    mentions: Option<Vec<Mention>>,
 ) -> std::result::Result<(), String> {
-    send(&app, &own(&webview)?, &message, in_reply_to.as_deref()).await.map_err(text)
+    send_with(
+        &app,
+        &own(&webview)?,
+        &message,
+        in_reply_to.as_deref(),
+        &files.unwrap_or_default(),
+        &mentions.unwrap_or_default(),
+    )
+    .await
+    .map_err(text)
+}
+
+/// Stop what Muse is doing, here and on its computer.
+#[tauri::command]
+pub(crate) async fn chat_stop(app: AppHandle, webview: tauri::Webview) -> std::result::Result<(), String> {
+    let account = account(&app, &own(&webview)?).map_err(text)?;
+    let gateway = account.gateway(&app).await.map_err(text)?;
+    let session = account.view().session;
+    account.change(|t| t.halts += 1);
+    ops::cancel(&gateway, session.as_deref()).await.map_err(text)?;
+    account.change(|t| {
+        t.sent = None;
+        t.replied = None;
+        t.statuses.remove(&apptools::key(session.as_deref()));
+        progress::settle(&mut t.log, &session, ops::now_ms());
+        t.log_dirty = true;
+        t.view.working = false;
+    });
+    account.publish(&app);
+    account.wake.notify_one();
+    Ok(())
+}
+
+fn go_to(app: &AppHandle, account: &Account, session: Option<String>) {
+    account.change(|t| switch(t, session));
+    account.publish(app);
+    account.wake.notify_one();
+}
+
+#[tauri::command]
+pub(crate) async fn chat_new(app: AppHandle, webview: tauri::Webview) -> std::result::Result<String, String> {
+    let account = account(&app, &own(&webview)?).map_err(text)?;
+    let session = ops::new_session(&account.gateway(&app).await.map_err(text)?).await.map_err(text)?;
+    // Nothing is in it yet, so the first request in it is new.
+    account.change(|t| t.memory.marks.insert(apptools::key(Some(&session)), 0));
+    go_to(&app, &account, Some(session.clone()));
+    Ok(session)
+}
+
+#[tauri::command]
+pub(crate) async fn chat_rename(
+    app: AppHandle,
+    webview: tauri::Webview,
+    session: String,
+    title: String,
+) -> std::result::Result<(), String> {
+    let gateway = connected(&app, &own(&webview)?).await.map_err(text)?;
+    let title: String = title.trim().chars().take(80).collect();
+    if title.is_empty() {
+        return Err("give the chat a name".into());
+    }
+    ops::rename_session(&gateway, &session, &title).await.map_err(text)
+}
+
+#[tauri::command]
+pub(crate) async fn chat_delete(app: AppHandle, webview: tauri::Webview, session: String) -> std::result::Result<(), String> {
+    let account = account(&app, &own(&webview)?).map_err(text)?;
+    ops::delete_session(&account.gateway(&app).await.map_err(text)?, &session).await.map_err(text)?;
+    account.change(|t| {
+        t.memory.marks.remove(&session);
+        t.memory.introduced.remove(&session);
+        t.log.retain(|a| a.session.as_deref() != Some(session.as_str()));
+        t.log_dirty = true;
+    });
+    account.persist();
+    if account.view().session.as_deref() == Some(session.as_str()) {
+        go_to(&app, &account, None);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn chat_search(app: AppHandle, webview: tauri::Webview, query: String) -> std::result::Result<Vec<Value>, String> {
+    let gateway = connected(&app, &own(&webview)?).await.map_err(text)?;
+    let query: String = query.trim().chars().take(200).collect();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    ops::search(&gateway, &query).await.map_err(text)
+}
+
+/// The skills and tools that can be mentioned.
+#[tauri::command]
+pub(crate) async fn chat_library(app: AppHandle, webview: tauri::Webview) -> std::result::Result<Vec<Value>, String> {
+    let id = own(&webview)?;
+    let skills = crate::agents::skill_list(&app)
+        .into_iter()
+        .map(|(_, name, title, about)| json!({"kind": "skill", "name": name, "title": title, "description": about}));
+    let tools = apptools::tools(&app, &id)
+        .into_iter()
+        .map(|t| json!({"kind": "tool", "name": t.name, "title": t.title, "description": t.description}));
+    Ok(skills.chain(tools).collect())
+}
+
+/// Put text in the other Muse's message box, for the user to send.
+#[tauri::command]
+pub(crate) async fn chat_forward(
+    app: AppHandle,
+    webview: tauri::Webview,
+    to: String,
+    message: String,
+) -> std::result::Result<(), String> {
+    let id = own(&webview)?;
+    let to = crate::sanitize_id(&to);
+    if to == id || !account_ids(&app).contains(&to) {
+        return Err("there is no such other Muse".into());
+    }
+    compose(&app, &to, &message).map_err(text)?;
+    crate::notify::select(&app, &to);
+    Ok(())
+}
+
+/// Answer a question from a tool on this computer, from this Muse's chat.
+#[tauri::command]
+pub(crate) async fn chat_local_decide(
+    app: AppHandle,
+    webview: tauri::Webview,
+    request: u64,
+    allow: bool,
+    always: bool,
+) -> std::result::Result<(), String> {
+    let id = own(&webview)?;
+    if !crate::approvals::local_for(&app, &id).iter().any(|r| r.id == request) {
+        return Err("that question is no longer waiting".into());
+    }
+    crate::approvals::answer(&app, request, allow, always);
+    Ok(())
+}
+
+/// The picture on the clipboard, for when a paste carries none.
+#[tauri::command]
+pub(crate) async fn chat_clipboard_image(
+    app: AppHandle,
+    webview: tauri::Webview,
+) -> std::result::Result<tauri::ipc::Response, String> {
+    own(&webview)?;
+    #[cfg(target_os = "linux")]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.run_on_main_thread(move || {
+            let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+            let png = clipboard.wait_for_image().and_then(|image| image.save_to_bufferv("png", &[]).ok());
+            let _ = tx.send(png);
+        })
+        .map_err(|e| e.to_string())?;
+        let png = tauri::async_runtime::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|_| "the clipboard did not answer".to_string())?;
+        return png.map(tauri::ipc::Response::new).ok_or_else(|| "no picture on the clipboard".to_string());
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = app;
+        Err("not supported here".into())
+    }
 }
 
 /// Load further back.
@@ -1007,15 +1551,36 @@ pub(crate) async fn muse_skills(app: AppHandle, account: String) -> std::result:
 #[tauri::command]
 pub(crate) async fn muse_skill_add(app: AppHandle, account: String, name: String) -> std::result::Result<String, String> {
     let (folder, files) = crate::agents::skill_package(&app, &name)?;
-    let gateway = connected(&app, &crate::sanitize_id(&account)).await.map_err(text)?;
-    ops::install_skill(&gateway, &folder, &files).await.map_err(text)
+    let id = crate::sanitize_id(&account);
+    let gateway = connected(&app, &id).await.map_err(text)?;
+    let path = ops::install_skill(&gateway, &folder, &files).await.map_err(text)?;
+    crate::agents::set_skill_enabled(app.clone(), id, name, true)?;
+    context_changed(&app);
+    Ok(path)
 }
 
 #[tauri::command]
 pub(crate) async fn muse_skill_remove(app: AppHandle, account: String, name: String) -> std::result::Result<(), String> {
     let (folder, _) = crate::agents::skill_package(&app, &name)?;
+    let id = crate::sanitize_id(&account);
+    let gateway = connected(&app, &id).await.map_err(text)?;
+    ops::remove_skill(&gateway, &folder).await.map_err(text)?;
+    crate::agents::set_skill_enabled(app.clone(), id, name, false)?;
+    context_changed(&app);
+    Ok(())
+}
+
+/// What an account's Muse is scheduled to do.
+#[tauri::command]
+pub(crate) async fn muse_tasks(app: AppHandle, account: String) -> std::result::Result<Value, String> {
     let gateway = connected(&app, &crate::sanitize_id(&account)).await.map_err(text)?;
-    ops::remove_skill(&gateway, &folder).await.map_err(text)
+    ops::tasks(&gateway).await.map_err(text)
+}
+
+#[tauri::command]
+pub(crate) async fn muse_task(app: AppHandle, account: String, id: String, action: String) -> std::result::Result<(), String> {
+    let gateway = connected(&app, &crate::sanitize_id(&account)).await.map_err(text)?;
+    ops::task(&gateway, &id, &action).await.map_err(text)
 }
 
 #[cfg(test)]

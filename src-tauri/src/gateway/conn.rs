@@ -427,6 +427,12 @@ impl Gateway {
         unwrap_reply(method, &body)
     }
 
+    /// `call`, allowing longer than the route usually gets.
+    pub async fn call_within(&self, method: &str, params: Value, wait: Duration) -> Result<Value> {
+        let body = self.bytes(routes::find(method)?, &params, Some(wait)).await?;
+        unwrap_reply(method, &body)
+    }
+
     /// A file from the agent's computer, by an already checked media path.
     pub async fn media(&self, path: String) -> Result<Vec<u8>> {
         let route = Route {

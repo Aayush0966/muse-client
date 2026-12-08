@@ -22,18 +22,55 @@ Settings has the same choices, and **Sign out**.
 
 ## What the chat does
 
-- **Files** Muse makes have **View** and **Save**. Pictures, audio, video, text,
-  code, Markdown, CSV and HTML (with scripts off) open inside the chat. PDF and
+- **Attach** pictures and documents with the paperclip, by pasting, or by
+  dropping them on the chat: up to 10 at once, 50 MB each. Large pictures are
+  scaled down. Big files are first copied to `workspace/user/files/` on Muse's
+  computer.
+- **Files** Muse makes have **View** and **Save**. PDFs, pictures, audio, video,
+  text, code, Markdown, CSV and HTML (with scripts off) open inside the chat.
   Office documents open in your computer's program for them. Anything else can
   only be saved.
+- **What Muse is doing** shows above the message box, with **Stop**. The tools
+  it runs are listed between its messages. muse.ai keeps no record of them, so
+  you only see the ones that happened while the app was running.
+- **Skills and tools:** type `/` or `@` to ask for one. Without that, Muse picks
+  them itself. A skill you mention is copied to Muse first if it is not there.
+- **Chats:** start, rename, delete and search them; search is Ctrl+F. Pointing
+  at a reply offers **Send to** your other Muse, which only fills its message
+  box.
 - **Dictation:** the microphone button writes what you say into the box. As on
   the website, the audio goes to Meta's speech service. It stops after five
   minutes, or when the chat leaves the screen. Escape cancels it.
 - **Avatar:** your Muse's picture, where the website has one.
-- **Usage** (its own screen): each account's plan, how much is used, any
-  additional tokens, and when the limit resets.
-- **Skills:** **Add** copies a skill to `.agents/skills/muse-client-<name>/` on
-  your Muse's computer; **Send** tells Muse to use it.
+
+Other screens: **Skills** (one list; each Muse's picture shows whether it has the
+skill), **Tasks** (what each Muse does on a schedule: run, pause, delete) and
+**Usage** (plan, how much is used, and when the limit resets).
+
+## How Muse uses the app
+
+Muse's computer is in the cloud, so the app tells it how to reach yours:
+
+- The first message you send in a chat carries a short note (marked "Sent with
+  this app's instructions"). It is hidden here but **visible on muse.ai and
+  your phone**.
+- A skill file, `.agents/skills/muse-client-app/SKILL.md`, is kept up to date on
+  Muse's computer. It lists the tools and the skills you added.
+
+To do something here, Muse writes a ` ```muse-app ` block holding JSON. The app
+runs it, shows it as a step, and sends the result back as a message. Limits:
+
+- Only that Muse's own page tabs. Never a chat, and never the other account.
+- Tools that run programs follow the same permissions as the
+  [bridge](BRIDGE.md#permissions-and-approvals); a question appears in the chat.
+- Only replies in the open chat, less than 15 minutes old, each one once. At
+  most 25 rounds without a message from you.
+- Pausing Muse or taking over a tab blocks it, and **Stop** ends it.
+- **Settings → Let Muse use this app** turns it off.
+
+Muse reads web pages, and a hostile page could try to talk it into asking for
+something. The permissions above are what stand in the way, so be careful with
+**Always allow**.
 
 ## Memory
 
@@ -61,7 +98,8 @@ Close other WebKitGTK apps first, or they are counted too.
 ## What is stored
 
 `~/.config/muse-client/accounts/<account>/` holds `cookies.txt` (your muse.ai
-login, readable only by you), `chat.json` and the avatar. Only muse.ai cookies
+login, readable only by you), `chat.json`, the avatar, `activity.json` (the
+last 300 tool steps) and `app.json` (which requests were already handled). Only muse.ai cookies
 are copied. **Sign out** deletes the login and avatar; removing the account
 deletes the folder. A document opened outside the app is first copied to the
 app's cache folder, under `opened/`.

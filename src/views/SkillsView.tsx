@@ -1,159 +1,185 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState, type CSSProperties } from "react";
-import { Page, Segmented, Switch } from "../components/bits";
+import { useEffect, useState } from "react";
+import { Mark, Page } from "../components/bits";
 import { useCommand } from "../hooks";
 import { hueFor } from "../storage";
 import type { Account, LightStatus, Skill } from "../types";
 
-// Must match `package` in src-tauri/src/agents.rs.
+// Must match `skill_folder` in src-tauri/src/agents.rs.
 const folderFor = (name: string) => `muse-client-${name.toLowerCase().replace(/[^a-z0-9]/g, "-")}`;
 
 /** Repositories whose skills change how a Muse talks or works. */
 const STYLE_SOURCES = ["JuliusBrussee/caveman", "DietrichGebert/ponytail", "blader/humanizer", "mattpocock/skills"];
 
-export function SkillsView({ accounts, activeId }: { accounts: Account[]; activeId: string }) {
-  const [who, setWho] = useState(activeId);
-  const accountId = accounts.some((a) => a.id === who) ? who : activeId;
-  const [skills, refresh] = useCommand<Skill[]>("get_skills", { accountId });
-  const [status, setStatus] = useState<{ name: string; text: string } | null>(null);
-  const label = accounts.find((a) => a.id === accountId)?.label ?? "Muse";
-  /** Skill folders on the Muse computer; null when it can't be reached. */
-  const [onMuse, setOnMuse] = useState<string[] | null>(null);
-  const [adding, setAdding] = useState("");
+/** The skill folders on one Muse's computer: still reading, or why not. */
+type Shelf = { folders: string[] | null; problem: string | null };
 
+function useShelves(accounts: Account[]) {
+  const [shelves, setShelves] = useState<Record<string, Shelf>>({});
+  const ids = accounts.map((a) => a.id).join(",");
+  const set = (id: string, shelf: Shelf) => setShelves((all) => ({ ...all, [id]: shelf }));
   useEffect(() => {
     let stale = false;
-    setOnMuse(null);
-    void (async () => {
-      const [status] = await invoke<LightStatus[]>("light_status", { accounts: [accountId] });
-      if (!status?.signed_in) return;
-      const names = await invoke<string[]>("muse_skills", { account: accountId });
-      if (!stale) setOnMuse(names);
-    })().catch(console.error);
+    for (const id of ids.split(",")) {
+      void (async () => {
+        const [status] = await invoke<LightStatus[]>("light_status", { accounts: [id] });
+        if (!status?.signed_in) return !stale && set(id, { folders: null, problem: "Not signed in" });
+        const folders = await invoke<string[]>("muse_skills", { account: id });
+        if (!stale) set(id, { folders, problem: null });
+      })().catch((e) => !stale && set(id, { folders: null, problem: String(e) }));
+    }
     return () => {
       stale = true;
     };
-  }, [accountId]);
+  }, [ids]);
+  /** Record a change without asking the Muse computer again. */
+  const note = (id: string, folder: string, added: boolean) =>
+    setShelves((all) => {
+      const folders = all[id]?.folders ?? [];
+      const next = added ? [...new Set([...folders, folder])] : folders.filter((f) => f !== folder);
+      return { ...all, [id]: { folders: next, problem: null } };
+    });
+  return [shelves, note] as const;
+}
 
-  async function copy(skill: Skill, remove: boolean) {
-    setStatus({ name: skill.name, text: remove ? "Removing…" : "Adding…" });
+export function SkillsView({
+  accounts,
+  activeId,
+  museNameOf,
+}: {
+  accounts: Account[];
+  activeId: string;
+  museNameOf: (id: string) => string | null | undefined;
+}) {
+  const [skills] = useCommand<Skill[]>("get_skills", { accountId: activeId });
+  const [shelves, note] = useShelves(accounts);
+  /** "account/skill" pairs being added or removed. */
+  const [busy, setBusy] = useState<string[]>([]);
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [adding, setAdding] = useState("");
+  const [filter, setFilter] = useState("");
+
+  const nameOf = (a: Account) => museNameOf(a.id) || a.label;
+  const has = (id: string, skill: Skill) => shelves[id]?.folders?.includes(folderFor(skill.name)) ?? false;
+  const reachable = accounts.filter((a) => shelves[a.id]?.folders);
+
+  async function change(account: Account, skill: Skill, add: boolean) {
+    const key = `${account.id}/${skill.name}`;
+    setBusy((all) => [...all, key]);
+    setErrors(({ [skill.name]: _, ...rest }) => rest);
     try {
-      await invoke(remove ? "muse_skill_remove" : "muse_skill_add", { account: accountId, name: skill.name });
-      const folder = folderFor(skill.name);
-      setOnMuse((names) => names && (remove ? names.filter((n) => n !== folder) : [...new Set([...names, folder])]));
-      setStatus(null);
+      await invoke(add ? "muse_skill_add" : "muse_skill_remove", { account: account.id, name: skill.name });
+      note(account.id, folderFor(skill.name), add);
+      await invoke("set_account_skills", { id: account.id }).catch(console.error);
       return true;
     } catch (e) {
-      setStatus({ name: skill.name, text: String(e) });
+      setErrors((all) => ({ ...all, [skill.name]: `${nameOf(account)}: ${e}` }));
       return false;
+    } finally {
+      setBusy((all) => all.filter((k) => k !== key));
     }
   }
 
+  const missing = (skills ?? []).flatMap((s) => reachable.filter((a) => !has(a.id, s)).map((a) => [a, s] as const));
+
   async function addAll() {
-    const wanted = (skills ?? []).filter((s) => s.enabled && !onMuse?.includes(folderFor(s.name)));
-    for (const [i, skill] of wanted.entries()) {
-      setAdding(`Adding ${i + 1} of ${wanted.length}…`);
-      if (!(await copy(skill, false))) break;
+    for (const [i, [account, skill]] of missing.entries()) {
+      setAdding(`Adding ${i + 1} of ${missing.length}…`);
+      if (!(await change(account, skill, true))) break;
     }
     setAdding("");
   }
 
-  async function toggle(name: string, enabled: boolean) {
-    await invoke("set_skill_enabled", { accountId, name, enabled }).catch(console.error);
-    await invoke("set_account_skills", { id: accountId }).catch(console.error);
-    await refresh();
-  }
-
-  async function teach(skill: Skill) {
-    setStatus({ name: skill.name, text: "Sending…" });
-    try {
-      // A skill already on the Muse computer only needs pointing at. One with
-      // several files is copied there first, where that is possible.
-      const folder = folderFor(skill.name);
-      const there = onMuse?.includes(folder) || (!!onMuse && skill.files.length > 0 && (await copy(skill, false)));
-      const text = there
-        ? `Read .agents/skills/${folder}/SKILL.md in your files and follow it from now on.`
-        : `Please follow this from now on.\n\n${skill.content}`;
-      await invoke("send_to_chat", { accountId, text, submit: true });
-      setStatus({ name: skill.name, text: "Sent" });
-    } catch (e) {
-      setStatus({ name: skill.name, text: String(e) });
-    }
-  }
-
+  const wanted = filter.trim().toLowerCase();
+  const found = (skills ?? []).filter((s) => !wanted || `${s.title} ${s.description}`.toLowerCase().includes(wanted));
   const styles = (s: Skill) => !!s.source && STYLE_SOURCES.includes(s.source);
   const groups = [
-    { title: "Ways of working", skills: (skills ?? []).filter(styles) },
-    { title: "Everyday", skills: (skills ?? []).filter((s) => !s.source) },
-    { title: "How-to, from GitHub", skills: (skills ?? []).filter((s) => s.source && !styles(s)) },
+    { title: "Ways of working", skills: found.filter(styles) },
+    { title: "Everyday", skills: found.filter((s) => !s.source) },
+    { title: "How-to, from GitHub", skills: found.filter((s) => s.source && !styles(s)) },
   ].filter((g) => g.skills.length > 0);
+
+  const where = (skill: Skill) => {
+    const on = accounts.filter((a) => has(a.id, skill));
+    if (!reachable.length) return "";
+    if (!on.length) return "Not added";
+    if (on.length > 1 && on.length === accounts.length) return accounts.length === 2 ? "Added to both" : "Added to all";
+    return `Added to ${on.map(nameOf).join(", ")}`;
+  };
 
   return (
     <Page
       title="Skills"
-      intro="Instructions a Muse can pick up. Switched-on skills are offered through the bridge; Send puts one into the chat; Add copies one onto Muse's own computer."
+      intro="A Muse uses an added skill on its own when it fits. To ask for one, type / in the chat. Tap a picture to add or remove it."
       actions={
         <>
-        {onMuse && (
-          <button className="button" disabled={!!adding} onClick={() => void addAll()}>
-            {adding || "Add all to Muse"}
+          <input className="field filter" value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Find a skill" aria-label="Find a skill" />
+          {(missing.length > 0 || adding) && (
+            <button className="button" disabled={!!adding} onClick={() => void addAll()}>
+              {adding || "Add all"}
+            </button>
+          )}
+          <button className="button quiet" onClick={() => void invoke("open_agent_folder", { kind: "skills" })}>
+            Open folder
           </button>
-        )}
-        <button className="button quiet" onClick={() => void invoke("open_agent_folder", { kind: "skills" })}>
-          Open folder
-        </button>
         </>
       }
     >
-      <Segmented
-        label="Which Muse"
-        value={accountId}
-        onChange={setWho}
-        options={accounts.map((a) => ({
-          value: a.id,
-          label: (
-            <>
-              <span className="swatch" style={{ "--hue": hueFor(accounts, a.id) } as CSSProperties} />
-              {a.label}
-            </>
+      {accounts.map(
+        (a) =>
+          shelves[a.id]?.problem && (
+            <p key={a.id} className="error">
+              Can't see {nameOf(a)}'s skills: {shelves[a.id].problem}
+            </p>
           ),
-        }))}
-      />
+      )}
       {groups.map((group) => (
-      <section key={group.title} className="group">
-      <h2>{group.title}</h2>
-      <div className="list">
-        {group.skills.map((s) => (
-          <article key={s.name} className="item">
-            <div className="item-text">
-              <strong>{s.title}</strong>
-              <span>{s.description}</span>
-              {s.source && <em>github.com/{s.source}</em>}
-              {status?.name === s.name && <em>{status.text}</em>}
-            </div>
-            {onMuse &&
-              (onMuse.includes(folderFor(s.name)) ? (
-                <button className="button quiet small" title={`Remove from ${label}'s computer`} onClick={() => void copy(s, true)}>
-                  Remove from Muse
-                </button>
-              ) : (
-                <button className="button quiet small" title={`Copy to ${label}'s computer`} onClick={() => void copy(s, false)}>
-                  Add
-                </button>
-              ))}
-            {s.enabled && (
-              <button className="button quiet small" onClick={() => void teach(s)}>
-                Send
-              </button>
-            )}
-            <Switch on={s.enabled} onChange={(on) => void toggle(s.name, on)} label={`${s.title} for ${label}`} />
-          </article>
-        ))}
-      </div>
-      </section>
+        <section key={group.title} className="group">
+          <h2>{group.title}</h2>
+          <div className="list">
+            {group.skills.map((s) => (
+              <article key={s.name} className="item">
+                <div className="item-text">
+                  <strong>{s.title}</strong>
+                  <span>{s.description}</span>
+                  <em>{[where(s), s.source && `github.com/${s.source}`].filter(Boolean).join(" · ")}</em>
+                  {errors[s.name] && <em className="error">{errors[s.name]}</em>}
+                </div>
+                <div className="on-muses">
+                  {accounts.map((a) => {
+                    const on = has(a.id, s);
+                    const waiting = busy.includes(`${a.id}/${s.name}`) || !shelves[a.id];
+                    const label = shelves[a.id]?.problem
+                      ? `${nameOf(a)}: ${shelves[a.id].problem}`
+                      : on
+                        ? `On ${nameOf(a)}. Remove`
+                        : `Add to ${nameOf(a)}`;
+                    return (
+                      <button
+                        key={a.id}
+                        className={`on-muse${on ? " on" : ""}${waiting ? " waiting" : ""}`}
+                        disabled={waiting || !shelves[a.id]?.folders}
+                        aria-pressed={on}
+                        aria-label={label}
+                        title={label}
+                        onClick={() => void change(a, s, !on)}
+                      >
+                        <Mark name={nameOf(a)} hue={hueFor(accounts, a.id)} size={30} account={a.id} />
+                        <span className="on-sign" aria-hidden="true">
+                          {on ? "✓" : "+"}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </article>
+            ))}
+          </div>
+        </section>
       ))}
       {!skills && <p className="empty">Reading the skills folder…</p>}
       {skills?.length === 0 && <p className="empty">No skills. Add a Markdown file to the skills folder.</p>}
+      {!!skills?.length && !found.length && <p className="empty">No skill matches “{filter}”.</p>}
     </Page>
   );
 }
