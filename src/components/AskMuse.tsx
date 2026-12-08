@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
 import { hueFor, museDisplayName, shortUrl } from "../storage";
 import type { Account, TabStatus } from "../types";
-import { Orb } from "./bits";
+import { Mark } from "./bits";
 
 const PAGE_REQUESTS = [
   { label: "Summarise it", text: "Summarise this page. Lead with the answer, then the key points." },
@@ -84,12 +84,19 @@ export function AskMuse({
         }}
         onKeyDown={(e) => e.key === "Escape" && onClose()}
       >
-        <h2>Ask Muse</h2>
+        <h2>Ask {museNameOf(who) || accounts.find((a) => a.id === who)?.label || "Muse"}</h2>
         <p className="dialog-about">{page ? tab.title || shortUrl(tab.url) || "New tab" : "In the chat"}</p>
         <div className="who">
           {accounts.map((a) => (
-            <button type="button" key={a.id} className={who === a.id ? "on" : ""} onClick={() => setWho(a.id)} aria-pressed={who === a.id}>
-              <Orb name={museNameOf(a.id) || a.label} hue={hueFor(accounts, a.id)} size={22} />
+            <button
+              type="button"
+              key={a.id}
+              className={who === a.id ? "on" : ""}
+              style={{ "--hue": hueFor(accounts, a.id) } as CSSProperties}
+              onClick={() => setWho(a.id)}
+              aria-pressed={who === a.id}
+            >
+              <Mark name={museNameOf(a.id) || a.label} hue={hueFor(accounts, a.id)} account={a.id} />
               {nameOf(a.id)}
             </button>
           ))}

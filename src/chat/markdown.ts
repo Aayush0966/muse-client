@@ -33,24 +33,33 @@ function link(href: string, open: Open): HTMLAnchorElement {
   a.title = href;
   a.addEventListener("click", (event) => {
     event.preventDefault();
+    // A script (a bridge agent) must not open files in the computer's programs.
+    if (href.startsWith("sandbox://") && !event.isTrusted) return;
     open(href);
   });
   return a;
 }
 
-function codeBlock(code: string): HTMLElement {
-  const wrap = el("div", "code");
-  const copy = el("button", "quiet", "Copy");
+/** A button that puts `text` on the clipboard and says how it went. */
+export function copyButton(text: string): HTMLButtonElement {
+  const copy = el("button", "", "Copy");
   copy.type = "button";
   copy.addEventListener("click", () => {
-    navigator.clipboard.writeText(code).then(
+    navigator.clipboard.writeText(text).then(
       () => (copy.textContent = "Copied"),
       () => (copy.textContent = "Select and copy"),
     );
   });
+  return copy;
+}
+
+function codeBlock(code: string, language: string): HTMLElement {
+  const wrap = el("div", "code");
+  const head = el("div", "code-head");
+  head.append(el("span", "", language || "Code"), copyButton(code));
   const pre = el("pre");
   pre.append(el("code", "", code));
-  wrap.append(copy, pre);
+  wrap.append(head, pre);
   return wrap;
 }
 
@@ -89,7 +98,7 @@ function build(tokens: Token[], parent: Node, open: Open) {
         parent.appendChild(el("code", "", token.text));
         break;
       case "code":
-        parent.appendChild(codeBlock(token.text));
+        parent.appendChild(codeBlock(token.text, ((token as Tokens.Code).lang ?? "").split(/\s/)[0]));
         break;
       case "br":
         parent.appendChild(el("br"));

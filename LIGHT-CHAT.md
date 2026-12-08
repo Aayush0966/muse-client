@@ -1,47 +1,108 @@
 # Light chat
 
-An account can talk to its Muse directly instead of loading muse.ai in a
-webview. The Rust side (`src-tauri/src/gateway/`) speaks the same private
-protocol the website uses, worked out by
+Each account talks to its Muse directly; muse.ai is not loaded to chat. The
+Rust side (`src-tauri/src/gateway/`) speaks the same private protocol the
+website uses, worked out by
 [nikships/muse-cli](https://github.com/nikships/muse-cli) (MIT), and a small
-page (`chat.html`, `src/chat/`) shows the conversation. Tabs, accounts, the
-bridge and the tool and skill library work as before.
+page (`chat.html`, `src/chat/`) shows the conversation.
 
-**Know the risk.** This is not a supported API. Muse can change it without
-notice, and using it may not be allowed by Muse's terms. The website view stays
-available for every account.
+**Know the risk.** None of this is a supported API. Muse can change it without
+notice, and using it may not be allowed by Muse's terms. There is no website
+view to fall back to. Voice and video calls are not available.
 
-## Try it
+## Signing in
 
-1. Sign in to muse.ai in the account's tab as usual (or in Firefox, LibreWolf
-   or Zen).
-2. Settings, **Light chat**: pick where to borrow the login from and press
-   **Use light chat**. The app checks it can connect before switching.
-3. Send a message. The reply should appear in the chat. To check the extras,
-   ask: *"Ask me to pick Red or Blue with quick-reply buttons."* Tapping a
-   button sends the answer.
-4. Skills screen: **Add** copies a skill to `.agents/skills/muse-client-<name>/`
-   on your Muse's computer; **Send** tells Muse to use it.
-5. To go back: Settings, **Use website** (keeps the login) or **Sign out**
-   (deletes it).
+An account that is not signed in says so in its tab. **Sign in with muse.ai**
+opens a window on muse.ai in that account's private profile, which is signed out
+first so you choose who to be. The window closes once the login works. You can
+instead borrow the login from Firefox, LibreWolf, Zen or an earlier version of
+this app. Two accounts cannot use the same Muse.
+
+Settings has the same choices, and **Sign out**.
+
+## What the chat does
+
+- **Attach** pictures and documents with the paperclip, by pasting, or by
+  dropping them on the chat: up to 10 at once, 50 MB each. Large pictures are
+  scaled down. Big files are first copied to `workspace/user/files/` on Muse's
+  computer.
+- **Files** Muse makes have **View** and **Save**. PDFs, pictures, audio, video,
+  text, code, Markdown, CSV and HTML (with scripts off) open inside the chat.
+  Office documents open in your computer's program for them. Anything else can
+  only be saved.
+- **What Muse is doing** shows above the message box, with **Stop**. The tools
+  it runs are listed between its messages. muse.ai keeps no record of them, so
+  you only see the ones that happened while the app was running.
+- **Skills and tools:** type `/` or `@` to ask for one. Without that, Muse picks
+  them itself. A skill you mention is copied to Muse first if it is not there.
+- **Chats:** start, rename, delete and search them; search is Ctrl+F. Pointing
+  at a reply offers **Send to** your other Muse, which only fills its message
+  box.
+- **Dictation:** the microphone button writes what you say into the box. As on
+  the website, the audio goes to Meta's speech service. It stops after five
+  minutes, or when the chat leaves the screen. Escape cancels it.
+- **Avatar:** your Muse's picture, where the website has one.
+
+Other screens: **Skills** (one list; each Muse's picture shows whether it has the
+skill), **Tasks** (what each Muse does on a schedule: run, pause, delete) and
+**Usage** (plan, how much is used, and when the limit resets).
+
+## How Muse uses the app
+
+Muse's computer is in the cloud, so the app tells it how to reach yours:
+
+- The first message you send in a chat carries a short note (marked "Sent with
+  this app's instructions"). It is hidden here but **visible on muse.ai and
+  your phone**.
+- A skill file, `.agents/skills/muse-client-app/SKILL.md`, is kept up to date on
+  Muse's computer. It lists the tools and the skills you added.
+
+To do something here, Muse writes a ` ```muse-app ` block holding JSON. The app
+runs it, shows it as a step, and sends the result back as a message. Limits:
+
+- Only that Muse's own page tabs. Never a chat, and never the other account.
+- Tools that run programs follow the same permissions as the
+  [bridge](BRIDGE.md#permissions-and-approvals); a question appears in the chat.
+- Only replies in the open chat, less than 15 minutes old, each one once. At
+  most 25 rounds without a message from you.
+- Pausing Muse or taking over a tab blocks it, and **Stop** ends it.
+- **Settings → Let Muse use this app** turns it off.
+
+Muse reads web pages, and a hostile page could try to talk it into asking for
+something. The permissions above are what stand in the way, so be careful with
+**Always allow**.
 
 ## Memory
 
-With two accounts in light chat, side by side, after a minute:
+On Linux the chats run in the interface's own WebKit process, and WebKit's
+DMABUF renderer is switched off (set `WEBKIT_DISABLE_DMABUF_RENDERER` yourself
+to override).
+
+Measured on build 37e8bb2, two chats side by side with real history, on a
+hidden test display:
+
+| | Sum of `ps` RSS | Shared memory counted once (PSS) |
+|---|---|---|
+| Just opened | 455 MB | 261 MB |
+| After scrolling both chats through | 430 MB | 233 MB |
+
+The website view this replaced was 1.43 GB for two chats. Page tabs you open add
+their own process. To measure yours:
 
 ```sh
 ps -eo rss=,args= | awk '/muse-client|WebKit(Web|Network)Process/ && !/awk/ {kb+=$1; n++} END {printf "%d processes, %.0f MB\n", n, kb/1024}'
 ```
 
-The target is well under 500 MB (the website view used 1.43 GB). RSS counts
-shared libraries once per process, so the true figure is lower than this. Close
-other WebKitGTK apps first, or they are counted too.
+Close other WebKitGTK apps first, or they are counted too.
 
 ## What is stored
 
 `~/.config/muse-client/accounts/<account>/` holds `cookies.txt` (your muse.ai
-login, readable only by you) and `chat.json`. Only muse.ai cookies are copied.
-**Sign out** or removing the account deletes the folder.
+login, readable only by you), `chat.json`, the avatar, `activity.json` (the
+last 300 tool steps) and `app.json` (which requests were already handled). Only muse.ai cookies
+are copied. **Sign out** deletes the login and avatar; removing the account
+deletes the folder. A document opened outside the app is first copied to the
+app's cache folder, under `opened/`.
 
 ## When something breaks
 
@@ -54,11 +115,19 @@ can be called from the interface's console:
 await window.__TAURI_INTERNALS__.invoke("gateway_raw", { account, method: "identity", params: {} })
 ```
 
-With a login saved, these check the real gateway without the app:
+**Usage** is not a gateway method. It is the website's `fetchSubscriptionAction`,
+whose id changes when muse.ai is redeployed. When the id in `usage.rs` stops
+working, the app reads the website's scripts to find the new one and keeps it in
+`~/.config/muse-client/usage-action`. That first lookup can take a while.
+
+With a login saved, these check the real services without the app:
 
 ```sh
 cd src-tauri
 export MUSE_LIVE_JAR=~/.config/muse-client/accounts/<account>/cookies.txt
 cargo test live_history -- --ignored --nocapture   # event shapes only
 cargo test live_send -- --ignored --nocapture      # sends one real message
+cargo test live_usage -- --ignored --nocapture
+# live_dictation also needs MUSE_LIVE_AUDIO: raw 16 kHz mono s16le speech
+cargo test live_dictation -- --ignored --nocapture
 ```

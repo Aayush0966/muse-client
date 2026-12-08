@@ -1,59 +1,9 @@
-import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
-import { Orb, Page, Switch } from "../components/bits";
+import { Page, Switch } from "../components/bits";
 import { useCommand } from "../hooks";
-import { hueFor, UPDATE_REPO } from "../storage";
-import { LightChat } from "./LightChat";
-import type { Account, Settings } from "../types";
-
-function AccountRow({
-  account,
-  hue,
-  only,
-  onRename,
-  onRemove,
-}: {
-  account: Account;
-  hue: string;
-  only: boolean;
-  onRename: (label: string) => void;
-  onRemove: () => void;
-}) {
-  const [name, setName] = useState(account.label);
-  const [sure, setSure] = useState(false);
-  const save = () => (name.trim() ? onRename(name.trim()) : setName(account.label));
-  return (
-    <article className="item">
-      <Orb name={account.label} hue={hue} />
-      <div className="item-text">
-        <input
-          className="field bare"
-          aria-label="Account name"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          onBlur={save}
-          onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-        />
-        {sure && <em>Removing signs this account out of the app.</em>}
-      </div>
-      {sure ? (
-        <>
-          <button className="button danger small" onClick={onRemove}>
-            Remove account
-          </button>
-          <button className="button quiet small" onClick={() => setSure(false)}>
-            Keep
-          </button>
-        </>
-      ) : (
-        <button className="button quiet small" disabled={only} onClick={() => setSure(true)}>
-          Remove
-        </button>
-      )}
-    </article>
-  );
-}
+import { Accounts } from "./Accounts";
+import type { Account, Settings, UpdateState } from "../types";
 
 function Option({ title, about, on, onChange }: { title: string; about: string; on: boolean; onChange: (on: boolean) => void }) {
   return (
@@ -103,61 +53,69 @@ function TabSharing() {
   );
 }
 
+/** Pull the latest version from GitHub, build it and install it. */
+function Updates() {
+  const [state] = useCommand<UpdateState>("update_state", {}, "update://changed");
+  const [error, setError] = useState("");
+  if (!state) return null;
+  const busy = state.phase === "checking" || state.phase === "building";
+  const call = (command: string, args?: Record<string, unknown>) => {
+    setError("");
+    void invoke(command, args).catch((e) => setError(String(e)));
+  };
+  return (
+    <article className="item">
+      <div className="item-text">
+        <strong>Updates</strong>
+        <span className="wrap">
+          {state.message || "Gets the latest version from GitHub, builds it on this computer and installs it."}
+        </span>
+        {state.phase !== "current" && state.changes.length > 0 && (
+          <ul className="changes">
+            {state.changes.map((change, i) => (
+              <li key={i}>{change}</li>
+            ))}
+          </ul>
+        )}
+        {busy && state.detail && <code className="build-line">{state.detail}</code>}
+        {error && <em className="error">{error}</em>}
+        <em>You have {state.version}</em>
+      </div>
+      {state.phase === "installed" ? (
+        <button className="button primary small" onClick={() => call("update_restart")}>
+          Restart now
+        </button>
+      ) : (
+        <button className="button small" disabled={busy} onClick={() => call("update_run", { confirmed: state.phase === "confirm" })}>
+          {busy ? "Updating…" : state.phase === "confirm" ? "Update anyway" : "Check for updates"}
+        </button>
+      )}
+    </article>
+  );
+}
+
 export function SettingsView({
   accounts,
+  museNameOf,
   onAdd,
   onRename,
   onRemove,
 }: {
   accounts: Account[];
+  museNameOf: (id: string) => string | null | undefined;
   onAdd: () => void;
   onRename: (id: string, label: string) => void;
   onRemove: (id: string) => void;
 }) {
   const [settings, refresh] = useCommand<Settings>("get_settings");
   const [bridge] = useCommand<string>("bridge_status");
-  const [update, setUpdate] = useState("");
+  const [reset, setReset] = useState("");
   const change = (patch: Partial<Settings>) =>
     settings && void invoke("set_settings", { settings: { ...settings, ...patch } }).then(refresh).catch(console.error);
 
-  async function checkUpdates() {
-    setUpdate("Checking…");
-    try {
-      const current = await getVersion();
-      const res = await fetch(`https://api.github.com/repos/${UPDATE_REPO}/releases/latest`);
-      const data = res.ok ? ((await res.json()) as { tag_name?: unknown }) : {};
-      const latest = String(data.tag_name ?? "").replace(/^v/, "");
-      if (!latest) setUpdate("No releases published yet.");
-      else if (latest === current) setUpdate(`You're on the latest version, ${current}.`);
-      else setUpdate(`Version ${latest} is out. You have ${current}.`);
-    } catch {
-      setUpdate("Couldn't check. Are you online?");
-    }
-  }
-
   return (
     <Page title="Settings" intro="Your accounts, and how Muse reaches you.">
-      <section className="group">
-        <h2>
-          Accounts
-          <button className="button quiet small" onClick={onAdd}>
-            Add account
-          </button>
-        </h2>
-        <div className="list">
-          {accounts.map((a) => (
-            <AccountRow
-              key={a.id}
-              account={a}
-              hue={hueFor(accounts, a.id)}
-              only={accounts.length <= 1}
-              onRename={(label) => onRename(a.id, label)}
-              onRemove={() => onRemove(a.id)}
-            />
-          ))}
-        </div>
-      </section>
-      <LightChat accounts={accounts} />
+      <Accounts accounts={accounts} museNameOf={museNameOf} onAdd={onAdd} onRename={onRename} onRemove={onRemove} />
       {settings && (
         <section className="group">
           <h2>
@@ -169,7 +127,7 @@ export function SettingsView({
           <div className="list">
             <Option
               title="When Muse needs your OK"
-              about="Permission questions in a chat, and tools set to Ask me."
+              about="Permission questions, from Muse or from a tool on this computer."
               on={settings.notify_approvals}
               onChange={(on) => change({ notify_approvals: on })}
             />
@@ -188,17 +146,55 @@ export function SettingsView({
           </div>
         </section>
       )}
+      {settings && (
+        <section className="group">
+          <h2>Muse in this app</h2>
+          <div className="list">
+            <Option
+              title="Let Muse use this app"
+              about="Muse can open sites in tabs here, read and click in them, and use tools. The chat shows each one."
+              on={settings.app_tools}
+              onChange={(on) => change({ app_tools: on })}
+            />
+            <article className="item">
+              <div className="item-text">
+                <strong>Tools you always allow</strong>
+                <span>{reset || "Basic checks like disk space run freely; other programs on this computer ask first. This forgets your “Always allow” answers."}</span>
+              </div>
+              <button
+                className="button small"
+                onClick={() =>
+                  void invoke("reset_permissions").then(
+                    () => setReset("Done. They will all ask again."),
+                    (e) => setReset(String(e)),
+                  )
+                }
+              >
+                Ask again
+              </button>
+            </article>
+          </div>
+        </section>
+      )}
       <TabSharing />
       <section className="group">
         <h2>Shortcuts</h2>
         <dl className="shortcuts">
-          <dt>Ctrl K</dt>
+          <dt>
+            <kbd>Ctrl K</kbd>
+          </dt>
           <dd>Go to anything</dd>
-          <dt>Ctrl 1 to 9</dt>
+          <dt>
+            <kbd>Ctrl 1 to 9</kbd>
+          </dt>
           <dd>Switch account</dd>
-          <dt>Ctrl Tab</dt>
+          <dt>
+            <kbd>Ctrl Tab</kbd>
+          </dt>
           <dd>New tab</dd>
-          <dt>Ctrl Shift M</dt>
+          <dt>
+            <kbd>Ctrl Shift M</kbd>
+          </dt>
           <dd>Show or hide Muse from anywhere</dd>
         </dl>
       </section>
@@ -211,15 +207,7 @@ export function SettingsView({
               <span>{bridge === "off" ? "Off. Start Muse with a bridge token to let agents drive it (BRIDGE.md)." : bridge}</span>
             </div>
           </article>
-          <article className="item">
-            <div className="item-text">
-              <strong>Updates</strong>
-              <span>{update || "Check GitHub for a newer release."}</span>
-            </div>
-            <button className="button small" onClick={() => void checkUpdates()}>
-              Check
-            </button>
-          </article>
+          <Updates />
         </div>
       </section>
     </Page>

@@ -1,12 +1,21 @@
-// The light chat: a message list and a box. The Rust side talks to Muse and
+// The chat: a message list and a box. The Rust side talks to Muse and
 // sends the whole state when something changes; only changed messages are
 // redrawn.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { el, markdown } from "./markdown";
+import "@fontsource-variable/figtree";
+import "@fontsource-variable/newsreader";
+import "@fontsource-variable/newsreader/wght-italic.css";
+import { hueFor, STORAGE_ACCOUNTS } from "../storage";
+import type { Account, Approval as LocalQuestion } from "../types";
+import { createAttachments, size, type Attachment } from "./attach";
+import { createChats } from "./chats";
+import { copyButton, el, markdown } from "./markdown";
+import { createMentions, type Mention } from "./mention";
+import { stepsView, type Step } from "./steps";
+import { extension, how, view as viewFile, type MuseFile } from "./viewer";
 import "./chat.css";
 
-type File = { path: string; kind: "image" | "audio" | "video" | "file"; name: string; bytes: number | null };
 type Card = { id: string | null; kind: string; title: string; subtitle: string | null; url: string | null; status: string | null };
 type Message = {
   seq: number;
@@ -17,43 +26,126 @@ type Message = {
   done: boolean;
   push: boolean;
   reply_to: string | null;
-  files: File[];
+  files: MuseFile[];
   choices: { options: string[]; selected: string | null }[];
   card: Card | null;
   voices: string[];
   html: string | null;
+  /** Skills and tools asked for with this message. */
+  uses: string[];
+  /** The app's instructions went with it. */
+  intro: boolean;
+  /** The app's answer to a tool request. */
+  tool_result: string | null;
 };
+type Source = { id: string; label: string };
 type Decision = { kind: string; label: string; scope: string | null };
 type Approval = { id: string; title: string; summary: string; details: [string, string][]; options: Decision[] };
 type View = {
   session: string | null;
   messages: Message[];
   approvals: Approval[];
-  connection: "connecting" | "online" | "offline";
+  connection: "connecting" | "online" | "offline" | "expired" | "signed_out";
   error: string | null;
   name: string | null;
+  avatar: string | null;
   working: boolean;
   more: boolean;
+  status?: { text: string; emoji: string | null } | null;
+  activity?: Step[];
+  local?: LocalQuestion[];
 };
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const scroller = $("scroll");
 const log = $("log");
 const box = $<HTMLTextAreaElement>("box");
-const chats = $<HTMLSelectElement>("chats");
 const quote = $("quote");
 
+// Only this webview's events and account (the module that names it would
+// triple the page).
+const { label } = (window as unknown as { __TAURI_INTERNALS__: { metadata: { currentWebview: { label: string } } } })
+  .__TAURI_INTERNALS__.metadata.currentWebview;
+
 let view: View | null = null;
+/** The name the user gave this account. */
+let account = "";
+/** The user's other accounts, to pass a reply on to. */
+let others: Account[] = [];
+const museName = () => view?.name || account || "Muse";
+
+/** Take this account's colour and name from the interface's account list. */
+function identify() {
+  let accounts: Account[] = [];
+  try {
+    accounts = JSON.parse(localStorage.getItem(STORAGE_ACCOUNTS) ?? "[]") as Account[];
+  } catch {
+    // Keep the neutral colour.
+  }
+  const id = label.replace(/^muse-/, "");
+  const mine = accounts.find((a) => a.id === id);
+  others = accounts.filter((a) => a.id !== id);
+  if (mine) {
+    account = mine.label;
+    document.documentElement.style.setProperty("--hue", hueFor(accounts, id));
+  }
+  name();
+}
+
+function name() {
+  const muse = museName();
+  $("muse").textContent = muse;
+  $("account").textContent = account && account.toLowerCase() !== muse.toLowerCase() ? account : "";
+  for (const mark of document.querySelectorAll<HTMLElement>(".mark")) {
+    if (portrait) {
+      const shown = mark.querySelector("img");
+      if (shown?.src !== portrait) {
+        const img = el("img");
+        img.alt = "";
+        img.src = portrait;
+        mark.replaceChildren(img);
+      }
+    } else mark.textContent = muse.charAt(0).toUpperCase();
+  }
+  box.placeholder = `Message ${muse}`;
+  box.setAttribute("aria-label", `Message ${muse}`);
+}
+/** The Muse's picture, once fetched. */
+let portrait: string | null = null;
+let portraitOf: string | null = null;
+
+function fetchPortrait(revision: string | null) {
+  if (revision === portraitOf) return;
+  portraitOf = revision;
+  const use = (next: string | null) => {
+    if (portrait) URL.revokeObjectURL(portrait);
+    portrait = next;
+    name();
+  };
+  if (revision === null) return use(null);
+  invoke<ArrayBuffer>("muse_avatar").then(
+    (bytes) => use(URL.createObjectURL(new Blob([bytes]))),
+    () => (portraitOf = null),
+  );
+}
+
 let replyTo: Message | null = null;
 /** Sent but not yet in the history. */
-let pending: { text: string; after: number }[] = [];
+type Pending = { text: string; after: number; files: Attachment[]; uses: string[] };
+let pending: Pending[] = [];
 const drawn = new Map<number, { key: string; node: HTMLElement }>();
 const files = new Map<string, Promise<string>>();
 /** Reading the newest messages, so stay there as pictures arrive. */
 let stuck = true;
-scroller.addEventListener("scroll", () => {
-  stuck = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-});
+scroller.addEventListener(
+  "scroll",
+  () => {
+    const below = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    stuck = below < 80;
+    $("jump").hidden = below < 500;
+  },
+  { passive: true },
+);
 
 function problem(text: unknown) {
   const node = $("problem");
@@ -62,17 +154,35 @@ function problem(text: unknown) {
 }
 
 const open = (url: string) => {
-  const command = url.startsWith("sandbox://") ? invoke("chat_save", { path: url }) : invoke("chat_open", { url });
-  command.catch(problem);
+  if (!url.startsWith("sandbox://")) return void invoke("chat_open", { url }).catch(problem);
+  const name = decodeURIComponent(url.split(/[?#]/)[0].split("/").pop() || "file");
+  const file: MuseFile = { path: url, kind: "file", name, bytes: null };
+  if (how(file) === null) return void invoke("chat_save", { path: url }).catch(problem);
+  void viewFile(file, problem);
 };
 
-async function send(text: string, inReplyTo: string | null): Promise<boolean> {
-  const entry = { text, after: view?.messages[view.messages.length - 1]?.seq ?? 0 };
+async function send(
+  text: string,
+  inReplyTo: string | null,
+  attached: Attachment[] = [],
+  mentions: Mention[] = [],
+): Promise<boolean> {
+  const entry: Pending = {
+    text,
+    after: view?.messages[view.messages.length - 1]?.seq ?? 0,
+    files: attached,
+    uses: mentions.map((m) => m.title),
+  };
   pending.push(entry);
   problem(null);
   render(true);
   try {
-    await invoke("send_message", { message: text, inReplyTo });
+    await invoke("send_message", {
+      message: text,
+      inReplyTo,
+      files: attached.map(({ name, mime, data }) => ({ name, mime, data })),
+      mentions,
+    });
     return true;
   } catch (e) {
     pending = pending.filter((p) => p !== entry);
@@ -105,19 +215,16 @@ const nearby = new IntersectionObserver(
       const img = entry.target as HTMLImageElement;
       load(img.dataset.path!).then(
         (url) => (img.src = url),
-        (e) => img.replaceWith(el("span", "faint", `Could not show ${img.alt}: ${e}`)),
+        (e) => img.replaceWith(el("span", "missing", `Could not show ${img.alt}: ${e}`)),
       );
     }
   },
   { root: scroller, rootMargin: "300px" },
 );
 
-const size = (n: number | null) =>
-  n === null ? "" : n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`;
-
-function fileView(file: File): HTMLElement {
+function fileView(file: MuseFile): HTMLElement {
   const wrap = el("figure", file.kind);
-  const save = el("button", "quiet", "Save");
+  const save = el("button", "", "Save");
   save.type = "button";
   save.addEventListener("click", () => {
     save.textContent = "Saving…";
@@ -130,13 +237,28 @@ function fileView(file: File): HTMLElement {
     );
   });
   const caption = el("figcaption");
-  caption.append(el("span", "name", file.name), el("span", "faint", size(file.bytes)), save);
+  if (file.kind === "file") {
+    caption.append(el("span", "ext", extension(file.name).slice(0, 4).toUpperCase() || "FILE"));
+  }
+  const label = el("span", "name", file.name);
+  caption.append(label, el("span", "faint", size(file.bytes)));
+  if (how(file) !== null) {
+    const look = el("button", "look", "View");
+    look.type = "button";
+    look.setAttribute("aria-label", `View ${file.name}`);
+    look.addEventListener("click", (event) => {
+      if (event.isTrusted) void viewFile(file, problem);
+    });
+    caption.append(look);
+  }
+  caption.append(save);
   if (file.kind === "image") {
     const img = el("img");
     img.alt = file.name;
     img.addEventListener("load", () => {
       if (stuck) scroller.scrollTop = scroller.scrollHeight;
     });
+    img.addEventListener("click", () => void viewFile(file, problem));
     img.dataset.path = file.path;
     nearby.observe(img);
     wrap.append(img);
@@ -172,8 +294,12 @@ function cardView(card: Card): HTMLElement {
   const head = el("span", "card-title", card.title);
   node.append(head);
   if (card.subtitle) node.append(el("span", "card-sub", card.subtitle));
-  const meta = [card.status, card.url && host(card.url)].filter(Boolean).join(" · ");
-  if (meta) node.append(el("span", "faint", meta));
+  const facts = [card.status, card.url && host(card.url)].filter((f): f is string => !!f);
+  if (facts.length) {
+    const meta = el("span", "card-meta");
+    meta.append(...facts.map((f) => el("span", "", f)));
+    node.append(meta);
+  }
   if (card.url) {
     (node as HTMLButtonElement).type = "button";
     node.title = card.url;
@@ -199,10 +325,10 @@ function choiceView(message: Message, options: string[], picked: string | null, 
 
 function draw(message: Message, answer: string | null, byId: Map<string, Message>): HTMLElement {
   const node = el("article", `${message.role}${message.done ? "" : " draft"}`);
-  node.title = message.at_ms ? new Date(message.at_ms).toLocaleString() : "";
   const quoted = message.reply_to ? byId.get(message.reply_to) : undefined;
   if (quoted?.text) node.append(el("blockquote", "quoted", quoted.text.slice(0, 160)));
-  if (message.push) node.append(el("span", "faint", "Sent on its own"));
+  if (message.push) node.append(el("span", "note", `${museName()} wrote first`));
+  if (message.uses?.length) node.append(usesView(message.uses));
   if (message.text) {
     const body = el("div", "body");
     if (message.role === "assistant") body.append(markdown(message.text, open));
@@ -233,8 +359,18 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
     const picked = choice.selected ?? (answer && choice.options.includes(answer) ? answer : null);
     node.append(choiceView(message, choice.options, picked, picked !== null || answer !== null));
   }
+  if (message.intro) {
+    const note = el("span", "note", "Sent with this app's instructions");
+    note.title = `${museName()} was told how to open sites and use tools here. It also shows on muse.ai.`;
+    node.append(note);
+  }
+  const meta = el("div", "meta");
+  if (message.at_ms) {
+    meta.append(el("time", "", new Date(message.at_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })));
+  }
+  if (message.text) meta.append(copyButton(message.text));
   if (message.role === "assistant" && message.id && message.text) {
-    const reply = el("button", "quiet reply", "Reply");
+    const reply = el("button", "", "Reply");
     reply.type = "button";
     reply.addEventListener("click", () => {
       replyTo = message;
@@ -242,57 +378,179 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
       quote.hidden = false;
       box.focus();
     });
-    node.append(reply);
+    meta.append(reply);
   }
+  if (message.role === "assistant" && message.text) {
+    for (const other of others) {
+      const pass = el("button", "", `Send to ${other.label}`);
+      pass.type = "button";
+      pass.title = `Put this in ${other.label}'s message box`;
+      pass.addEventListener("click", (event) => {
+        if (!event.isTrusted) return;
+        const quoted = `From my other Muse, ${museName()}:\n\n${message.text.slice(0, 8000)}\n\n`;
+        invoke("chat_forward", { to: other.id, message: quoted }).catch(problem);
+      });
+      meta.append(pass);
+    }
+  }
+  node.append(meta);
   return node;
+}
+
+function usesView(titles: string[]): HTMLElement {
+  const row = el("div", "used");
+  row.append(...titles.map((title) => el("span", "", title)));
+  return row;
 }
 
 const day = (ms: number) => new Date(ms).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
 
-function drawLog(messages: Message[]) {
+/** Runs of tool steps, kept so what is unfolded stays so. */
+const stepNodes = new Map<string, { key: string; node: HTMLElement }>();
+const dayNodes = new Map<string, HTMLElement>();
+const unfolded = new Set<string>();
+
+/** Put `nodes` in the log, moving only what moved, so players keep playing. */
+function place(nodes: Node[]) {
+  nodes.forEach((node, i) => {
+    if (log.childNodes[i] !== node) log.insertBefore(node, log.childNodes[i] ?? null);
+  });
+  while (log.childNodes.length > nodes.length) log.lastChild!.remove();
+}
+
+function drawLog(messages: Message[], steps: Step[], more: boolean) {
   // A browser task is re-sent as it progresses; only the latest card stays.
   const latest = new Map<string, number>();
   for (const m of messages) if (m.card?.id) latest.set(m.card.id, m.seq);
-  const shown = messages.filter((m) => !m.card?.id || latest.get(m.card.id) === m.seq);
+  const ran = steps.filter((s) => s.source === "app").map((s) => s.at_ms);
+  const shown = messages.filter((m) => {
+    if (m.card?.id && latest.get(m.card.id) !== m.seq) return false;
+    // The steps already say what was done; keep the answer only without them.
+    if (m.tool_result !== null) return !ran.some((at) => at <= m.at_ms && m.at_ms - at < 5 * 60_000);
+    // A reply that was only a tool request has nothing to read.
+    return m.role === "user" || !!(m.text || m.files.length || m.card || m.html !== null || m.choices.length || m.voices.length);
+  });
   const byId = new Map(shown.filter((m) => m.id).map((m) => [m.id, m]));
   // What the user said next answers a message's option buttons.
   const answers = new Map<number, string>();
   let next: string | null = null;
   for (let i = shown.length - 1; i >= 0; i--) {
     if (next !== null) answers.set(shown[i].seq, next);
-    if (shown[i].role === "user") next = shown[i].text.trim();
+    if (shown[i].role === "user" && shown[i].tool_result === null) next = shown[i].text.trim();
   }
+  // Steps from before what is loaded wait for their messages.
+  const from = more ? (messages[0]?.at_ms ?? 0) : 0;
+  const queue = steps.filter((s) => s.at_ms >= from).sort((a, b) => a.at_ms - b.at_ms);
   const nodes: Node[] = [];
+  const groups = new Set<string>();
   let previous = "";
+  let speaker = "";
+  const date = (ms: number) => {
+    const text = ms ? day(ms) : previous;
+    if (text === previous) return;
+    let node = dayNodes.get(text);
+    if (!node) dayNodes.set(text, (node = el("h4", "day", text)));
+    nodes.push(node);
+    previous = text;
+    speaker = "";
+  };
+  const stepsBefore = (ms: number) => {
+    const run: Step[] = [];
+    while (queue.length && queue[0].at_ms <= ms) run.push(queue.shift()!);
+    if (!run.length) return;
+    date(run[0].at_ms);
+    const id = run[0].id;
+    const key = JSON.stringify(run);
+    let entry = stepNodes.get(id);
+    if (entry?.key !== key) stepNodes.set(id, (entry = { key, node: stepsView(run, unfolded) }));
+    groups.add(id);
+    nodes.push(entry.node);
+    speaker = "";
+  };
   for (const message of shown) {
-    const label = message.at_ms ? day(message.at_ms) : previous;
-    if (label !== previous) nodes.push(el("h4", "day", label));
-    previous = label;
-    const answer = answers.get(message.seq) ?? (pending[0]?.text ?? null);
+    if (message.at_ms) stepsBefore(message.at_ms - 1);
+    date(message.at_ms);
+    const answer = answers.get(message.seq) ?? (pending[0]?.text || null);
     const key = JSON.stringify([message, answer]);
     let entry = drawn.get(message.seq);
     if (entry?.key !== key) {
-      entry = { key, node: draw(message, answer, byId) };
+      const node = message.tool_result === null ? draw(message, answer, byId) : resultView(message.tool_result);
+      entry = { key, node };
       drawn.set(message.seq, entry);
     }
+    entry.node.dataset.id = message.id;
+    entry.node.classList.toggle("follow", message.role === speaker);
+    speaker = message.role;
     nodes.push(entry.node);
   }
+  stepsBefore(Infinity);
   for (const entry of pending) {
-    const node = el("article", "user sending");
-    node.append(el("div", "body", entry.text));
+    let node = pendingNodes.get(entry);
+    if (!node) pendingNodes.set(entry, (node = sendingView(entry)));
     nodes.push(node);
   }
-  log.replaceChildren(...nodes);
+  place(nodes);
   const present = new Set(shown.map((m) => m.seq));
   for (const seq of drawn.keys()) if (!present.has(seq)) drawn.delete(seq);
+  for (const id of stepNodes.keys()) if (!groups.has(id)) stepNodes.delete(id);
 }
 
-function drawApprovals(approvals: Approval[]) {
+function resultView(result: string): HTMLElement {
+  const node = el("article", "assistant result");
+  const details = el("details");
+  details.append(el("summary", "", "The app sent a tool result to Muse"), el("pre", "", result));
+  node.append(details);
+  return node;
+}
+
+const pendingNodes = new WeakMap<Pending, HTMLElement>();
+
+function sendingView(entry: Pending): HTMLElement {
+  const node = el("article", "user sending");
+  if (entry.uses.length) node.append(usesView(entry.uses));
+  if (entry.text) node.append(el("div", "body", entry.text));
+  for (const file of entry.files) {
+    if (file.preview) {
+      const img = el("img", "going");
+      img.src = file.preview;
+      img.alt = file.name;
+      node.append(img);
+    } else node.append(el("span", "note", `${file.name} · ${size(file.size)}`));
+  }
+  node.append(el("span", "note", entry.files.length ? "Uploading…" : "Sending…"));
+  return node;
+}
+
+/** A tool on this computer wants a yes or no. */
+function questionView(question: LocalQuestion): HTMLElement {
+  const node = el("section", "approval");
+  node.append(el("strong", "", `${museName()} wants to run: ${question.title}`), el("pre", "", question.detail));
+  const row = el("div", "choices");
+  const answer = (label: string, allow: boolean, always: boolean) => {
+    const button = el("button", `chip${allow && !always ? " allow" : ""}`, label);
+    button.type = "button";
+    button.addEventListener("click", (event) => {
+      // Only a real click: a script driving this page cannot approve.
+      if (!event.isTrusted) return;
+      row.querySelectorAll("button").forEach((b) => (b.disabled = true));
+      invoke("chat_local_decide", { request: question.id, allow, always }).catch(problem);
+    });
+    row.append(button);
+  };
+  answer("Allow once", true, false);
+  if (question.always) answer("Always allow", true, true);
+  answer("Don't allow", false, false);
+  node.append(row);
+  return node;
+}
+
+function drawApprovals(approvals: Approval[], questions: LocalQuestion[]) {
   const holder = $("approvals");
-  const key = JSON.stringify(approvals);
+  const key = JSON.stringify([approvals, questions]);
   if (holder.dataset.key === key) return;
   holder.dataset.key = key;
   holder.replaceChildren(
+    ...questions.map(questionView),
     ...approvals.map((approval) => {
       const node = el("section", "approval");
       node.append(el("strong", "", approval.title));
@@ -322,54 +580,169 @@ function drawApprovals(approvals: Approval[]) {
   );
 }
 
+/** Logins already on this computer. */
+let sources: Source[] = [];
+
+/** The sign-in screen stands in for the whole conversation. */
+function drawSignIn(out: boolean, expired: boolean) {
+  $("signin").hidden = !out;
+  document.body.classList.toggle("signed-out", out);
+  if (!out) return;
+  const who = account || "this account";
+  $("signin").querySelector("h2")!.textContent = expired ? "Sign in again" : "Sign in to Muse";
+  $("signin").querySelector("p")!.textContent = expired
+    ? `The login for ${who} stopped working.`
+    : `Each account has its own Muse. Sign ${who} in to start chatting.`;
+  const holder = $("signin-sources");
+  const key = JSON.stringify(sources);
+  if (holder.dataset.key === key) return;
+  holder.dataset.key = key;
+  holder.replaceChildren(
+    ...sources.map((source) => {
+      const button = el("button", "", `Use ${source.label.replace(/^Login/, "the login")}`);
+      button.type = "button";
+      button.addEventListener("click", (event) => {
+        if (!event.isTrusted) return;
+        signInStatus("Checking that login…");
+        invoke("chat_sign_in", { source: source.id }).catch((e) => signInStatus(String(e), true));
+      });
+      return button;
+    }),
+  );
+}
+
+function signInStatus(text: string, bad = false) {
+  const node = $("signin-status");
+  node.textContent = text;
+  node.className = bad ? "bad" : "";
+  node.hidden = !text;
+}
+
+$("signin-web").addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  signInStatus("Finish signing in, in the window that opened.");
+  invoke("chat_sign_in_web").catch((e) => signInStatus(String(e), true));
+});
+
 function render(toEnd = false) {
   if (!view) return;
   const atEnd = toEnd || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   const fromBottom = scroller.scrollHeight - scroller.scrollTop;
   pending = pending.filter(
-    (p) => !view!.messages.some((m) => m.role === "user" && m.seq > p.after && m.text.trim() === p.text),
+    (p) =>
+      !view!.messages.some(
+        (m) =>
+          m.role === "user" &&
+          m.tool_result === null &&
+          m.seq > p.after &&
+          (m.text.trim() === p.text || (p.files.length > 0 && m.files.length > 0)),
+      ),
   );
-  drawLog(view.messages);
-  drawApprovals(view.approvals);
+  drawLog(view.messages, view.activity ?? [], view.more);
+  drawApprovals(view.approvals, view.local ?? []);
   $("older").hidden = !view.more;
+  name();
+  const muse = museName();
+  $("thread").classList.toggle("busy", view.working);
   $("working").hidden = !view.working;
-  const name = view.name ?? "Muse";
-  box.placeholder = `Message ${name}`;
+  const running = view.activity?.find((s) => s.state === "running");
+  const doing = view.local?.length
+    ? `${muse} is waiting for your answer`
+    : view.status
+      ? [view.status.emoji, view.status.text].filter(Boolean).join(" ")
+      : running
+        ? `${muse} is using ${running.title}…`
+        : `${muse} is working…`;
+  // Only when it changes, or a screen reader would repeat it.
+  if ($("doing").textContent !== doing) $("doing").textContent = doing;
+  const out = view.connection === "signed_out" || view.connection === "expired";
   const empty = $("empty");
-  empty.hidden = view.messages.length > 0 || pending.length > 0;
-  empty.textContent = view.connection === "online" ? `Say hello to ${name}.` : "";
+  empty.hidden = out || view.messages.length > 0 || pending.length > 0;
+  $("starters").hidden = view.connection !== "online";
+  const [title, about] =
+    view.connection === "online"
+      ? [`Say hello to ${muse}`, "This is the start of your conversation."]
+      : view.connection === "offline"
+        ? [`Can't reach ${muse}`, "Check your connection. It will try again on its own."]
+        : [`Connecting to ${muse}…`, "Fetching your conversation."];
+  empty.querySelector("h2")!.textContent = title;
+  empty.querySelector("p")!.textContent = about;
+  drawSignIn(out, view.connection === "expired");
   const state = $("state");
-  state.textContent = view.connection === "online" ? "" : view.connection === "offline" ? "Offline" : "Connecting…";
+  state.textContent = view.connection === "offline" ? "Offline" : view.connection === "connecting" ? "Connecting…" : "";
   state.title = view.error ?? "";
   if (view.connection === "offline" && view.error) problem(view.error);
   else if ($("problem").textContent === lastError) problem(null);
   lastError = view.error;
   scroller.scrollTop = atEnd ? scroller.scrollHeight : scroller.scrollHeight - fromBottom;
+  seek();
+}
+/** A search result to scroll to once its chat is loaded. */
+let wanted: { session: string | null; id: string; tries: number } | null = null;
+
+function seek() {
+  if (!wanted || view?.session !== wanted.session || !view.messages.length) return;
+  const node = log.querySelector<HTMLElement>(`[data-id="${CSS.escape(wanted.id)}"]`);
+  if (node) {
+    wanted = null;
+    node.scrollIntoView({ block: "center" });
+    node.classList.add("found");
+    setTimeout(() => node.classList.remove("found"), 2400);
+  } else if (view.more && wanted.tries++ < 3) {
+    void invoke("get_history").catch(problem);
+  } else if (!view.more || wanted.tries > 3) {
+    wanted = null;
+    problem("That message is too old to show here. It is on muse.ai.");
+  }
+}
+
+const chats = createChats(
+  () => view?.session ?? null,
+  (session, id) => {
+    wanted = id ? { session, id, tries: 0 } : null;
+    if (session === (view?.session ?? null)) seek();
+    else void invoke("chat_switch", { session }).catch(problem);
+  },
+  problem,
+);
+
+/** What is typed is kept per chat, even across restarts. */
+const draftKey = (session: string | null) => `muse-client.draft.${label}.${session ?? "main"}`;
+function keepDraft() {
+  const key = draftKey(view?.session ?? null);
+  if (box.value) localStorage.setItem(key, box.value);
+  else localStorage.removeItem(key);
 }
 let lastError: string | null = null;
 
 function show(next: View) {
   const switched = view !== null && view.session !== next.session;
+  const opened = view === null || switched;
   if (switched) {
     pending = [];
     drawn.clear();
+    stepNodes.clear();
     for (const url of files.values()) url.then(URL.revokeObjectURL, () => {});
     files.clear();
   }
   const first = !view?.messages.length;
+  const expired = next.connection === "expired" && view !== null && view.connection !== "expired";
   view = next;
+  if (opened) {
+    box.value = localStorage.getItem(draftKey(next.session)) ?? "";
+    grow();
+    chats.show();
+  }
+  fetchPortrait(next.avatar);
+  // The logins to offer come with a fresh subscription.
+  if (expired) void join().catch(problem);
   render(first || switched);
 }
 
-async function loadChats() {
-  const sessions = await invoke<{ id: string; title: string | null; unread: number | null }[]>("chat_sessions");
-  const current = view?.session ?? "";
-  chats.replaceChildren(new Option("Main chat", ""), ...sessions.map((s) => new Option(s.title || "Untitled chat", s.id)));
-  chats.value = current;
-}
-
 async function join() {
-  const { view: current, draft } = await invoke<{ view: View; draft: string | null }>("subscribe");
+  const reply = await invoke<{ view: View; draft: string | null; sources: Source[] }>("subscribe");
+  const { view: current, draft } = reply;
+  sources = reply.sources;
   show(current);
   if (draft !== null) {
     box.value = draft;
@@ -378,47 +751,173 @@ async function join() {
   }
 }
 
+const attachments = createAttachments($("attachments"), () => grow(), problem);
+const mentions = createMentions(box, $("mentions"), $("uses"), $<HTMLButtonElement>("use"), () => grow(), problem);
+const picker = $<HTMLInputElement>("picker");
+$("attach").addEventListener("click", () => picker.click());
+picker.addEventListener("change", () => {
+  void attachments.add([...(picker.files ?? [])]);
+  picker.value = "";
+  box.focus();
+});
+
 function grow() {
+  $<HTMLButtonElement>("send").disabled =
+    !attachments?.ready || (!box.value.trim() && !attachments.count && !mentions?.count);
   box.style.height = "auto";
   box.style.height = `${Math.min(box.scrollHeight, 180)}px`;
 }
 
-document.querySelector("form")!.addEventListener("submit", (event) => {
+/** The text that was in the box when dictation began; null when not dictating. */
+let dictating: { before: string; stopping: boolean } | null = null;
+const mic = $<HTMLButtonElement>("mic");
+
+function micState() {
+  const live = dictating !== null && !dictating.stopping;
+  mic.setAttribute("aria-pressed", String(live));
+  mic.setAttribute("aria-label", live ? "Stop dictation" : "Dictate a message");
+  mic.disabled = dictating?.stopping ?? false;
+  box.placeholder = live ? "Listening…" : `Message ${museName()}`;
+}
+
+function stopDictation(keep = true) {
+  if (!dictating) return;
+  if (keep) dictating.stopping = true;
+  else {
+    box.value = dictating.before;
+    dictating = null;
+    grow();
+  }
+  micState();
+  void invoke("dictate_stop").catch(problem);
+}
+
+mic.addEventListener("click", (event) => {
+  // Only a real click opens the microphone.
+  if (!event.isTrusted) return;
+  if (dictating) return stopDictation();
+  problem(null);
+  dictating = { before: box.value, stopping: false };
+  micState();
+  box.focus();
+  invoke("dictate_start").catch((e) => {
+    dictating = null;
+    micState();
+    problem(e);
+  });
+});
+
+function heard({ text, done, error }: { text: string; done: boolean; error: string | null }) {
+  if (!dictating) return;
+  const gap = dictating.before && !/\s$/.test(dictating.before) && text ? " " : "";
+  box.value = dictating.before + gap + text;
+  if (done) dictating = null;
+  if (error) problem(error);
+  micState();
+  grow();
+  box.scrollTop = box.scrollHeight;
+}
+
+box.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") stopDictation(false);
+});
+
+const composer = $<HTMLFormElement>("composer");
+composer.addEventListener("submit", (event) => {
   event.preventDefault();
+  if (dictating) {
+    // What is on screen is what gets sent.
+    stopDictation();
+    dictating = null;
+    micState();
+  }
   const text = box.value.trim();
-  if (!text) return;
+  if (!attachments.ready || (!text && !attachments.count && !mentions.count)) return;
   const target = replyTo?.id ?? null;
+  const files = attachments.take();
+  const uses = mentions.take();
   box.value = "";
+  keepDraft();
   grow();
   replyTo = null;
   quote.hidden = true;
-  void send(text, target).then((sent) => {
-    if (!sent && !box.value) {
-      box.value = text;
-      grow();
+  void send(text, target, files, uses).then((sent) => {
+    if (sent) {
+      for (const file of files) if (file.preview) URL.revokeObjectURL(file.preview);
+      return;
     }
+    // Give back what did not go.
+    if (!box.value) box.value = text;
+    attachments.put(files);
+    mentions.put(uses);
+    grow();
   });
 });
-box.addEventListener("input", grow);
+box.addEventListener("input", () => {
+  keepDraft();
+  grow();
+});
 box.addEventListener("keydown", (event) => {
+  if (mentions.key(event)) return keepDraft();
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
-    document.querySelector("form")!.requestSubmit();
+    composer.requestSubmit();
   }
 });
+$("stop").addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  const stop = event.currentTarget as HTMLButtonElement;
+  stop.disabled = true;
+  invoke("chat_stop")
+    .catch(problem)
+    .finally(() => (stop.disabled = false));
+});
+
+const STARTERS = [
+  "What can you do through this app?",
+  "Open news.ycombinator.com here and summarise the front page.",
+  "Give me a short status: what you are working on and what you need from me.",
+];
+$("starters").replaceChildren(
+  ...STARTERS.map((text) => {
+    const button = el("button", "chip", text);
+    button.type = "button";
+    button.addEventListener("click", () => {
+      box.value = text;
+      keepDraft();
+      grow();
+      box.focus();
+    });
+    return button;
+  }),
+);
 quote.querySelector("button")!.addEventListener("click", () => {
   replyTo = null;
   quote.hidden = true;
 });
 $("older").addEventListener("click", () => void invoke("get_history").catch(problem));
-chats.addEventListener("focus", () => void loadChats().catch(problem));
-chats.addEventListener("change", () => void invoke("chat_switch", { session: chats.value || null }).catch(problem));
 
-// Only this webview's events (the module that names it would triple the page).
-const { label } = (window as unknown as { __TAURI_INTERNALS__: { metadata: { currentWebview: { label: string } } } })
-  .__TAURI_INTERNALS__.metadata.currentWebview;
+$("jump").addEventListener("click", () => {
+  scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+});
+window.addEventListener("storage", identify);
+identify();
 const target = { kind: "Webview" as const, label };
 void listen<View>("chat://state", (event) => show(event.payload), { target });
 void listen("chat://compose", () => void join().catch(problem), { target });
-join().then(() => loadChats(), problem).catch(problem);
+void listen<Parameters<typeof heard>[0]>("dictation://text", (event) => heard(event.payload), { target });
+// A sign-in finished (nothing) or was refused (why).
+void listen<string | null>(
+  "chat://signin",
+  (event) => {
+    if (event.payload) return signInStatus(event.payload, true);
+    signInStatus("");
+    view = null;
+    drawn.clear();
+    stepNodes.clear();
+    void join().then(chats.load).catch(problem);
+  },
+  { target },
+);
+join().then(() => chats.load(), problem).catch(problem);
 box.focus();

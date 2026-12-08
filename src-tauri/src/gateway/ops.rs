@@ -3,6 +3,7 @@ use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::chat::{self, Approval, Message};
@@ -23,27 +24,191 @@ pub async fn history(gateway: &Gateway, session: Option<&str>, limit: u32) -> Re
     Ok((chat::messages(&reply), chat::newest_seq(&reply)))
 }
 
+/// A file the user attached, as the page read it.
+#[derive(Deserialize, Clone)]
+pub struct Upload {
+    pub name: String,
+    pub mime: String,
+    /// Base64, without a data: prefix.
+    pub data: String,
+}
+
+pub const MOST_FILES: usize = 10;
+/// The largest file that can be attached.
+const MOST_FILE: usize = 50 * 1024 * 1024;
+/// Files travel inside the message up to this much together; the rest are
+/// written to the Muse computer first and only named in the message.
+const INLINE_TOTAL: usize = 10 * 1024 * 1024;
+const INLINE_FILE: usize = 8 * 1024 * 1024;
+/// 512 KiB per write, as the website does it, in base64 characters.
+const WRITE_CHUNK: usize = 699_052;
+
+fn decoded_len(data: &str) -> usize {
+    data.len() / 4 * 3 - data.bytes().rev().take_while(|b| *b == b'=').count().min(2)
+}
+
+fn check(upload: &Upload) -> Result<()> {
+    let bad = |why: String| Error::failed("attach", why);
+    let alphabet = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
+    if upload.data.is_empty() || upload.data.len() % 4 != 0 || !upload.data.bytes().all(alphabet) {
+        return Err(bad(format!("{} could not be read", upload.name)));
+    }
+    if decoded_len(&upload.data) > MOST_FILE {
+        return Err(bad(format!("{} is larger than 50 MB", upload.name)));
+    }
+    Ok(())
+}
+
+fn mime_of(upload: &Upload) -> &str {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/+-.".contains(c);
+    let mime = upload.mime.as_str();
+    if mime.contains('/') && mime.len() < 100 && mime.chars().all(plain) { mime } else { "application/octet-stream" }
+}
+
+/// Where a large attachment goes on the Muse computer.
+fn upload_path(name: &str, unique: &str) -> String {
+    let clean: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
+    let clean = clean.trim_start_matches('.');
+    let count = clean.chars().count();
+    let clean: String = clean.chars().skip(count.saturating_sub(80)).collect();
+    let (stem, extension) = match clean.rfind('.') {
+        Some(dot) if dot > 0 => clean.split_at(dot),
+        _ => (clean.as_str(), ""),
+    };
+    let stem = if stem.is_empty() { "file" } else { stem };
+    format!("workspace/user/files/{stem}_{unique}{extension}")
+}
+
+async fn write_large(gateway: &Gateway, path: &str, data: &str) -> Result<()> {
+    for (i, chunk) in data.as_bytes().chunks(WRITE_CHUNK / 4 * 4).enumerate() {
+        // Only ASCII (checked), so any split is on a character.
+        let text = std::str::from_utf8(chunk).map_err(|e| Error::failed("fs.write", e))?;
+        let params = json!({"path": path, "data_base64": text, "overwrite": i == 0, "append": i != 0, "create_parent": i == 0});
+        gateway.call_within("fs.write", params, Duration::from_secs(120)).await?;
+    }
+    Ok(())
+}
+
+/// The message as the server takes it: attachments first, then the text.
+pub async fn items(gateway: &Gateway, text: &str, uploads: &[Upload]) -> Result<Vec<Value>> {
+    if uploads.len() > MOST_FILES {
+        return Err(Error::failed("attach", format!("at most {MOST_FILES} files at once")));
+    }
+    uploads.iter().try_for_each(check)?;
+    let mut items = Vec::new();
+    let mut inline = 0;
+    for upload in uploads {
+        let mime = mime_of(upload);
+        let size = decoded_len(&upload.data);
+        if size <= INLINE_FILE && inline + size <= INLINE_TOTAL {
+            inline += size;
+            let kind = if mime.starts_with("image/") { "image" } else { "file" };
+            items.push(json!({"type": kind, "mime_type": mime, "data_base64": upload.data, "filename": upload.name}));
+        } else {
+            let path = upload_path(&upload.name, &super::conn::request_id()[..8]);
+            write_large(gateway, &path, &upload.data).await?;
+            items.push(json!({"type": "file_ref", "mime_type": mime, "path": path, "filename": upload.name}));
+        }
+    }
+    if !text.is_empty() {
+        items.push(json!({"type": "text", "text": text}));
+    }
+    if items.is_empty() {
+        return Err(Error::failed("chat.stream", "nothing to send"));
+    }
+    Ok(items)
+}
+
 /// Send a message. Returns the sequence number that was newest before it, so
 /// only later events count as the answer; without that it does not send.
 pub async fn send(
     gateway: &Gateway,
     node_id: &str,
     session: Option<&str>,
-    text: &str,
+    items: Vec<Value>,
     in_reply_to: Option<&str>,
 ) -> Result<i64> {
     let (_, baseline) = history(gateway, session, 1).await?;
-    let mut body = json!({"items": [{"type": "text", "text": text}], "node_id": node_id, "capabilities": {}});
+    // A large body takes longer to arrive.
+    let wait = if items.iter().any(|i| i["data_base64"].is_string()) { 180 } else { 60 };
+    let mut body = json!({"items": items, "node_id": node_id, "capabilities": {}});
     if let Some(target) = in_reply_to {
         body["in_reply_to"] = json!(target);
     }
     // The reply stream only echoes the send and ends: wait for it to be
     // accepted, then drop it.
     let mut call = gateway.open("chat.stream", &scope(body, session))?;
-    tokio::time::timeout(Duration::from_secs(60), call.record())
+    tokio::time::timeout(Duration::from_secs(wait), call.record())
         .await
         .map_err(|_| Error::new("chat.stream", Kind::Timeout, "the message was not acknowledged"))??;
     Ok(baseline)
+}
+
+/// Stop what Muse is doing in this chat.
+pub async fn cancel(gateway: &Gateway, session: Option<&str>) -> Result<()> {
+    gateway.call("chat.cancel", scope(json!({}), session)).await?;
+    Ok(())
+}
+
+/// Start a side chat; returns its id.
+pub async fn new_session(gateway: &Gateway) -> Result<String> {
+    let params = json!({"method": "/api/session/start", "params": {"origin": "fresh", "lifecycle": "persistent"}});
+    let reply = gateway.call("session.start", params).await?;
+    reply["session_id"]
+        .as_str()
+        .or_else(|| reply["id"].as_str())
+        .map(String::from)
+        .ok_or_else(|| Error::failed("session.start", "no session id in the answer"))
+}
+
+pub async fn rename_session(gateway: &Gateway, session: &str, title: &str) -> Result<()> {
+    gateway.call("session.rename", json!({"session_id": session, "title": title})).await?;
+    Ok(())
+}
+
+pub async fn delete_session(gateway: &Gateway, session: &str) -> Result<()> {
+    gateway.call("session.delete", json!({"method": "/api/session/delete", "session_id": session})).await?;
+    Ok(())
+}
+
+/// Past messages matching `query`, newest first, in every chat.
+pub async fn search(gateway: &Gateway, query: &str) -> Result<Vec<Value>> {
+    let reply = gateway.call("chat.search", json!({"query": query, "limit": 20, "all_sessions": true})).await?;
+    Ok(reply["hits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|hit| {
+            let session = &hit["session"];
+            let side = session["is_thread"] == true;
+            json!({
+                "snippet": hit["snippet"],
+                "role": hit["chat_event"]["role"],
+                "at_ms": hit["chat_event"]["occurred_at_ms"],
+                "message_id": hit["chat_event"]["message_id"],
+                "session": if side { session["session_id"].clone() } else { Value::Null },
+                "title": if side { session["title"].clone() } else { Value::Null },
+            })
+        })
+        .collect())
+}
+
+/// What Muse is scheduled to do.
+pub async fn tasks(gateway: &Gateway) -> Result<Value> {
+    let mut reply = gateway.call("tasks.list", json!({})).await?;
+    Ok(reply.get_mut("schedules").map(Value::take).unwrap_or_else(|| json!([])))
+}
+
+pub async fn task(gateway: &Gateway, id: &str, action: &str) -> Result<()> {
+    let method = match action {
+        "run" => "tasks.run",
+        "pause" => "tasks.pause",
+        "resume" => "tasks.resume",
+        "delete" => "tasks.delete",
+        _ => return Err(Error::failed("tasks", "unknown action")),
+    };
+    gateway.call(method, json!({"job_id": id})).await?;
+    Ok(())
 }
 
 pub fn now_ms() -> i64 {
@@ -128,4 +293,23 @@ pub async fn wait_for_reply(gateway: &Gateway, baseline: i64, wait: Duration) ->
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     Err(Error::new("chat.history", Kind::Timeout, "no reply"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uploads_are_checked_and_named_safely() {
+        let upload = |data: &str, mime: &str| Upload { name: "a".into(), mime: mime.into(), data: data.into() };
+        assert!(check(&upload("aGk=", "text/plain")).is_ok());
+        assert!(check(&upload("", "")).is_err());
+        assert!(check(&upload("a b=", "")).is_err());
+        assert_eq!(decoded_len("aGk="), 2);
+        assert_eq!(mime_of(&upload("", "image/png")), "image/png");
+        assert_eq!(mime_of(&upload("", "x\ny")), "application/octet-stream");
+        assert_eq!(upload_path("../My photo.JPG", "ab"), "workspace/user/files/_My_photo_ab.JPG");
+        assert_eq!(upload_path("...", "ab"), "workspace/user/files/file_ab");
+        assert_eq!((WRITE_CHUNK / 4 * 4) % 4, 0);
+    }
 }

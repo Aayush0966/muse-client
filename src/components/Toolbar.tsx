@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useState, type CSSProperties } from "react";
 import { shortUrl } from "../storage";
 import type { TabStatus } from "../types";
+import { Mark } from "./bits";
 import { Icon } from "./icons";
 
 /** The bar over one pane: where it is, and who is driving. */
@@ -10,12 +11,14 @@ export function Toolbar({
   tab,
   hue,
   museName,
+  shortName,
   onAsk,
 }: {
   accountId: string;
   tab: TabStatus | undefined;
   hue: string;
   museName: string;
+  shortName: string;
   onAsk: () => void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
@@ -39,7 +42,8 @@ export function Toolbar({
 
   const shown = page ? shortUrl(tab.url) : `Chat with ${museName}`;
   return (
-    <div className={`toolbar${tab?.working ? " working" : ""}`} style={{ "--hue": hue } as CSSProperties}>
+    <div className="toolbar" style={{ "--hue": hue } as CSSProperties}>
+      <div className={`thread${tab?.working ? " busy" : ""}`} />
       <div className="toolbar-nav">
         <button className="icon-button" disabled={!page} onClick={() => act("browser_back")} aria-label="Back" title="Back">
           <Icon name="back" />
@@ -76,11 +80,11 @@ export function Toolbar({
         title={tab?.takeover ? "Hand this tab back to Muse" : "Stop Muse acting in this tab"}
       >
         <Icon name="hand" size={14} />
-        <span>{tab?.takeover ? "Hand back" : "Take over"}</span>
+        <span className="label">{tab?.takeover ? "Hand back" : "Take over"}</span>
       </button>
-      <button className="button ask" onClick={onAsk} title="Ask a Muse for help with this tab">
-        <Icon name="spark" size={14} />
-        <span>Ask Muse</span>
+      <button className="button ask" onClick={onAsk} title="Ask a Muse for help with this tab" aria-label={`Ask ${shortName}`}>
+        <Mark name={shortName} hue={hue} account={accountId} />
+        <span className="label">Ask {shortName}</span>
       </button>
     </div>
   );

@@ -102,6 +102,12 @@ pub async fn hatch_token(
     field(name, &call(client, name, cookies, Some(access), Some(Some(body)), 20).await?, "token")
 }
 
+/// A short-lived pass for the speech service.
+pub async fn dictation_token(client: &wreq::Client, cookies: &str) -> Result<String> {
+    let name = "/api/hatch/voice/voyager-token";
+    field(name, &call(client, name, cookies, None, Some(None), 20).await?, "token")
+}
+
 /// Ask for a sleeping VM to be started. Best effort.
 pub async fn wake(client: &wreq::Client, cookies: &str, access: &str, vm: &str) {
     let body = json!({"vm_id": vm, "retry_count": 0});

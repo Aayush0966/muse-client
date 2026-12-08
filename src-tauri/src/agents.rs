@@ -62,6 +62,9 @@ struct Saved {
     /// account -> skills turned off.
     #[serde(default)]
     skills_off: HashMap<String, HashSet<String>>,
+    /// account -> opt-in skills turned on.
+    #[serde(default)]
+    skills_on: HashMap<String, HashSet<String>>,
     /// Library files already copied, so deleted ones stay deleted.
     #[serde(default)]
     seeded: HashSet<String>,
@@ -88,11 +91,13 @@ pub(crate) struct Settings {
     pub(crate) notify_finished: bool,
     /// Closing the window hides it, so notifications keep coming.
     pub(crate) keep_running: bool,
+    /// Muse may ask this app to open sites and run tools from the chat.
+    pub(crate) app_tools: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { notify_approvals: true, notify_finished: true, keep_running: false }
+        Settings { notify_approvals: true, notify_finished: true, keep_running: false, app_tools: true }
     }
 }
 
@@ -231,6 +236,7 @@ pub(crate) fn get_settings(app: AppHandle) -> Settings {
 pub(crate) fn set_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
     with(&app, |s| s.settings = settings)?;
     persist(&app);
+    crate::gateway::service::context_changed(&app);
     Ok(())
 }
 
@@ -484,13 +490,18 @@ pub(crate) fn skill_package(app: &AppHandle, name: &str) -> Result<(String, Vec<
     Ok((folder, files))
 }
 
-fn package(name: &str, text: &str) -> (String, String) {
+/// The folder a skill gets on the Muse computer.
+pub(crate) fn skill_folder(name: &str) -> String {
     let slug: String = name
         .to_lowercase()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let folder = format!("muse-client-{slug}");
+    format!("muse-client-{slug}")
+}
+
+fn package(name: &str, text: &str) -> (String, String) {
+    let folder = skill_folder(name);
     let content = if text.starts_with("---") {
         text.to_string()
     } else {
@@ -500,18 +511,31 @@ fn package(name: &str, text: &str) -> (String, String) {
     (folder, content)
 }
 
-fn skills_off(app: &AppHandle, account: &str) -> HashSet<String> {
-    with(app, |s| s.skills_off.get(account).cloned().unwrap_or_default()).unwrap_or_default()
+fn opt_in(name: &str) -> bool {
+    super::library::OPT_IN.contains(&name)
+}
+
+/// What `account` has chosen, as (turned off, opt-ins turned on).
+fn skill_choices(app: &AppHandle, account: &str) -> (HashSet<String>, HashSet<String>) {
+    with(app, |s| {
+        let get = |map: &HashMap<String, HashSet<String>>| map.get(account).cloned().unwrap_or_default();
+        (get(&s.skills_off), get(&s.skills_on))
+    })
+    .unwrap_or_default()
+}
+
+fn uses(choices: &(HashSet<String>, HashSet<String>), name: &str) -> bool {
+    if opt_in(name) { choices.1.contains(name) } else { !choices.0.contains(name) }
 }
 
 /// Every skill, with whether `account` uses it and, for the ones it uses,
 /// the text.
 pub(crate) fn skills_for(app: &AppHandle, account: Option<&str>) -> Result<Vec<Value>, String> {
-    let off = account.map(|a| skills_off(app, a)).unwrap_or_default();
+    let choices = account.map(|a| skill_choices(app, a)).unwrap_or_default();
     Ok(skill_names(app)
         .into_iter()
         .map(|name| {
-            let on = !off.contains(&name);
+            let on = uses(&choices, &name);
             let text = skill_file(app, &name)
                 .and_then(|p| std::fs::read_to_string(p).ok())
                 .map(|t| t.chars().take(50_000).collect::<String>())
@@ -531,10 +555,22 @@ pub(crate) fn skills_for(app: &AppHandle, account: Option<&str>) -> Result<Vec<V
         .collect())
 }
 
+/// (folder on the Muse computer, name, title, description) of every skill.
+pub(crate) fn skill_list(app: &AppHandle) -> Vec<(String, String, String, String)> {
+    skill_names(app)
+        .into_iter()
+        .map(|name| {
+            let text = skill_file(app, &name).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+            let (title, about) = heading(&name, &text);
+            (skill_folder(&name), name, title, about)
+        })
+        .collect()
+}
+
 /// Names of the skills an account uses.
 pub(crate) fn enabled_skills(app: &AppHandle, account: &str) -> Vec<String> {
-    let off = skills_off(app, account);
-    skill_names(app).into_iter().filter(|n| !off.contains(n)).collect()
+    let choices = skill_choices(app, account);
+    skill_names(app).into_iter().filter(|n| uses(&choices, n)).collect()
 }
 
 #[tauri::command]
@@ -551,11 +587,16 @@ pub(crate) fn set_skill_enabled(
 ) -> Result<(), String> {
     let account = super::sanitize_id(&account_id);
     with(&app, |s| {
-        let off = s.skills_off.entry(account).or_default();
-        if enabled {
-            off.remove(&name);
+        // The set records the choice that differs from the skill's default.
+        let (set, differs) = if opt_in(&name) {
+            (s.skills_on.entry(account).or_default(), enabled)
         } else {
-            off.insert(name);
+            (s.skills_off.entry(account).or_default(), !enabled)
+        };
+        if differs {
+            set.insert(name);
+        } else {
+            set.remove(&name);
         }
     })?;
     persist(&app);
@@ -850,54 +891,6 @@ pub(crate) fn run_command_plugin(
     })
 }
 
-/// Git repositories and everyday folders under the home folder, so tool
-/// inputs can be picked instead of typed.
-#[tauri::command]
-pub(crate) async fn get_places() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let home = std::env::var("HOME").map(PathBuf::from).map_err(|e| e.to_string())?;
-        let (mut repos, mut folders) = (Vec::new(), vec!["~".to_string()]);
-        let mut queue = std::collections::VecDeque::from([(home.clone(), 0)]);
-        let mut seen = 0;
-        while let Some((dir, depth)) = queue.pop_front() {
-            seen += 1;
-            if seen > 4000 || repos.len() >= 100 {
-                break;
-            }
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.')
-                    || matches!(name.as_str(), "node_modules" | "target")
-                    || !entry.file_type().is_ok_and(|t| t.is_dir())
-                {
-                    continue;
-                }
-                let path = entry.path();
-                let short = path
-                    .strip_prefix(&home)
-                    .map(|p| format!("~/{}", p.display()))
-                    .unwrap_or_else(|_| path.display().to_string());
-                if depth == 0 {
-                    folders.push(short.clone());
-                }
-                if path.join(".git").exists() {
-                    repos.push(short);
-                } else if depth < 3 {
-                    queue.push_back((path, depth + 1));
-                }
-            }
-        }
-        repos.sort();
-        folders.sort();
-        folders.extend(repos.iter().cloned());
-        folders.dedup();
-        Ok(json!({"repos": repos, "folders": folders}))
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 #[tauri::command]
 pub(crate) fn get_agent_config(app: AppHandle, accounts: Vec<String>) -> Result<Value, String> {
     let (list, errors) = plugins(&app);
@@ -924,14 +917,17 @@ pub(crate) fn get_agent_config(app: AppHandle, accounts: Vec<String>) -> Result<
     Ok(json!({"plugins": plugins, "plugin_errors": errors, "inbox": inbox_counts}))
 }
 
+/// Forget every "Always allow", so tools ask again. A tool turned off stays off.
 #[tauri::command]
-pub(crate) fn set_permission(
-    app: AppHandle,
-    account_id: String,
-    name: String,
-    permission: Permission,
-) {
-    store_permission(&app, &super::sanitize_id(&account_id), &name, permission);
+pub(crate) fn reset_permissions(app: AppHandle) -> Result<(), String> {
+    with(&app, |s| {
+        for choices in s.permissions.values_mut() {
+            choices.retain(|_, choice| *choice == Permission::Off);
+        }
+    })?;
+    persist(&app);
+    crate::gateway::service::context_changed(&app);
+    Ok(())
 }
 
 /// Open the plugins or skills folder in the file manager.

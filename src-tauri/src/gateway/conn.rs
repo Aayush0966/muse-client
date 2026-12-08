@@ -37,6 +37,8 @@ enum Command {
 
 #[derive(Clone)]
 pub struct Gateway {
+    /// Which Muse computer this login opened.
+    pub vm: String,
     commands: mpsc::UnboundedSender<Command>,
     next: Arc<AtomicI64>,
 }
@@ -368,7 +370,7 @@ impl Gateway {
         let noise = handshake(&mut socket).await?;
         let (commands, receiver) = mpsc::unbounded_channel();
         tokio::spawn(run(socket, noise, receiver));
-        Ok(Gateway { commands, next: Arc::new(AtomicI64::new(1)) })
+        Ok(Gateway { vm, commands, next: Arc::new(AtomicI64::new(1)) })
     }
 
     pub fn is_closed(&self) -> bool {
@@ -422,6 +424,12 @@ impl Gateway {
     /// One request, one JSON answer.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         let body = self.bytes(routes::find(method)?, &params, None).await?;
+        unwrap_reply(method, &body)
+    }
+
+    /// `call`, allowing longer than the route usually gets.
+    pub async fn call_within(&self, method: &str, params: Value, wait: Duration) -> Result<Value> {
+        let body = self.bytes(routes::find(method)?, &params, Some(wait)).await?;
         unwrap_reply(method, &body)
     }
 

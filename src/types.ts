@@ -23,42 +23,22 @@ export type TabStatus = {
   unread: boolean;
   /** The agent (account id) that claimed this tab. */
   claimed_by: string | null;
-  /** The chat is waiting for you to allow something. */
-  approval: string | null;
-  /** A chat tab showing the light chat rather than the website. */
-  light: boolean;
+  /** A chat tab's account has a login. */
+  signed_in: boolean;
+  /** Changes with the Muse's picture (chat tabs). */
+  avatar: string | null;
 };
 export type LightStatus = {
   id: string;
+  /** Another account showing the same Muse. */
+  same_as: string | null;
   signed_in: boolean;
-  light: boolean;
   source: string | null;
   sources: { id: string; label: string }[];
 };
 
-export type Permission = "allow" | "ask" | "off";
-export type ToolInput = {
-  name: string;
-  label: string;
-  type: "repo" | "folder" | "url" | "choice" | "text";
-  options: { label: string; value: string }[];
-};
-// Mirrors get_agent_config in src-tauri/src/agents.rs.
-export type Tool = {
-  name: string;
-  title: string;
-  group: string;
-  description: string;
-  kind: "steps" | "command";
-  inputs: ToolInput[];
-  permissions: Record<string, Permission>;
-};
-export type AgentConfig = {
-  plugins: Tool[];
-  plugin_errors: string[];
-  inbox: Record<string, number>;
-};
-export type Places = { repos: string[]; folders: string[] };
+// What the shell reads from get_agent_config in src-tauri/src/agents.rs.
+export type AgentConfig = { inbox: Record<string, number> };
 export type Skill = {
   name: string;
   title: string;
@@ -84,5 +64,27 @@ export type Approval = {
 };
 export type Activity = { account: string | null; text: string; outcome: string; at: number };
 export type Approvals = { pending: Approval[]; history: Activity[] };
-export type Settings = { notify_approvals: boolean; notify_finished: boolean; keep_running: boolean };
-export type View = "tools" | "skills" | "shared" | "settings";
+export type Settings = { notify_approvals: boolean; notify_finished: boolean; keep_running: boolean; app_tools: boolean };
+export type View = "skills" | "tasks" | "shared" | "usage" | "settings";
+// Mirrors State in src-tauri/src/update.rs.
+export type UpdateState = {
+  phase: "idle" | "checking" | "confirm" | "building" | "installed" | "current" | "blocked" | "failed";
+  message: string;
+  detail: string;
+  changes: string[];
+  version: string;
+};
+// A scheduled task, as muse.ai lists it.
+export type Schedule = {
+  id: string;
+  title: string | null;
+  mode: string | null;
+  enabled: boolean;
+  next_run_at_utc: string | null;
+  timezone: string | null;
+  is_heartbeat: boolean;
+};
+
+// Mirrors Usage in src-tauri/src/gateway/usage.rs.
+export type Meter = { label: string; value: string; percent: number | null };
+export type Usage = { plan: string; main: Meter; extra: Meter | null; note: string | null };

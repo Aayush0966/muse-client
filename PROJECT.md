@@ -60,10 +60,10 @@ Very, very minimal and very simple. It should not take much RAM or resources. A 
 ## Architecture (short version)
 
 - Tauri v2 app, one window.
-- One webview per Muse account, each with its own isolated WebContext (separate cookies/storage).
+- One chat webview per Muse account, showing the app's own chat page (LIGHT-CHAT.md). Each account has its own profile for sign-in and page tabs.
 - A sidebar/dock for the account switcher and navigation.
 - Rust backend: window + webview management, local commands (shell, filesystem).
-- Frontend: the shell UI (sidebar, switcher, skills panel, settings) + the webviews loading muse.ai.
+- Frontend: the shell UI (sidebar, switcher, skills, usage, settings) + the chat page. muse.ai is only loaded to sign in.
 - Optional local MCP server for computer-control tools.
 - No bundled Chromium. No Electron.
 
@@ -106,4 +106,20 @@ Built and checked with `cargo check`, `cargo test` and `tsc`:
   endpoints: handoff and inbox, shared notes, tab claims, plugins and
   skills (see BRIDGE.md).
 
-Still open: screenshots on macOS and Windows, voice input, auto-update.
+Still open: screenshots on macOS and Windows, auto-update.
+- **Chat:** attachments (pick, paste, drop), in-app PDF viewer, live status and
+  tool steps, skill and tool mentions, stop, new/rename/delete/search chats,
+  and Muse using the app from the chat (see LIGHT-CHAT.md). Tools screen
+  removed; Skills is one list; new Tasks screen.
+
+## Updating
+
+**Settings → Check for updates** fetches `main` from GitHub into the app's cache
+folder (`update/`), builds it there and puts the new program where the running
+one is, keeping the old one beside it as `muse-client.before-<commit>`. Then
+**Restart now**. It needs `git`, `npm`, `cargo` and `cmake`, and works on Linux.
+
+It only moves forward: `main` must contain the commit the running app was built
+from, so work that was not pushed is never replaced. A build made from
+uncommitted changes asks before replacing itself. `main` is trusted as is:
+whatever is there gets built and run.
