@@ -47,7 +47,7 @@ async fn live_send() {
     let gateway = connect().await;
     let started = std::time::Instant::now();
     let text = "muse-client connection test: ask me to pick Red or Blue using quick-reply option buttons. Nothing else needed.";
-    let baseline = super::ops::send(&gateway, "muse-client-test", None, text, None).await.expect("send");
+    let baseline = super::ops::send(&gateway, "muse-client-test", None, vec![json!({"type": "text", "text": text})], None).await.expect("send");
     println!("sent after {:?}", started.elapsed());
     let reply = super::ops::wait_for_reply(&gateway, baseline, std::time::Duration::from_secs(150)).await.expect("reply");
     println!("reply after {:?}", started.elapsed());

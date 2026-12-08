@@ -99,8 +99,8 @@ export function Sidebar({
 }) {
   const paused = tabs.some((t) => t.takeover);
   const NAV: { view: View; label: string }[] = [
-    { view: "tools", label: "Tools" },
     { view: "skills", label: "Skills" },
+    { view: "tasks", label: "Tasks" },
     { view: "shared", label: "Shared" },
     { view: "usage", label: "Usage" },
     { view: "settings", label: "Settings" },

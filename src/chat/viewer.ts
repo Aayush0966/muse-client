@@ -1,14 +1,15 @@
 // Looking at a file Muse made, without leaving the chat. Documents this page
-// cannot draw (PDF, Office) open in the computer's own program.
+// cannot draw (Office and the like) open in the computer's own program.
 import { invoke } from "@tauri-apps/api/core";
 import { el, markdown } from "./markdown";
+import type { Pdf } from "./pdf";
 
 export type MuseFile = { path: string; kind: "image" | "audio" | "video" | "file"; name: string; bytes: number | null };
 
 const TEXT = new Set(
   "txt log json yaml yml toml xml ini cfg conf env py js mjs ts tsx jsx rs sh bash zsh fish css scss c h cpp hpp java kt go rb php sql swift lua r pl diff patch tex srt vtt".split(" "),
 );
-const OUTSIDE = new Set("pdf rtf epub doc docx xls xlsx ppt pptx odt ods odp".split(" "));
+const OUTSIDE = new Set("rtf epub doc docx xls xlsx ppt pptx odt ods odp".split(" "));
 const IMAGE = new Set("png jpg jpeg gif webp bmp svg avif".split(" "));
 const AUDIO = new Set("mp3 wav ogg flac m4a opus".split(" "));
 const VIDEO = new Set("mp4 webm mov mkv".split(" "));
@@ -21,11 +22,12 @@ export const extension = (name: string) => {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 };
 
-type How = "image" | "audio" | "video" | "page" | "markdown" | "table" | "text" | "outside" | null;
+type How = "pdf" | "image" | "audio" | "video" | "page" | "markdown" | "table" | "text" | "outside" | null;
 
 /** How a file can be looked at, or null when it can only be saved. */
 export function how(file: MuseFile): How {
   const ext = extension(file.name);
+  if (ext === "pdf") return "pdf";
   if (OUTSIDE.has(ext)) return "outside";
   if (file.kind === "image" || IMAGE.has(ext)) return "image";
   if (file.kind === "audio" || AUDIO.has(ext)) return "audio";
@@ -67,6 +69,13 @@ const $ = (id: string) => document.getElementById(id)!;
 let showing: string | null = null;
 let url: string | null = null;
 let before: Element | null = null;
+let pdf: Pdf | null = null;
+
+/** The buttons only a PDF has. */
+function pdfTools(on: boolean) {
+  for (const id of ["view-page", "view-out", "view-in"]) $(id).hidden = !on;
+  $("view-page").textContent = "";
+}
 
 export function closeViewer() {
   if ($("viewer").hidden) return;
@@ -75,11 +84,28 @@ export function closeViewer() {
   if (url) URL.revokeObjectURL(url);
   url = null;
   showing = null;
+  pdf?.close();
+  pdf = null;
   if (before instanceof HTMLElement) before.focus();
 }
 
 async function draw(file: MuseFile, as: Exclude<How, "outside" | null>): Promise<Node> {
   const bytes = await invoke<ArrayBuffer>("chat_file", { path: file.path });
+  if (as === "pdf") {
+    const { openPdf } = await import("./pdf");
+    let total = 0;
+    const opened = await openPdf(bytes, $("view-body"), (page) => ($("view-page").textContent = `${page} / ${total}`));
+    // Closed, or another file opened, while this one loaded.
+    if (showing !== file.path) {
+      opened.close();
+      return document.createDocumentFragment();
+    }
+    pdf = opened;
+    total = opened.pages;
+    pdfTools(true);
+    $("view-page").textContent = `1 / ${total}`;
+    return opened.node;
+  }
   if (as === "image" || as === "audio" || as === "video") {
     const type = extension(file.name) === "svg" ? "image/svg+xml" : "";
     url = URL.createObjectURL(new Blob([bytes], { type }));
@@ -131,13 +157,22 @@ export async function view(file: MuseFile, problem: (e: unknown) => void) {
   const as = how(file);
   if (as === null) return problem("This kind of file can only be saved.");
   if (as === "outside") return invoke("chat_open_file", { path: file.path }).catch(problem);
-  before = document.activeElement;
+  before = $("viewer").hidden ? document.activeElement : before;
+  pdf?.close();
+  pdf = null;
+  pdfTools(false);
   showing = file.path;
   $("view-name").textContent = file.name;
   const save = $("view-save") as HTMLButtonElement;
   save.textContent = "Save";
   save.onclick = () =>
     invoke("chat_save", { path: file.path }).then(() => (save.textContent = "Saved to Downloads"), problem);
+  // Another program, for printing or for what this page cannot show.
+  const outside = $("view-open") as HTMLButtonElement;
+  outside.hidden = as !== "pdf";
+  outside.onclick = (event) => {
+    if (event.isTrusted) invoke("chat_open_file", { path: file.path }).catch(problem);
+  };
   $("view-body").className = as;
   $("view-body").replaceChildren(el("p", "note", "Opening…"));
   $("viewer").hidden = false;
@@ -151,6 +186,8 @@ export async function view(file: MuseFile, problem: (e: unknown) => void) {
 }
 
 $("view-close").addEventListener("click", closeViewer);
+$("view-in").addEventListener("click", () => pdf?.zoom(1.2));
+$("view-out").addEventListener("click", () => pdf?.zoom(1 / 1.2));
 window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") closeViewer();
 });

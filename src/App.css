@@ -198,11 +198,29 @@ select.field {
 .item { display: flex; align-items: center; gap: 14px; padding: 14px 16px; transition: background var(--move); }
 .item:hover { background: color-mix(in srgb, var(--raised) 55%, transparent); }
 .item-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.item-text strong, .tool-main strong { font-weight: 600; font-size: 13.5px; }
-.item-text span, .tool-main span { color: var(--soft); overflow-wrap: anywhere; }
+.item-text strong { font-weight: 600; font-size: 13.5px; }
+.item-text span { color: var(--soft); overflow-wrap: anywhere; }
 .item-text span.wrap { white-space: pre-wrap; user-select: text; }
 .item-text em { font-style: normal; font-size: 11.5px; color: var(--faint); }
-.busy { color: var(--faint); font-size: 12px; }
+.item-text em.error { color: var(--bad); }
+
+/* Which Muses have a skill: lit when added. */
+.on-muses { flex: none; display: flex; gap: 8px; }
+.on-muse { position: relative; display: grid; place-items: center; padding: 3px; border-radius: var(--r-l); transition: background var(--move); }
+.on-muse:hover:not(:disabled) { background: var(--high); }
+.on-muse .mark { filter: grayscale(1); opacity: 0.38; transition: opacity var(--move), filter var(--move); }
+.on-muse:hover:not(:disabled) .mark { opacity: 0.7; }
+.on-muse.on .mark { filter: none; opacity: 1; }
+.on-sign { position: absolute; right: -2px; bottom: -2px; display: grid; place-items: center; width: 15px; height: 15px; border-radius: 50%; background: var(--high); box-shadow: 0 0 0 2px var(--panel); color: var(--soft); font-size: 10px; font-weight: 750; line-height: 1; }
+.on-muse.on .on-sign { background: var(--good); color: var(--ink-on-hue); }
+.on-muse.waiting { animation: wait 1s ease-in-out infinite alternate; }
+@keyframes wait { from { opacity: 0.35; } }
+
+.changes { margin: 4px 0; padding-left: 18px; color: var(--soft); }
+.build-line { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 11px/1.6 var(--mono); color: var(--faint); }
+.task-who { display: inline-flex; align-items: center; gap: 10px; }
+.new-task { display: flex; gap: 8px; }
+.new-task .field { flex: 1; }
 
 /* One card per account: who it is, then how its chat is shown. */
 .account { display: flex; flex-direction: column; background: var(--panel); border-radius: var(--r-l); box-shadow: inset 0 0 0 1px var(--line); overflow: hidden; }
@@ -225,25 +243,6 @@ select.field {
 .usage-note { margin: 0; color: var(--faint); font-size: 12px; }
 .account-warn { padding: 10px 16px; background: color-mix(in srgb, var(--wait) 11%, transparent); color: var(--wait); border-top: 1px solid color-mix(in srgb, var(--wait) 30%, transparent); }
 .account > .error { padding: 10px 16px; border-top: 1px solid var(--line); }
-
-.tool-line { display: flex; align-items: center; gap: 14px; padding: 12px 16px; transition: background var(--move); }
-.tool-line:hover { background: color-mix(in srgb, var(--raised) 55%, transparent); }
-.tool-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding: 2px 0; }
-.tool.open { background: var(--raised); }
-.tool.open .button:not(.primary):not(.quiet) { background: var(--high); }
-.tool-body { display: flex; flex-direction: column; gap: 16px; padding: 4px 16px 18px; }
-.inputs { display: flex; flex-wrap: wrap; gap: 12px; }
-.input { flex: 1 1 220px; display: flex; flex-direction: column; align-items: flex-start; gap: 5px; }
-.input > span { font-size: 12px; color: var(--soft); }
-.input .field { width: 100%; }
-.output { display: flex; flex-direction: column; gap: 9px; }
-.output pre { margin: 0; max-height: 280px; overflow: auto; padding: 12px 14px; border-radius: var(--r); background: var(--canvas); box-shadow: inset 0 0 0 1px var(--line); font: 11.5px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
-.output pre.failed { color: var(--bad); }
-.output-actions { display: flex; gap: 6px; }
-.grants { display: flex; flex-direction: column; gap: 8px; padding-top: 14px; border-top: 1px solid var(--line); }
-.grants-title { font-size: 12px; color: var(--faint); }
-.grant { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.grant > span { display: inline-flex; align-items: center; gap: 9px; }
 
 .activity { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
 .activity li { display: flex; gap: 14px; padding: 8px 2px; border-bottom: 1px solid var(--line); }

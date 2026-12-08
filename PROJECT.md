@@ -107,3 +107,19 @@ Built and checked with `cargo check`, `cargo test` and `tsc`:
   skills (see BRIDGE.md).
 
 Still open: screenshots on macOS and Windows, auto-update.
+- **Chat:** attachments (pick, paste, drop), in-app PDF viewer, live status and
+  tool steps, skill and tool mentions, stop, new/rename/delete/search chats,
+  and Muse using the app from the chat (see LIGHT-CHAT.md). Tools screen
+  removed; Skills is one list; new Tasks screen.
+
+## Updating
+
+**Settings → Check for updates** fetches `main` from GitHub into the app's cache
+folder (`update/`), builds it there and puts the new program where the running
+one is, keeping the old one beside it as `muse-client.before-<commit>`. Then
+**Restart now**. It needs `git`, `npm`, `cargo` and `cmake`, and works on Linux.
+
+It only moves forward: `main` must contain the commit the running app was built
+from, so work that was not pushed is never replaced. A build made from
+uncommitted changes asks before replacing itself. `main` is trusted as is:
+whatever is there gets built and run.

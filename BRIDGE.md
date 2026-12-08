@@ -253,8 +253,10 @@ endpoints help them cooperate instead of colliding. Identify yourself with
 
 ### Plugins
 
-A plugin is a JSON file in the plugins folder (**Tools** → **Open folder**),
-shown in the app as a tool. Two kinds:
+A plugin is a JSON file in the plugins folder (`plugins/` in the app's data
+folder, on Linux `~/.local/share/com.lowkey.muse-client/`). Muse can also ask
+for one from the chat ([LIGHT-CHAT.md](LIGHT-CHAT.md#how-muse-uses-the-app)).
+Two kinds:
 
 ```json
 {"name": "research-page", "description": "Open, wait, read.",
@@ -283,15 +285,16 @@ shown in the app as a tool. Two kinds:
   Optional: `max_lines`, and `ok_codes` (exit codes that count as success).
   A value that would turn an argument into an option (leading `-`) is refused.
 - Every param listed in `params` is required. A param is a description, or
-  `{"label", "type": "repo"|"folder"|"url"|"choice"|"text", "options"?}`; the
-  app shows the matching picker, and a value outside `options` is refused.
+  `{"label", "type": "repo"|"folder"|"url"|"choice"|"text", "options"?}`; a
+  value outside `options` is refused.
 - Optional `title`, `group` and `permission`.
 
 ### Permissions and approvals
 
-Each tool is **Allow**, **Ask me** or **Never** per account (Tools screen).
-Without a choice, browser-step tools are allowed and command tools ask,
-unless the file says `"permission": "allow"`.
+Each tool is **Allow**, **Ask me** or **Never** per account. Without a choice,
+browser-step tools are allowed and command tools ask, unless the file says
+`"permission": "allow"`. **Always allow** on a question stores Allow;
+**Settings → Ask again** forgets those.
 
 For **Ask me**, `/run_plugin` blocks while the app shows the exact command in
 the sidebar and sends a desktop notification. `/ask` works the same way for a
@@ -308,7 +311,7 @@ The app comes with a library of tools; each is copied into the folder once
 
 A skill is a Markdown file in the skills folder: a `# Title`, one line of
 description, then the instructions. A library of them is included. All are on
-unless switched off for an account on the Skills screen: `/skills` with
+unless removed from an account on the Skills screen: `/skills` with
 `"agent"` returns every skill, with `content` for the ones that account uses.
 
 A skill can also be a folder holding a `SKILL.md` and the files it refers to

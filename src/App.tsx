@@ -29,7 +29,7 @@ import type { Account, AgentConfig, Approvals, AttachedFile, TabStatus, View } f
 import { SettingsView } from "./views/SettingsView";
 import { SharedView } from "./views/SharedView";
 import { SkillsView } from "./views/SkillsView";
-import { ToolsView } from "./views/ToolsView";
+import { TasksView } from "./views/TasksView";
 import { UsageView } from "./views/UsageView";
 
 type ShellState = { accounts: Account[]; activeId: string };
@@ -82,7 +82,6 @@ export default function App() {
   const [attached, setAttached] = useState<AttachedFile[]>(loadAttached);
   const [tabs, setTabs] = useState<TabStatus[]>([]);
   const [view, setView] = useState<View | null>(null);
-  const [toolFocus, setToolFocus] = useState<string | null>(null);
   const [palette, setPalette] = useState(false);
   const [asking, setAsking] = useState<{ tabId: string; accountId: string } | null>(null);
 
@@ -175,9 +174,8 @@ export default function App() {
     setView(null);
     void invoke("open_tab", { accountId: activeId, url, show: true }).catch(console.error);
   }
-  function openView(next: View, tool: string | null = null) {
-    setToolFocus(tool);
-    setView((current) => (current === next && !tool ? null : next));
+  function openView(next: View) {
+    setView((current) => (current === next ? null : next));
   }
   const backToChat = () => show(activeId, activeId);
 
@@ -259,22 +257,15 @@ export default function App() {
       hint: "Action",
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
-    ...(["tools", "skills", "shared", "usage", "settings"] as View[]).map((v) => ({
+    ...(["skills", "tasks", "shared", "usage", "settings"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
       run: () => openView(v),
     })),
-    ...(config?.plugins ?? []).map((p) => ({
-      key: `tool-${p.name}`,
-      label: p.title,
-      hint: `Tool, ${p.group}`,
-      run: () => openView("tools", p.name),
-    })),
   ];
 
   const inboxCount = Object.values(config?.inbox ?? {}).reduce((sum, n) => sum + n, 0);
-  const current = shownTab(activeId);
 
   return (
     <Avatars.Provider value={avatars}>
@@ -296,17 +287,10 @@ export default function App() {
       />
 
       <main className="content">
-        {view === "tools" && (
-          <ToolsView
-            accounts={accounts}
-            activeId={activeId}
-            museName={nameOf(activeId)}
-            currentUrl={current?.kind === "page" ? current.url : ""}
-            focus={toolFocus}
-            onSent={backToChat}
-          />
+        {view === "skills" && <SkillsView accounts={accounts} activeId={activeId} museNameOf={museNameOf} />}
+        {view === "tasks" && (
+          <TasksView accounts={accounts} activeId={activeId} museNameOf={museNameOf} onWritten={backToChat} />
         )}
-        {view === "skills" && <SkillsView accounts={accounts} activeId={activeId} />}
         {view === "shared" && (
           <SharedView
             accounts={accounts}

@@ -706,34 +706,6 @@ pub(crate) async fn send_to_chat(
     .map_err(|e| e.to_string())?
 }
 
-/// A tool the user clicked in the app. The click is the permission.
-#[tauri::command]
-pub(crate) async fn run_tool(
-    app: AppHandle,
-    name: String,
-    params: serde_json::Map<String, Value>,
-) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let plugin = super::agents::find_plugin(&app, &name)?;
-        super::agents::check_params(&plugin, &params)?;
-        if let Some(spec) = &plugin.command {
-            return super::agents::run_command_plugin(spec, &params);
-        }
-        let result = run_steps(&app, &plugin, &params, None, None).map_err(Error::message)?;
-        // Show what was read; otherwise the raw result.
-        let last = result["steps"]
-            .as_array()
-            .and_then(|s| s.last())
-            .map(|s| &s["result"]);
-        Ok(match last.and_then(|r| r["text"].as_str()) {
-            Some(text) => text.to_string(),
-            None => serde_json::to_string_pretty(&last).unwrap_or_default(),
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 /// Run the bundled bridge.js helper in a webview with `data` as its argument
 /// and return the object it produces. Only fixed operations exist; no
 /// caller-supplied script is ever evaluated.
@@ -796,6 +768,84 @@ const TAB_ACTIONS: &[&str] = &[
     "screenshot",
 ];
 
+/// What a request written in the chat (gateway/apptools.rs) may call.
+const APP_ACTIONS: &[&str] = &[
+    "open_tab", "read_tab", "inspect", "click", "type", "select", "press_key", "scroll", "wait", "screenshot", "back",
+    "forward", "reload", "close_tab", "list_tabs", "attention", "ask", "notes", "note_get", "note_set", "handoff",
+    "accounts",
+];
+
+pub(crate) fn is_app_action(action: &str) -> bool {
+    APP_ACTIONS.contains(&action)
+}
+
+/// The page tab of `account` that was last worked in.
+fn last_page(app: &AppHandle, account: &str) -> Option<String> {
+    let pages: Vec<String> = super::pages::all(app).into_iter().filter(|p| p.account == account).map(|p| p.id).collect();
+    super::tabs::last_used(app, &pages).or_else(|| pages.last().cloned())
+}
+
+/// A request Muse wrote in its chat. It gets the checks of a bridge call, and
+/// can only act for its own account and in page tabs, never in a chat (where
+/// it could type and send as the user).
+pub(crate) fn app_call(app: &AppHandle, account: &str, action: &str, mut args: Value) -> Result<Value, String> {
+    if !is_app_action(action) {
+        return Err(format!("there is no tool named {action}"));
+    }
+    if !args.is_object() {
+        args = json!({});
+    }
+    args["account_id"] = json!(account);
+    args["agent"] = json!(account);
+    args["pages_only"] = json!(true);
+    let on_a_tab = TAB_ACTIONS.contains(&action) || matches!(action, "attention" | "close_tab");
+    if on_a_tab {
+        let tab = match opt_str(&args, "tab_id") {
+            Some(tab) => super::sanitize_id(tab),
+            None => last_page(app, account).ok_or("open a page first")?,
+        };
+        if !super::pages::is_page_id(&tab) || super::pages::account_of(app, &tab).as_deref() != Some(account) {
+            return Err(format!("{tab} is not one of your page tabs"));
+        }
+        args["tab_id"] = json!(tab);
+    }
+    if action == "open_tab" {
+        // Only names the account, which is already set.
+        if let Some(args) = args.as_object_mut() {
+            args.remove("tab_id");
+        }
+    }
+    let mut result = dispatch(app, action, &args).map_err(Error::message)?;
+    if action == "list_tabs" {
+        if let Some(tabs) = result["tabs"].as_array_mut() {
+            tabs.retain(|t| t["account_id"] == account && t["kind"] == "page");
+        }
+    }
+    // A page just opened is more use once it has loaded.
+    if action == "open_tab" {
+        if let Some(tab) = result["tab_id"].as_str().map(String::from) {
+            if let Ok(page) = wait_tab(app, &tab, &json!({"timeout_ms": 12000}), None) {
+                result["title"] = page["title"].clone();
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// A saved tool asked for in the chat, under the account's permissions.
+pub(crate) fn app_plugin(
+    app: &AppHandle,
+    account: &str,
+    name: &str,
+    params: serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    let mut args = json!({"name": name, "params": params, "agent": account, "pages_only": true});
+    if let Some(tab) = last_page(app, account) {
+        args["tab_id"] = json!(tab);
+    }
+    dispatch(app, "run_plugin", &args).map_err(Error::message)
+}
+
 fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error> {
     // Safeguard: opening a website never replaces the Muse chat.
     // /navigate (without in_place) and /open_tab create a new tab below the one on screen.
@@ -806,6 +856,9 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error>
         // Resolve the tab once and act on exactly that id, so the takeover
         // check cannot pass for one tab while the action lands on another.
         let (tab, account) = target_tab(app, args)?;
+        if args["pages_only"] == true && !super::pages::is_page_id(&tab) {
+            return Err(Error::Bad("open a page first".into()));
+        }
         super::tabs::begin_action(app, &tab, agent_of(args).as_deref()).map_err(takeover_error)?;
         let result = act_on_tab(app, action, args, &tab, &account);
         if result.is_ok() {
@@ -1028,7 +1081,8 @@ fn agent_action(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Er
                 let output = super::agents::run_command_plugin(spec, &params)?;
                 return Ok(json!({"name": name, "output": output}));
             }
-            run_steps(app, &plugin, &params, agent.as_deref(), opt_str(args, "tab_id"))
+            let pinned = agent.as_deref().filter(|_| args["pages_only"] == true);
+            run_steps(app, &plugin, &params, agent.as_deref(), opt_str(args, "tab_id"), pinned)
         }
         "ask" => {
             let message: String = str_arg(args, "message")?.chars().take(600).collect();
@@ -1068,6 +1122,8 @@ fn run_steps(
     params: &serde_json::Map<String, Value>,
     agent: Option<&str>,
     start_tab: Option<&str>,
+    // Every step stays in this account's page tabs.
+    pinned: Option<&str>,
 ) -> Result<Value, Error> {
     let mut results = Vec::new();
     let mut tab: Option<String> = start_tab.map(String::from);
@@ -1090,6 +1146,10 @@ fn run_steps(
         }
         if let Some(a) = agent {
             call_args["agent"] = json!(a);
+        }
+        if let Some(account) = pinned {
+            call_args["account_id"] = json!(account);
+            call_args["pages_only"] = json!(true);
         }
         let result = dispatch(app, &step.call, &call_args).map_err(|e| match e {
             Error::Bad(m) => Error::Bad(format!("step {i} (/{}): {m}", step.call)),

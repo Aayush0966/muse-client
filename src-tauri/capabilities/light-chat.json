@@ -21,6 +21,15 @@
     "allow-chat-sign-in-web",
     "allow-muse-avatar",
     "allow-dictate-start",
-    "allow-dictate-stop"
+    "allow-dictate-stop",
+    "allow-chat-stop",
+    "allow-chat-new",
+    "allow-chat-rename",
+    "allow-chat-delete",
+    "allow-chat-search",
+    "allow-chat-library",
+    "allow-chat-forward",
+    "allow-chat-local-decide",
+    "allow-chat-clipboard-image"
   ]
 }

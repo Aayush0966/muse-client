@@ -27,13 +27,10 @@ const COMMANDS: &[&str] = &[
     "notify",
     "set_covered",
     "send_to_chat",
-    "run_tool",
     "get_approvals",
     "answer_approval",
     "test_notification",
     "get_agent_config",
-    "set_permission",
-    "get_places",
     "get_skills",
     "set_skill_enabled",
     "get_settings",
@@ -66,9 +63,44 @@ const COMMANDS: &[&str] = &[
     "muse_skills",
     "muse_skill_add",
     "muse_skill_remove",
+    "chat_stop",
+    "chat_new",
+    "chat_rename",
+    "chat_delete",
+    "chat_search",
+    "chat_library",
+    "chat_forward",
+    "chat_local_decide",
+    "chat_clipboard_image",
+    "muse_tasks",
+    "muse_task",
+    "reset_permissions",
+    "update_state",
+    "update_run",
+    "update_restart",
 ];
 
+fn git(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").args(args).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Record what this build is made from, for updating (src/update.rs).
+fn stamp() {
+    let sources = ["src", "library", "capabilities", "Cargo.toml", "tauri.conf.json", "build.rs", "../src", "../chat.html", "../index.html", "../package.json"];
+    let mut status = vec!["status", "--porcelain", "--"];
+    status.extend(sources);
+    let commit = git(&["rev-parse", "HEAD"]).unwrap_or_default();
+    let dirty = git(&status).is_some_and(|changes| !changes.is_empty());
+    println!("cargo:rustc-env=MUSE_BUILD_COMMIT={commit}");
+    println!("cargo:rustc-env=MUSE_BUILD_DIRTY={}", if dirty { "1" } else { "" });
+    for path in sources.iter().chain(&["../.git/HEAD", "../.git/index"]) {
+        println!("cargo:rerun-if-changed={path}");
+    }
+}
+
 fn main() {
+    stamp();
     tauri_build::try_build(
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),
     )

@@ -7,17 +7,22 @@ p, h1, h2, h3, h4, figure, dl, dd { margin: 0; }
 
 /* Who you are talking to, so two panes can't be mistaken for each other. */
 header {
-  position: relative; flex: none; display: flex; align-items: center; gap: 11px; padding: 11px 18px 12px;
+  position: relative; flex: none; display: flex; align-items: center; gap: 11px; box-sizing: border-box; min-height: 58px; padding: 11px 18px 12px;
   background: linear-gradient(100deg, color-mix(in srgb, var(--hue) 11%, var(--canvas)), var(--canvas) 62%);
 }
 header .mark { --size: 34px; }
 header .thread { position: absolute; inset: auto 0 0; height: 1px; }
+.tools { display: flex; align-items: center; gap: 2px; min-width: 0; max-width: 56%; }
+.tools select { margin-right: 4px; min-width: 0; }
+.icon { flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r); color: var(--faint); transition: background var(--move), color var(--move); }
+.icon:hover:not(:disabled), .icon[aria-expanded="true"] { background: var(--high); color: var(--text); }
+.icon svg, #send svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .who { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 9px; }
 .who h1 { font: 500 22px/1.2 var(--serif); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .who span { color: var(--faint); font-size: 12px; white-space: nowrap; }
 #state { color: var(--wait); font-size: 12px; white-space: nowrap; }
 select {
-  appearance: none; -webkit-appearance: none; max-width: 38%; height: 30px; padding: 0 28px 0 11px;
+  appearance: none; -webkit-appearance: none; max-width: 100%; height: 30px; padding: 0 28px 0 11px;
   border: 1px solid var(--line); border-radius: var(--r); color: var(--soft); font-size: 12.5px; text-overflow: ellipsis;
   background:
     linear-gradient(45deg, transparent 50%, var(--faint) 50%) right 14px center / 4px 4px no-repeat,
@@ -114,7 +119,13 @@ iframe { width: 100%; height: 340px; border: 0; border-radius: var(--r-l); box-s
 .chip.allow { background: var(--text); box-shadow: none; color: var(--ink-on-hue); }
 .chip.allow:hover:not(:disabled) { background: #fff; box-shadow: none; }
 
-#working { margin-top: 20px; color: var(--hue); font: italic 400 15px var(--serif); }
+/* What Muse is doing, always in view above the message box. */
+#working { display: flex; align-items: center; gap: 10px; padding: 0 6px 8px; color: var(--hue); font: italic 400 15px/1.4 var(--serif); }
+#doing { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.pulse { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--hue); animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: 0.3; transform: scale(0.75); } }
+#stop { flex: none; padding: 3px 12px; border-radius: var(--r); box-shadow: inset 0 0 0 1px var(--edge); color: var(--soft); font: 600 12px var(--sans); }
+#stop:hover:not(:disabled) { background: var(--raised); color: var(--text); }
 
 .dock { position: relative; flex: none; padding: 0 22px 16px; }
 #jump { position: absolute; left: 50%; bottom: calc(100% + 10px); transform: translateX(-50%); padding: 6px 14px; border-radius: var(--r); background: var(--high); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); font-size: 12px; font-weight: 600; white-space: nowrap; z-index: 1; }
@@ -132,21 +143,98 @@ iframe { width: 100%; height: 340px; border: 0; border-radius: var(--r-l); box-s
 #quote span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #quote button { width: 24px; height: 24px; border-radius: var(--r-s); color: var(--faint); text-align: center; }
 #quote button:hover { background: var(--high); color: var(--text); }
-form { display: flex; align-items: flex-end; gap: 10px; padding: 8px 8px 8px 17px; border-radius: var(--r-xl); background: var(--raised); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); transition: box-shadow var(--move); }
-form:focus-within { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 55%, var(--edge)), var(--lift); }
-textarea { flex: 1; min-width: 0; resize: none; border: 0; outline: 0; background: transparent; padding: 7px 0; line-height: 1.55; max-height: 180px; caret-color: var(--hue); }
+#composer { display: flex; flex-direction: column; gap: 4px; padding: 10px 10px 8px; border-radius: var(--r-xl); background: var(--raised); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); transition: box-shadow var(--move); }
+#composer:focus-within { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 55%, var(--edge)), var(--lift); }
+textarea { width: 100%; box-sizing: border-box; min-width: 0; resize: none; border: 0; outline: 0; background: transparent; padding: 3px 7px; line-height: 1.55; max-height: 180px; caret-color: var(--hue); }
 /* The box around it shows focus; a second, square ring inside looked wrong. */
 textarea:focus-visible { outline: none; }
 textarea::placeholder { color: var(--faint); }
-#mic { flex: none; display: grid; place-items: center; width: 38px; height: 38px; margin-right: -4px; border-radius: var(--r-l); color: var(--faint); transition: background var(--move), color var(--move); }
-#mic:hover:not(:disabled) { background: var(--high); color: var(--text); }
+.actions { display: flex; align-items: center; gap: 2px; }
+.hint { flex: 1; min-width: 0; padding: 0 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: right; color: var(--faint); font-size: 11.5px; opacity: 0; transition: opacity var(--move); }
+#composer:focus-within .hint { opacity: 0.75; }
 #mic[aria-pressed="true"] { background: color-mix(in srgb, var(--bad) 18%, var(--raised)); color: var(--bad); box-shadow: inset 0 0 0 1px var(--bad); }
-#send { flex: none; display: grid; place-items: center; width: 38px; height: 38px; border-radius: var(--r-l); background: var(--hue); color: var(--ink-on-hue); transition: opacity var(--move), transform var(--move), filter var(--move); }
+#send { flex: none; display: grid; place-items: center; width: 36px; height: 36px; margin-left: 4px; border-radius: var(--r-l); background: var(--hue); color: var(--ink-on-hue); transition: opacity var(--move), transform var(--move), filter var(--move); }
+#send svg { stroke-width: 2.2; }
 #send:hover:not(:disabled) { filter: brightness(1.08); }
 #send:active:not(:disabled) { transform: translateY(1px); }
 #send:disabled { background: var(--high); color: var(--faint); opacity: 1; }
 
-.signed-out .dock, .signed-out select, .signed-out #log, .signed-out #older { display: none; }
+/* Going with the next message. */
+#attachments, #uses { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 2px 4px; max-height: 132px; overflow-y: auto; }
+.attached, .use { display: inline-flex; align-items: center; gap: 8px; max-width: 240px; padding: 4px 4px 4px 5px; border-radius: var(--r); background: var(--panel); box-shadow: inset 0 0 0 1px var(--line); font-size: 12.5px; }
+.attached img { width: 36px; height: 36px; border-radius: var(--r-s); object-fit: cover; }
+.attached .ext { width: 32px; height: 36px; }
+.attached-name { display: flex; flex-direction: column; min-width: 0; line-height: 1.35; }
+.attached-name b { font-weight: 550; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.attached-name small, .use small { color: var(--faint); font-size: 11px; }
+.use { padding-left: 10px; background: color-mix(in srgb, var(--hue) 13%, var(--panel)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 40%, transparent); }
+.use > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.attached button, .use button { flex: none; width: 22px; height: 22px; border-radius: var(--r-s); color: var(--faint); text-align: center; font-size: 11px; }
+.attached button:hover, .use button:hover { background: var(--high); color: var(--text); }
+
+#mentions { margin-bottom: 8px; max-height: min(300px, 40vh); overflow-y: auto; padding: 6px; border-radius: var(--r-l); background: var(--raised); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); }
+#mentions h5 { margin: 6px 8px 3px; color: var(--faint); font-size: 11px; font-weight: 600; }
+#mentions button { display: flex; align-items: baseline; gap: 10px; width: 100%; padding: 6px 8px; border-radius: var(--r); }
+#mentions button.on, #mentions button:hover { background: var(--high); }
+#mentions b { flex: none; font-weight: 550; font-size: 13px; }
+#mentions small { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--faint); font-size: 12px; }
+
+.used { display: flex; flex-wrap: wrap; gap: 5px; justify-content: flex-end; }
+.used span { padding: 1px 9px; border-radius: var(--r); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 45%, transparent); color: var(--soft); font-size: 11.5px; }
+img.going { max-width: 200px; max-height: 160px; border-radius: var(--r-l); }
+
+/* Tools Muse ran, between its messages. */
+.steps { display: flex; flex-direction: column; gap: 2px; margin-top: 14px; min-width: 0; font-size: 12.5px; color: var(--soft); }
+.step, .steps-earlier { min-width: 0; }
+.step-head { display: flex; align-items: center; gap: 9px; min-width: 0; padding: 3px 8px; border-radius: var(--r-s); list-style: none; }
+summary.step-head:hover { background: var(--panel); }
+summary.step-head::-webkit-details-marker { display: none; }
+.step-head b { flex: none; font-weight: 550; color: var(--text); }
+.step-detail { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--faint); }
+.step-where, .step-time { flex: none; color: var(--faint); font-size: 11px; }
+.step-where { padding: 0 7px; border-radius: var(--r-s); box-shadow: inset 0 0 0 1px var(--line); }
+.step-mark { flex: none; display: grid; place-items: center; width: 12px; height: 12px; font-size: 11px; line-height: 1; }
+.step.done .step-mark::before { content: "✓"; color: var(--good); }
+.step.failed .step-mark::before { content: "✕"; color: var(--bad); }
+.step.running .step-mark::before { content: ""; width: 8px; height: 8px; border-radius: 50%; border: 2px solid var(--hue); border-right-color: transparent; animation: spin 0.8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.step-full, .step pre, .result pre { margin: 2px 0 6px 29px; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.step pre, .result pre { padding: 8px 10px; border-radius: var(--r); background: var(--panel); font: 11.5px/1.55 var(--mono); }
+.steps-earlier > summary, .result summary { padding: 3px 8px; color: var(--faint); font-size: 12px; }
+.result { align-self: stretch; margin-top: 14px; }
+.result pre { margin-left: 8px; }
+.approval pre { margin: 0; max-height: 8em; overflow: auto; padding: 8px 10px; border-radius: var(--r); background: var(--canvas); font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+article.found > .body { box-shadow: 0 0 0 2px var(--hue); border-radius: var(--r); }
+
+#search { position: fixed; inset: 58px 0 0; z-index: 5; display: flex; flex-direction: column; gap: 10px; padding: 14px 22px; background: var(--canvas); }
+.search-head, #search-results { width: 100%; max-width: 760px; margin: 0 auto; }
+.search-head { display: flex; gap: 8px; }
+#search-box, #ask input { flex: 1; min-width: 0; height: 36px; padding: 0 12px; border: 1px solid var(--edge); border-radius: var(--r); background: var(--panel); color: var(--text); outline: none; font: inherit; }
+#search-box:focus, #ask input:focus { border-color: var(--focus); }
+#search-results { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.hit { flex: none; display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; border-radius: var(--r); background: var(--panel); }
+.hit:hover { background: var(--raised); }
+.hit-head { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--faint); }
+.hit-head b { color: var(--soft); }
+.hit-text { font-size: 13px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+
+#ask { width: min(380px, calc(100% - 40px)); padding: 20px; border: 0; border-radius: var(--r-xl); background: var(--raised); color: var(--text); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); }
+#ask::backdrop { background: rgba(6, 7, 10, 0.72); }
+#ask form { display: flex; flex-direction: column; gap: 12px; }
+#ask h3 { margin: 0; font: 400 24px/1.2 var(--serif); }
+#ask p { color: var(--soft); font-size: 13.5px; }
+#ask input { flex: none; }
+#ask .choices { justify-content: flex-end; }
+#ask .chip.danger { background: color-mix(in srgb, var(--bad) 16%, var(--panel)); box-shadow: inset 0 0 0 1px var(--bad); color: var(--bad); }
+
+#dropzone { position: fixed; inset: 8px; z-index: 20; display: none; place-items: center; border: 2px dashed var(--hue); border-radius: var(--r-xl); background: color-mix(in srgb, var(--canvas) 88%, transparent); pointer-events: none; }
+#dropzone p { font: 400 28px var(--serif); color: var(--hue); }
+body.dropping #dropzone { display: grid; }
+
+#starters { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; max-width: 420px; }
+#starters .chip { color: var(--soft); font-weight: 500; text-align: center; }
+
+.signed-out .dock, .signed-out .tools, .signed-out #log, .signed-out #older { display: none; }
 #signin { margin: auto; display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: 400px; padding: 24px; text-align: center; }
 #signin .mark { --size: 64px; margin-bottom: 4px; }
 #signin h2 { font: 400 28px/1.15 var(--serif); }
@@ -165,6 +253,7 @@ figcaption .look { color: var(--text); background: var(--high); }
 #viewer { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; background: var(--canvas); }
 .view-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .view-head h2 { flex: 1; min-width: 0; font: 500 18px/1.3 var(--serif); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#view-page { color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .view-head button { min-width: 30px; height: 30px; padding: 0 11px; border-radius: var(--r); box-shadow: inset 0 0 0 1px var(--edge); color: var(--soft); font-size: 12.5px; text-align: center; }
 .view-head button:hover { background: var(--raised); color: var(--text); }
 #view-body { flex: 1; min-height: 0; overflow: auto; padding: 18px; }
@@ -176,8 +265,23 @@ figcaption .look { color: var(--text); background: var(--high); }
 #view-body pre { margin: 0; font: 12.5px/1.65 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
 #view-body .table { overflow: auto; }
 #view-body > .note { margin-bottom: 10px; }
+#view-body.pdf { background: var(--panel); }
+.pdf { display: flex; flex-direction: column; gap: 14px; width: max-content; min-width: 100%; }
+.sheet { position: relative; flex: none; margin: 0 auto; background: #fff; border-radius: var(--r-s); overflow: hidden; box-shadow: 0 2px 14px rgba(0, 0, 0, 0.35); }
+.sheet canvas { display: block; width: 100%; height: 100%; }
+.sheet .note { padding: 20px; color: #555; }
+/* Invisible text over the drawing, so it can be selected (pdf.js). */
+.textLayer { position: absolute; inset: 0; overflow: clip; line-height: 1; text-align: initial; text-size-adjust: none; transform-origin: 0 0; user-select: text; --min-font-size: 1; --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size)); --min-font-size-inv: calc(1 / var(--min-font-size)); }
+.textLayer :is(span, br) { position: absolute; color: transparent; white-space: pre; cursor: text; transform-origin: 0% 0%; }
+.textLayer > :not(.markedContent), .textLayer .markedContent span:not(.markedContent) { --font-height: 0; --scale-x: 1; --rotate: 0deg; font-size: calc(var(--text-scale-factor) * var(--font-height)); transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv)); }
+.textLayer .markedContent { display: contents; }
 
+@media (max-width: 560px) {
+  .who span, .hint { visibility: hidden; }
+  .step-where { display: none; }
+}
 @media (max-width: 460px) {
   header, main, .dock { padding-left: 14px; padding-right: 14px; }
   .who span { display: none; }
+  header .mark { display: none; }
 }
