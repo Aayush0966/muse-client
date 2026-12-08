@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import "@fontsource-variable/figtree";
 import "@fontsource-variable/newsreader";
+import "@fontsource-variable/newsreader/wght-italic.css";
 import "./App.css";
 import { AskMuse } from "./components/AskMuse";
+import { Avatars } from "./components/bits";
 import { Palette, type Command } from "./components/Palette";
 import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
@@ -27,7 +29,8 @@ import type { Account, AgentConfig, Approvals, AttachedFile, TabStatus, View } f
 import { SettingsView } from "./views/SettingsView";
 import { SharedView } from "./views/SharedView";
 import { SkillsView } from "./views/SkillsView";
-import { ToolsView } from "./views/ToolsView";
+import { TasksView } from "./views/TasksView";
+import { UsageView } from "./views/UsageView";
 
 type ShellState = { accounts: Account[]; activeId: string };
 
@@ -38,6 +41,40 @@ function initialState(): ShellState {
   return { accounts, activeId };
 }
 
+/** Each account's Muse picture, fetched again when it changes. */
+function useAvatars(tabs: TabStatus[]) {
+  const [pictures, setPictures] = useState<Record<string, string>>({});
+  const wanted = tabs
+    .filter((t) => t.kind === "chat" && t.avatar)
+    .map((t) => `${t.account_id}:${t.avatar}`)
+    .sort()
+    .join(",");
+  useEffect(() => {
+    let stale = false;
+    const made: string[] = [];
+    void Promise.all(
+      wanted.split(",").filter(Boolean).map(async (entry) => {
+        const account = entry.slice(0, entry.lastIndexOf(":"));
+        try {
+          const url = URL.createObjectURL(new Blob([await invoke<ArrayBuffer>("muse_avatar", { account })]));
+          made.push(url);
+          return [account, url] as const;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((found) => {
+      if (!stale) setPictures(Object.fromEntries(found.filter((f) => f !== null)));
+    });
+    return () => {
+      stale = true;
+      // After the new pictures are on screen.
+      window.setTimeout(() => made.forEach(URL.revokeObjectURL), 5000);
+    };
+  }, [wanted]);
+  return pictures;
+}
+
 export default function App() {
   const [shell, setShell] = useState<ShellState>(initialState);
   const { accounts, activeId } = shell;
@@ -45,7 +82,6 @@ export default function App() {
   const [attached, setAttached] = useState<AttachedFile[]>(loadAttached);
   const [tabs, setTabs] = useState<TabStatus[]>([]);
   const [view, setView] = useState<View | null>(null);
-  const [toolFocus, setToolFocus] = useState<string | null>(null);
   const [palette, setPalette] = useState(false);
   const [asking, setAsking] = useState<{ tabId: string; accountId: string } | null>(null);
 
@@ -112,6 +148,7 @@ export default function App() {
   const [approvals] = useCommand<Approvals>("get_approvals", {}, "approvals://changed");
   const [config] = useCommand<AgentConfig>("get_agent_config", { accounts: accounts.map((a) => a.id) }, "agents://changed");
 
+  const avatars = useAvatars(tabs);
   const chatOf = (id: string) => tabs.find((t) => t.kind === "chat" && t.account_id === id);
   const shownTab = (id: string) => tabs.find((t) => t.account_id === id && t.shown);
   const museNameOf = (id: string) => chatOf(id)?.muse_name;
@@ -137,9 +174,8 @@ export default function App() {
     setView(null);
     void invoke("open_tab", { accountId: activeId, url, show: true }).catch(console.error);
   }
-  function openView(next: View, tool: string | null = null) {
-    setToolFocus(tool);
-    setView((current) => (current === next && !tool ? null : next));
+  function openView(next: View) {
+    setView((current) => (current === next ? null : next));
   }
   const backToChat = () => show(activeId, activeId);
 
@@ -221,24 +257,18 @@ export default function App() {
       hint: "Action",
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
-    ...(["tools", "skills", "shared", "settings"] as View[]).map((v) => ({
+    ...(["skills", "tasks", "shared", "usage", "settings"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
       run: () => openView(v),
     })),
-    ...(config?.plugins ?? []).map((p) => ({
-      key: `tool-${p.name}`,
-      label: p.title,
-      hint: `Tool, ${p.group}`,
-      run: () => openView("tools", p.name),
-    })),
   ];
 
   const inboxCount = Object.values(config?.inbox ?? {}).reduce((sum, n) => sum + n, 0);
-  const current = shownTab(activeId);
 
   return (
+    <Avatars.Provider value={avatars}>
     <div className="app" style={{ gridTemplateColumns: `${SIDEBAR_WIDTH_PX}px minmax(0, 1fr)` }}>
       <Sidebar
         accounts={accounts}
@@ -257,17 +287,10 @@ export default function App() {
       />
 
       <main className="content">
-        {view === "tools" && (
-          <ToolsView
-            accounts={accounts}
-            activeId={activeId}
-            museName={nameOf(activeId)}
-            currentUrl={current?.kind === "page" ? current.url : ""}
-            focus={toolFocus}
-            onSent={backToChat}
-          />
+        {view === "skills" && <SkillsView accounts={accounts} activeId={activeId} museNameOf={museNameOf} />}
+        {view === "tasks" && (
+          <TasksView accounts={accounts} activeId={activeId} museNameOf={museNameOf} onWritten={backToChat} />
         )}
-        {view === "skills" && <SkillsView accounts={accounts} activeId={activeId} />}
         {view === "shared" && (
           <SharedView
             accounts={accounts}
@@ -278,9 +301,11 @@ export default function App() {
             onSent={backToChat}
           />
         )}
+        {view === "usage" && <UsageView accounts={accounts} museNameOf={museNameOf} />}
         {view === "settings" && (
           <SettingsView
             accounts={accounts}
+            museNameOf={museNameOf}
             onAdd={() => {
               const account: Account = { id: crypto.randomUUID(), label: `Account ${accounts.length + 1}` };
               setShell({ accounts: [...accounts, account], activeId: account.id });
@@ -301,6 +326,7 @@ export default function App() {
                 tab={shownTab(id)}
                 hue={hueFor(accounts, id)}
                 museName={nameOf(id)}
+                shortName={museNameOf(id) || (accounts.find((a) => a.id === id)?.label ?? "Muse")}
                 onAsk={() => setAsking({ tabId: shownTab(id)?.tab_id ?? id, accountId: id })}
               />
             ))}
@@ -319,5 +345,6 @@ export default function App() {
         />
       )}
     </div>
+    </Avatars.Provider>
   );
 }

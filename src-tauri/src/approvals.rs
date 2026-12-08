@@ -20,7 +20,7 @@ const MAX_HISTORY: usize = 60;
 const NOTIFICATION_DETAIL: usize = 180;
 const CHANGED_EVENT: &str = "approvals://changed";
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, PartialEq)]
 pub(crate) struct Request {
     pub(crate) id: u64,
     pub(crate) account: Option<String>,
@@ -69,10 +69,35 @@ fn now() -> u64 {
 fn changed(app: &AppHandle) {
     let _ = app.emit(CHANGED_EVENT, ());
     super::tabs::changed(app);
+    // The chats show these questions too.
+    crate::gateway::service::publish_all(app);
+}
+
+/// Questions from tools on this computer waiting for `account`.
+pub(crate) fn local_for(app: &AppHandle, account: &str) -> Vec<Request> {
+    app.state::<Approvals>()
+        .0
+        .lock()
+        .map(|inner| {
+            inner
+                .pending
+                .iter()
+                .filter(|(r, reply)| matches!(reply, Reply::Local(_)) && r.account.as_deref() == Some(account))
+                .map(|(r, _)| r.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn waiting(app: &AppHandle) -> bool {
     app.state::<Approvals>().0.lock().is_ok_and(|i| !i.pending.is_empty())
+}
+
+pub(crate) fn waiting_for(app: &AppHandle, account: &str) -> bool {
+    app.state::<Approvals>()
+        .0
+        .lock()
+        .is_ok_and(|i| i.pending.iter().any(|(request, _)| request.account.as_deref() == Some(account)))
 }
 
 /// Add a line to the activity list (newest first).

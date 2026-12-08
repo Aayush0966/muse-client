@@ -5,25 +5,29 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>New tab</title>
     <style>
+      /* Same dark studio tokens as src/tokens.css; this page is served as is. */
       @font-face { font-family: Figtree; src: url("/figtree.woff2") format("woff2"); font-weight: 300 900; }
       * { box-sizing: border-box; }
-      html, body { height: 100%; margin: 0; background: #121318; color: #ecebf1; font: 14px Figtree, system-ui, sans-serif; color-scheme: dark; }
+      html, body { height: 100%; margin: 0; background: #0e0f14; color: #eeedf3; font: 14px/1.5 Figtree, system-ui, sans-serif; color-scheme: dark; }
       body { display: flex; align-items: center; justify-content: center; padding: 24px; }
-      main { width: 100%; max-width: 520px; display: flex; flex-direction: column; gap: 16px; }
-      input { width: 100%; height: 46px; padding: 0 18px; border-radius: 23px; border: 1px solid #2a2d38; background: #17181f; color: inherit; font: inherit; outline: none; }
-      input:focus { border-color: #9db4ff; }
-      nav { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; }
-      a { padding: 6px 12px; border-radius: 8px; color: #a2a3b1; text-decoration: none; }
-      a:hover, a:focus-visible { background: #1f212a; color: #ecebf1; }
+      main { width: 100%; max-width: 560px; display: flex; flex-direction: column; gap: 22px; margin-bottom: 8vh; }
+      h1 { margin: 0; font: 400 36px/1.15 "Newsreader Variable", Newsreader, Georgia, serif; text-align: center; }
+      input { width: 100%; height: 52px; padding: 0 20px; border: 0; border-radius: 18px; background: #1c1e27; box-shadow: inset 0 0 0 1px rgba(255,255,255,0.14), 0 18px 48px -12px rgba(0,0,0,0.65); color: inherit; font: 15px Figtree, system-ui, sans-serif; outline: none; transition: box-shadow 140ms; }
+      input:focus { box-shadow: inset 0 0 0 1px #c3ceff, 0 18px 48px -12px rgba(0,0,0,0.65); }
+      input::placeholder { color: #8f90a3; }
+      nav { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
+      a { padding: 7px 14px; border-radius: 9px; color: #b7b7c8; text-decoration: none; box-shadow: inset 0 0 0 1px rgba(255,255,255,0.075); transition: background 140ms, color 140ms; }
+      a:hover, a:focus-visible { background: #1c1e27; color: #eeedf3; }
+      a:focus-visible { outline: 2px solid #c3ceff; outline-offset: 2px; }
     </style>
   </head>
   <body>
     <main>
+      <h1>Open a page</h1>
       <form id="go-form">
         <input id="addr" type="text" autocomplete="off" spellcheck="false" aria-label="Address or search" placeholder="Search or enter an address" autofocus />
       </form>
-      <nav>
-        <a href="https://muse.ai">Muse</a>
+      <nav aria-label="Shortcuts">
         <a href="https://www.google.com">Google</a>
         <a href="https://github.com">GitHub</a>
         <a href="https://mail.google.com">Mail</a>

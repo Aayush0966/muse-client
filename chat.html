@@ -7,24 +7,113 @@
   </head>
   <body>
     <header>
-      <select id="chats" aria-label="Conversation"><option value="">Main chat</option></select>
+      <span class="mark" id="mark" aria-hidden="true"></span>
+      <div class="who">
+        <h1 id="muse">Muse</h1>
+        <span id="account"></span>
+      </div>
       <span id="state" role="status"></span>
+      <nav class="tools">
+        <select id="chats" aria-label="Conversation"><option value="">Main chat</option></select>
+        <button id="chat-rename" class="icon" type="button" aria-label="Rename chat" title="Rename chat" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4" /></svg>
+        </button>
+        <button id="chat-delete" class="icon" type="button" aria-label="Delete chat" title="Delete chat" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13M10 11v5M14 11v5" /></svg>
+        </button>
+        <button id="chat-search" class="icon" type="button" aria-label="Search messages" title="Search (Ctrl+F)">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5a6 6 0 1 0 0 12 6 6 0 0 0 0-12zM20 20l-4.5-4.5" /></svg>
+        </button>
+        <button id="chat-new" class="icon" type="button" aria-label="New chat" title="New chat">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+        </button>
+      </nav>
+      <div class="thread" id="thread"></div>
     </header>
+    <section id="search" hidden aria-label="Search messages">
+      <div class="search-head">
+        <input id="search-box" type="search" placeholder="Search every chat with this Muse" aria-label="Search" />
+        <button id="search-close" class="icon" type="button" aria-label="Close search">✕</button>
+      </div>
+      <div id="search-results"></div>
+    </section>
     <main id="scroll">
-      <button id="older" class="quiet" hidden>Load earlier messages</button>
+      <section id="signin" hidden>
+        <span class="mark" aria-hidden="true"></span>
+        <h2></h2>
+        <p></p>
+        <button id="signin-web" type="button">Sign in with muse.ai</button>
+        <div id="signin-sources"></div>
+        <p id="signin-status" role="status" hidden></p>
+      </section>
+      <button id="older" type="button" hidden>Load earlier messages</button>
       <div id="log" aria-live="polite"></div>
-      <p id="empty" hidden></p>
-      <div id="working" hidden><i></i><i></i><i></i></div>
+      <div id="empty">
+        <span class="mark" aria-hidden="true"></span>
+        <h2></h2>
+        <p></p>
+        <div id="starters" hidden></div>
+      </div>
     </main>
-    <div id="approvals"></div>
-    <footer>
-      <p id="problem" role="alert" hidden></p>
-      <div id="quote" hidden><span></span><button class="quiet" aria-label="Cancel reply">✕</button></div>
-      <form>
-        <textarea id="box" rows="1" aria-label="Message Muse" placeholder="Message Muse"></textarea>
-        <button id="send" type="submit">Send</button>
+    <div class="dock">
+      <button id="jump" type="button" hidden>Jump to latest</button>
+      <div id="approvals"></div>
+      <footer>
+        <div id="working" hidden>
+          <span class="pulse" aria-hidden="true"></span>
+          <span id="doing" role="status"></span>
+          <button id="stop" type="button">Stop</button>
+        </div>
+        <p id="problem" role="alert" hidden></p>
+        <div id="quote" hidden><span></span><button type="button" aria-label="Cancel reply">✕</button></div>
+        <div id="mentions" role="listbox" aria-label="Skills and tools" hidden></div>
+        <form id="composer">
+          <div id="uses" hidden></div>
+          <div id="attachments" hidden></div>
+          <textarea id="box" rows="1" aria-label="Message Muse" placeholder="Message Muse"></textarea>
+          <div class="actions">
+            <button id="attach" class="icon" type="button" aria-label="Attach files" title="Attach files, or paste or drop them">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5l-7.8 7.8a5 5 0 0 1-7-7l8.5-8.5a3.3 3.3 0 0 1 4.700 4.700L10 16.900a1.700 1.700 0 0 1-2.400-2.400l7.600-7.600" /></svg>
+            </button>
+            <button id="use" class="icon" type="button" aria-label="Use a skill or tool" title="Use a skill or tool (type / or @)" aria-expanded="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.200 6.300L20.500 12l-6.300 2.700L12 21l-2.200-6.300L3.500 12l6.300-2.700z" /></svg>
+            </button>
+            <span class="hint">Enter to send · Shift+Enter for a new line</span>
+            <button id="mic" class="icon" type="button" aria-label="Dictate a message" title="Dictate (Escape cancels)" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" /></svg>
+            </button>
+            <button id="send" type="submit" aria-label="Send message" title="Send (Enter)" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6" /></svg>
+            </button>
+          </div>
+          <input id="picker" type="file" multiple hidden />
+        </form>
+      </footer>
+    </div>
+    <div id="dropzone" aria-hidden="true"><p>Drop to attach</p></div>
+    <div id="viewer" role="dialog" aria-modal="true" aria-labelledby="view-name" hidden>
+      <div class="view-head">
+        <h2 id="view-name"></h2>
+        <span id="view-page" hidden></span>
+        <button id="view-out" type="button" aria-label="Zoom out" hidden>−</button>
+        <button id="view-in" type="button" aria-label="Zoom in" hidden>+</button>
+        <button id="view-open" type="button" hidden>Open outside</button>
+        <button id="view-save" type="button">Save</button>
+        <button id="view-close" type="button" aria-label="Close">✕</button>
+      </div>
+      <div id="view-body"></div>
+    </div>
+    <dialog id="ask">
+      <form method="dialog">
+        <h3></h3>
+        <p></p>
+        <input type="text" maxlength="80" aria-label="Name" />
+        <div class="choices">
+          <button class="chip" value="cancel" formnovalidate>Cancel</button>
+          <button class="chip allow" value="ok">OK</button>
+        </div>
       </form>
-    </footer>
+    </dialog>
     <script type="module" src="/src/chat/main.ts"></script>
   </body>
 </html>

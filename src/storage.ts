@@ -4,9 +4,6 @@ export const STORAGE_ACCOUNTS = "muse-client.accounts";
 export const STORAGE_ACTIVE = "muse-client.activeId";
 export const STORAGE_SPLIT = "muse-client.split";
 export const STORAGE_ATTACHED = "muse-client.attached";
-// The GitHub repo to check for releases. Set this to the real repo once the
-// project is published; until then the check reports "no releases found".
-export const UPDATE_REPO = "Aayush0966/muse-client";
 // Must match SIDEBAR_WIDTH in src-tauri/src/lib.rs.
 export const SIDEBAR_WIDTH_PX = 256;
 // Must match TABSTRIP_HEIGHT in src-tauri/src/lib.rs.
