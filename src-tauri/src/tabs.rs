@@ -8,7 +8,7 @@
 // No polling loop: every change emits `tabs://changed`, and the sidebar
 // re-reads `get_tabs_status`, scheduling one re-read for when a "working"
 // state expires.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -24,8 +24,9 @@ const CHANGED_EVENT: &str = "tabs://changed";
 
 #[derive(Default)]
 struct Tab {
-    last_action: Option<Instant>,
-    /// Like last_action, but never cleared: picks an account's default tab.
+    active: BTreeMap<u64, (String, &'static str)>,
+    recent: HashMap<String, (Instant, &'static str)>,
+    /// Picks an account's default tab.
     last_used: Option<Instant>,
     /// Whether the account's Muse is busy, as its chat reports it.
     web_working: bool,
@@ -49,6 +50,7 @@ struct Tab {
 #[derive(Default)]
 struct Inner {
     tabs: HashMap<String, Tab>,
+    next_action: u64,
     /// Per-Muse tab the bridge acted on most recently (`muse_account_id -> tab_id`).
     muse_tabs: HashMap<String, String>,
     /// "Take over all": Muse may not open new tabs either.
@@ -57,6 +59,13 @@ struct Inner {
 
 #[derive(Default)]
 pub(crate) struct Tabs(Mutex<Inner>);
+
+#[derive(Serialize)]
+struct MuseActivity {
+    account_id: String,
+    name: Option<String>,
+    action: Option<&'static str>,
+}
 
 #[derive(Serialize)]
 pub(crate) struct TabStatus {
@@ -75,6 +84,7 @@ pub(crate) struct TabStatus {
     muse_here: bool,
     /// Account id of the Muse currently marked as here on this tab.
     muse_by: Option<String>,
+    muses: Vec<MuseActivity>,
     /// Assistant/Muse name extracted from this account's Muse chat, if found.
     muse_name: Option<String>,
     /// The tab its account's pane shows.
@@ -132,11 +142,10 @@ pub(crate) fn begin_action(
     app: &AppHandle,
     id: &str,
     agent: Option<&str>,
-) -> Result<(), &'static str> {
-    let actor = agent
-        .map(str::to_string)
-        .unwrap_or_else(|| super::pages::account_of(app, id).unwrap_or_else(|| id.to_string()));
-    let verdict = with(app, |inner| {
+    action: &'static str,
+) -> Result<Action, &'static str> {
+    let actor = actor_for(app, id, agent);
+    let token = with(app, |inner| {
         let tab = inner.tabs.entry(id.to_string()).or_default();
         if tab.takeover {
             return Err(TAKEOVER_ERROR);
@@ -144,16 +153,50 @@ pub(crate) fn begin_action(
         if tab.claimed_by.as_deref().is_some_and(|owner| Some(owner) != agent) {
             return Err(CLAIMED_ERROR);
         }
-        tab.last_action = Some(Instant::now());
-        tab.last_used = tab.last_action;
-        inner.muse_tabs.insert(actor, id.to_string());
-        Ok(())
+        inner.next_action += 1;
+        tab.active.insert(inner.next_action, (actor.clone(), action));
+        tab.last_used = Some(Instant::now());
+        inner.muse_tabs.insert(actor.clone(), id.to_string());
+        Ok(inner.next_action)
     })
-    .ok_or("could not read tab state")?;
-    verdict?;
+    .ok_or("could not read tab state")??;
     super::pages::touch(app, &[id.to_string()]);
     changed(app);
-    Ok(())
+    Ok(Action { app: app.clone(), tab: id.to_string(), actor, token })
+}
+
+pub(crate) fn actor_for(app: &AppHandle, id: &str, agent: Option<&str>) -> String {
+    agent.filter(|actor| super::pages::account_of(app, actor).as_deref() == Some(*actor))
+        .map(String::from)
+        .unwrap_or_else(|| super::pages::account_of(app, id).unwrap_or_else(|| id.to_string()))
+}
+
+/// Keep the action visible while it runs, including slow page loads and waits.
+pub(crate) struct Action {
+    app: AppHandle,
+    tab: String,
+    pub(crate) actor: String,
+    token: u64,
+}
+
+impl Drop for Action {
+    fn drop(&mut self) {
+        let ended = with(&self.app, |inner| {
+            let tab = inner.tabs.get_mut(&self.tab)?;
+            let (actor, action) = tab.active.remove(&self.token)?;
+            tab.recent.insert(actor, (Instant::now(), action));
+            Some(())
+        });
+        if ended == Some(Some(())) {
+            changed(&self.app);
+        }
+    }
+}
+
+pub(crate) fn muse_name(app: &AppHandle, actor: &str) -> String {
+    with(app, |inner| inner.tabs.get(actor).and_then(|tab| tab.muse_name.clone()))
+        .flatten()
+        .unwrap_or_else(|| super::account_label(app, actor))
 }
 
 /// Claim a tab for one agent, so the other Muse's actions on it get 409.
@@ -202,17 +245,6 @@ pub(crate) fn slept(app: &AppHandle, id: &str, asleep: bool) {
     changed(app);
 }
 
-/// Called by the bridge after an action on `id` succeeded, so a slow
-/// action keeps the tab "working" for the full window after it finishes.
-pub(crate) fn finish_action(app: &AppHandle, id: &str) {
-    with(app, |inner| {
-        if let Some(tab) = inner.tabs.get_mut(id) {
-            tab.last_action = Some(Instant::now());
-        }
-    });
-    changed(app);
-}
-
 /// Call a specific Muse (`agent`) to work on tab `id`: clears takeover,
 /// sets `muse_here` and `last_used` on `id`, and touches sleep timer.
 pub(crate) fn summon(app: &AppHandle, id: &str, agent: &str) {
@@ -237,13 +269,15 @@ pub(crate) fn may_open(app: &AppHandle) -> Result<(), &'static str> {
 }
 
 /// A new page tab: `unseen` marks one opened in the background.
-pub(crate) fn page_opened(app: &AppHandle, id: &str, account: &str, by_muse: bool, unseen: bool) {
+pub(crate) fn page_opened(app: &AppHandle, id: &str, account: &str, actor: Option<&str>, unseen: bool) {
+    let by_muse = actor.is_some();
     with(app, |inner| {
         let tab = inner.tabs.entry(id.to_string()).or_default();
         tab.by_muse = by_muse;
         tab.unseen = unseen;
-        if by_muse {
-            inner.muse_tabs.insert(account.to_string(), id.to_string());
+        if let Some(actor) = actor {
+            tab.recent.insert(actor.to_string(), (Instant::now(), "Opening page"));
+            inner.muse_tabs.insert(actor.to_string(), id.to_string());
         }
     });
     event(
@@ -421,12 +455,40 @@ pub(crate) fn request_attention(app: &AppHandle, id: &str, message: String) {
     changed(app);
 }
 
-/// The bridge acted on this tab within the last few seconds.
-pub(crate) fn is_working(app: &AppHandle, id: &str) -> bool {
+/// The latest Muse action still running or just finished in this tab.
+pub(crate) fn working_actor(app: &AppHandle, id: &str) -> Option<String> {
     with(app, |inner| {
-        inner.tabs.get(id).and_then(|t| t.last_action).is_some_and(|at| at.elapsed() < WORKING_FOR)
-    })
-    .unwrap_or(false)
+        let tab = inner.tabs.get(id)?;
+        if tab.takeover { return None }
+        tab.active.values().next_back().map(|(actor, _)| actor)
+            .or_else(|| tab.recent.iter().filter(|(_, (at, _))| at.elapsed() < WORKING_FOR)
+                .max_by_key(|(_, (at, _))| *at).map(|(actor, _)| actor))
+            .cloned()
+    }).flatten()
+}
+
+fn tab_muses(inner: &Inner, id: &str, now: Instant) -> Vec<MuseActivity> {
+    let mut actors: HashMap<&str, Option<&'static str>> = inner.muse_tabs.iter()
+        .filter(|(_, tab)| *tab == id)
+        .map(|(actor, _)| (actor.as_str(), None))
+        .collect();
+    if let Some(tab) = inner.tabs.get(id) {
+        for (actor, (at, action)) in &tab.recent {
+            if now.saturating_duration_since(*at) < WORKING_FOR {
+                actors.insert(actor, Some(action));
+            }
+        }
+        for (actor, action) in tab.active.values() {
+            actors.insert(actor, Some(action));
+        }
+    }
+    let mut muses: Vec<_> = actors.into_iter().map(|(actor, action)| MuseActivity {
+        account_id: actor.to_string(),
+        name: inner.tabs.get(actor).and_then(|t| t.muse_name.clone()),
+        action,
+    }).collect();
+    muses.sort_by(|a, b| a.action.is_none().cmp(&b.action.is_none()).then(a.account_id.cmp(&b.account_id)));
+    muses
 }
 
 /// Of `candidates`, the tab the bridge used most recently, if any.
@@ -516,37 +578,29 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
             })
         })
         .collect();
-    let now = Instant::now();
     with(&app, |inner| {
+        let now = Instant::now();
         // Forget closed tabs and removed accounts.
         inner.tabs.retain(|id, _| list.iter().any(|(t, ..)| t == id));
-        inner.muse_tabs.retain(|_, tid| list.iter().any(|(t, ..)| t == tid));
+        inner.muse_tabs.retain(|actor, tid| accounts.contains(actor) && list.iter().any(|(t, ..)| t == tid));
+        for tab in inner.tabs.values_mut() {
+            tab.active.retain(|_, (actor, _)| accounts.contains(actor));
+            tab.recent.retain(|actor, (at, _)| accounts.contains(actor) && now.duration_since(*at) < WORKING_FOR);
+        }
         list.iter()
             .zip(urls)
             .zip(asleep)
             .map(|(((id, account, kind, shown), url), sleeping)| {
                 let tab = inner.tabs.get(id);
-                let left = tab
-                    .and_then(|t| t.last_action)
-                    .map(|at| WORKING_FOR.saturating_sub(now.duration_since(at)))
-                    .unwrap_or_default();
+                let left = tab.into_iter().flat_map(|t| t.recent.values())
+                    .map(|(at, _)| WORKING_FOR.saturating_sub(now.duration_since(*at)))
+                    .min().unwrap_or_default();
                 let takeover = tab.is_some_and(|t| t.takeover);
                 let web_working = tab.is_some_and(|t| t.web_working);
-                let working = !takeover && (web_working || !left.is_zero());
-                let muse_by = inner
-                    .muse_tabs
-                    .get(account)
-                    .is_some_and(|tid| tid == id)
-                    .then(|| account.clone())
-                    .or_else(|| {
-                        inner
-                            .muse_tabs
-                            .iter()
-                            .find(|(_, tid)| tid.as_str() == id.as_str())
-                            .map(|(acc, _)| acc.clone())
-                    });
-                let muse_owner = muse_by.as_deref().unwrap_or(account.as_str());
-                let muse_name = inner.tabs.get(muse_owner).and_then(|t| t.muse_name.clone());
+                let muses = tab_muses(inner, id, now);
+                let working = !takeover && (web_working || muses.iter().any(|m| m.action.is_some()));
+                let muse_by = muses.first().map(|m| m.account_id.clone());
+                let muse_name = inner.tabs.get(account).and_then(|t| t.muse_name.clone());
                 let title = tab.and_then(|t| t.title.clone()).or_else(|| {
                     if *kind == "page" && url.is_empty() && sleeping.is_none() {
                         Some("New tab".to_string())
@@ -571,6 +625,7 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
                     takeover,
                     muse_here: muse_by.is_some(),
                     muse_by,
+                    muses,
                     muse_name,
                     shown: *shown,
                     by_muse: tab.is_some_and(|t| t.by_muse),
@@ -592,13 +647,20 @@ fn set_takeover(app: &AppHandle, ids: &[String], on: bool) {
             let tab = inner.tabs.entry(id.clone()).or_default();
             tab.takeover = on;
             // Taking over ends "working" at once; Done starts from Idle.
-            tab.last_action = None;
+            tab.active.clear();
+            tab.recent.clear();
             if on {
                 tab.attention = None;
             }
         }
+        if on {
+            inner.muse_tabs.retain(|_, tab| !ids.contains(tab));
+        }
     });
     for id in ids {
+        if on && super::pages::is_page_id(id) {
+            super::bridge::clear_cursor(app, id);
+        }
         event(if on { "takeover" } else { "handed_back" }, serde_json::json!({"tab_id": id}));
     }
     changed(app);
@@ -677,12 +739,24 @@ mod tests {
     #[test]
     fn muse_here_is_tracked_per_account() {
         let mut inner = Inner::default();
+        let now = Instant::now();
         inner.muse_tabs.insert("acct-1".into(), "page-1".into());
         inner.muse_tabs.insert("acct-2".into(), "page-2".into());
-        assert_eq!(inner.muse_tabs.get("acct-1").map(String::as_str), Some("page-1"));
-        assert_eq!(inner.muse_tabs.get("acct-2").map(String::as_str), Some("page-2"));
-        inner.muse_tabs.retain(|_, tab| tab != "page-1");
-        assert!(!inner.muse_tabs.contains_key("acct-1"));
-        assert_eq!(inner.muse_tabs.get("acct-2").map(String::as_str), Some("page-2"));
+        apply_web_status(&mut inner, "acct-2", true, Some("Scout".into()));
+        let page = inner.tabs.entry("page-1".into()).or_default();
+        page.recent.insert("acct-1".into(), (now, "Clicking"));
+        page.active.insert(1, ("acct-2".into(), "Reading page"));
+
+        let muses = tab_muses(&inner, "page-1", now);
+        assert_eq!(muses.len(), 2);
+        assert_eq!(muses[0].action, Some("Clicking"));
+        assert_eq!(muses[1].name.as_deref(), Some("Scout"));
+        assert_eq!(muses[1].action, Some("Reading page"));
+        let later = tab_muses(&inner, "page-1", now + WORKING_FOR);
+        assert_eq!(later[0].account_id, "acct-2");
+        assert_eq!(later[0].action, Some("Reading page"));
+        assert_eq!(later[1].account_id, "acct-1");
+        assert_eq!(later[1].action, None);
+        assert_eq!(tab_muses(&inner, "page-2", now)[0].account_id, "acct-2");
     }
 }

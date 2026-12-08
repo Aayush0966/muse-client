@@ -13,6 +13,7 @@
     "allow-chat-sessions",
     "allow-chat-switch",
     "allow-chat-decide",
+    "allow-chat-approval-mode",
     "allow-chat-file",
     "allow-chat-save",
     "allow-chat-open",

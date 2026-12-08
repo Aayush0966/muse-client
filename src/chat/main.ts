@@ -41,10 +41,12 @@ type Message = {
 type Source = { id: string; label: string };
 type Decision = { kind: string; label: string; scope: string | null };
 type Approval = { id: string; title: string; summary: string; details: [string, string][]; options: Decision[] };
+type ApprovalMode = "ask" | "routine" | "all";
 type View = {
   session: string | null;
   messages: Message[];
   approvals: Approval[];
+  approval_mode: ApprovalMode;
   connection: "connecting" | "online" | "offline" | "expired" | "signed_out";
   error: string | null;
   name: string | null;
@@ -61,6 +63,8 @@ const scroller = $("scroll");
 const log = $("log");
 const box = $<HTMLTextAreaElement>("box");
 const quote = $("quote");
+const approvalMode = $<HTMLSelectElement>("approval-mode");
+let changingApproval: Promise<void> | null = null;
 
 // Only this webview's events and account (the module that names it would
 // triple the page).
@@ -167,6 +171,7 @@ async function send(
   attached: Attachment[] = [],
   mentions: Mention[] = [],
 ): Promise<boolean> {
+  const session = view?.session ?? null;
   const entry: Pending = {
     text,
     after: view?.messages[view.messages.length - 1]?.seq ?? 0,
@@ -177,6 +182,10 @@ async function send(
   problem(null);
   render(true);
   try {
+    if (changingApproval) {
+      await changingApproval;
+      if (view?.session !== session) throw new Error("The active chat changed before the message was sent.");
+    }
     await invoke("send_message", {
       message: text,
       inReplyTo,
@@ -715,6 +724,26 @@ function keepDraft() {
 }
 let lastError: string | null = null;
 
+approvalMode.addEventListener("change", (event) => {
+  if (!event.isTrusted || !view || changingApproval) return;
+  approvalMode.disabled = true;
+  const session = view.session;
+  const mode = approvalMode.value as ApprovalMode;
+  changingApproval = invoke("chat_approval_mode", { session, mode });
+  void changingApproval.then(
+    () => {
+      changingApproval = null;
+      approvalMode.disabled = !view || view.connection !== "online";
+    },
+    (error) => {
+      changingApproval = null;
+      approvalMode.value = view?.approval_mode ?? "ask";
+      approvalMode.disabled = !view || view.connection !== "online";
+      problem(error);
+    },
+  );
+});
+
 function show(next: View) {
   const switched = view !== null && view.session !== next.session;
   const opened = view === null || switched;
@@ -727,6 +756,8 @@ function show(next: View) {
   }
   const first = !view?.messages.length;
   const expired = next.connection === "expired" && view !== null && view.connection !== "expired";
+  if (opened || view?.approval_mode !== next.approval_mode) approvalMode.value = next.approval_mode;
+  approvalMode.disabled = changingApproval !== null || next.connection !== "online";
   view = next;
   if (opened) {
     box.value = localStorage.getItem(draftKey(next.session)) ?? "";

@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, EventTarget, Manager};
 use tokio::sync::Notify;
 
+use crate::approvals::ApprovalMode;
+
 use super::apptools::{self, Mention, Memory, Outcome};
 use super::chat::{self, Approval, Message};
 use super::conn::{Call, Gateway};
@@ -51,6 +53,7 @@ pub(crate) struct View {
     session: Option<String>,
     messages: Vec<Message>,
     approvals: Vec<Approval>,
+    approval_mode: ApprovalMode,
     /// "connecting", "online", "offline", "expired" or "signed_out".
     connection: &'static str,
     error: Option<String>,
@@ -79,6 +82,10 @@ struct Track {
     sent: Option<Instant>,
     replied: Option<Instant>,
     approvals_read: Option<Instant>,
+    approval_modes: HashMap<Option<String>, ApprovalMode>,
+    main_session_id: Option<String>,
+    /// Whether an automatic decision succeeded, until Muse drops the approval.
+    approval_attempts: HashMap<String, bool>,
     /// Text waiting to appear in the message box.
     draft: Option<String>,
     /// Status of each chat.
@@ -99,6 +106,7 @@ struct Track {
 pub(crate) struct Account {
     id: String,
     gateway: tokio::sync::Mutex<Option<Gateway>>,
+    deciding: tokio::sync::Mutex<()>,
     track: Mutex<Track>,
     wake: Notify,
     stopped: AtomicBool,
@@ -208,6 +216,7 @@ fn account(app: &AppHandle, id: &str) -> Result<Arc<Account>> {
     let created = Arc::new(Account {
         id: id.to_string(),
         gateway: Default::default(),
+        deciding: Default::default(),
         track: Mutex::new(Track {
             view: View { account: id.to_string(), connection: "connecting", ..View::default() },
             limit: PAGE_SIZE,
@@ -301,6 +310,10 @@ impl Account {
 
     fn view(&self) -> View {
         self.change(|t| t.view.clone()).unwrap_or_default()
+    }
+
+    fn approval_mode(&self, session: &Option<String>) -> ApprovalMode {
+        self.change(|t| t.approval_modes.get(session).copied()).flatten().unwrap_or_default()
     }
 
     /// The view with the live extras.
@@ -451,11 +464,8 @@ fn absorb(track: &mut Track, messages: Vec<Message>, newest: i64, now: Instant) 
 
 async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
     let gateway = account.gateway(app).await?;
-    let (session, limit, named, approvals_due) = account
-        .change(|t| {
-            let due = t.approvals_read.is_none_or(|at| at.elapsed() > Duration::from_secs(if t.view.working { 3 } else { 9 }));
-            (t.view.session.clone(), t.limit, t.view.name.is_some(), due)
-        })
+    let (session, limit, named) = account
+        .change(|t| (t.view.session.clone(), t.limit, t.view.name.is_some()))
         .ok_or_else(|| Error::failed("chat", "state unavailable"))?;
     let (messages, newest) = match ops::history(&gateway, session.as_deref(), limit).await {
         // The side chat was deleted somewhere else.
@@ -476,8 +486,6 @@ async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
             Err(_) => None,
         }
     };
-    // A sentinel that fails must not take the chat down.
-    let waiting = if approvals_due { ops::approvals(&gateway).await.ok() } else { None };
     let fresh = account
         .change(|t| {
             // The user switched chats while this was loading.
@@ -490,24 +498,81 @@ async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
                 t.view.name = Some(name);
                 t.view.avatar = avatar_revision(&account.id);
             }
-            if approvals_due {
-                t.approvals_read = Some(Instant::now());
-            }
-            if let Some(waiting) = &waiting {
-                t.view.approvals = waiting.clone();
-            }
             t.view.working = is_working(t, Instant::now());
             if before == t.view { Vec::new() } else { fresh_or_marker(fresh) }
         })
         .unwrap_or_default();
-    if let Some(waiting) = waiting {
-        crate::approvals::sync_muse(app, &account.id, &waiting);
-    }
     announce(app, account, &fresh);
     if fresh.iter().any(|m| m.role == "user" && m.tool_result.is_none()) {
         account.change(|t| t.rounds = 0);
     }
+    refresh_approvals(app, account, &gateway).await;
     Ok(())
+}
+
+async fn refresh_approvals(app: &AppHandle, account: &Account, gateway: &Gateway) {
+    let _deciding = account.deciding.lock().await;
+    let due = account.change(|t| {
+        let delay = Duration::from_secs(if t.view.working { 3 } else { 9 });
+        let due = t.approvals_read.is_none_or(|at| at.elapsed() > delay);
+        if due {
+            t.approvals_read = Some(Instant::now());
+        }
+        due
+    });
+    if due != Some(true) {
+        return;
+    }
+    let Ok(waiting) = ops::approvals(gateway).await else { return };
+    account.change(|t| t.approval_attempts.retain(|id, _| waiting.iter().any(|a| &a.id == id)));
+    let mut manual = Vec::new();
+    for approval in waiting {
+        if account.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        let attempt = account.change(|t| t.approval_attempts.get(&approval.id).copied()).flatten();
+        if attempt == Some(true) {
+            continue;
+        }
+        let mode = account.change(|t| approval_mode_for(t, &approval)).unwrap_or_default();
+        if let Some(option) = approval.once().filter(|_| attempt.is_none() && mode == ApprovalMode::All) {
+            let result = ops::decide(gateway, &approval, &option.kind, option.scope.as_deref()).await;
+            account.change(|t| t.approval_attempts.insert(approval.id.clone(), result.is_ok()));
+            match result {
+                Ok(()) => {
+                    crate::approvals::record(app, Some(&account.id), approval.title, "approved by chat preset");
+                    continue;
+                }
+                Err(error) => eprintln!("Muse automatic approval: {error}"),
+            }
+        }
+        manual.push(approval);
+    }
+    let changed = account.change(|t| {
+        if t.view.approvals == manual {
+            return false;
+        }
+        t.view.approvals = manual.clone();
+        true
+    });
+    crate::approvals::sync_muse(app, &account.id, &manual);
+    if changed == Some(true) {
+        account.publish(app);
+    }
+}
+
+fn approval_mode_for(track: &Track, approval: &Approval) -> ApprovalMode {
+    let session = approval.session.as_ref().or_else(|| {
+        let id = approval.message_id.as_deref()?;
+        track.view.messages.iter().any(|m| m.id == id).then_some(&track.view.session)
+    });
+    session.and_then(|id| {
+        if id.is_some() && *id == track.main_session_id {
+            track.approval_modes.get(&None)
+        } else {
+            track.approval_modes.get(id)
+        }
+    }).copied().unwrap_or_default()
 }
 
 /// Start whatever Muse newly asked the app to do in the open chat.
@@ -571,8 +636,10 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
             let text = "Stopped: too many steps without the user. Tell them where you are and wait.".to_string();
             Outcome { ok: false, text, image: None }
         } else {
-            let (app, id) = (app.clone(), account.id.clone());
-            tauri::async_runtime::spawn_blocking(move || apptools::run(&app, &id, &request))
+            let (app, account, session) = (app.clone(), account.clone(), session.clone());
+            tauri::async_runtime::spawn_blocking(move || {
+                apptools::run(&app, &account.id, &request, account.approval_mode(&session))
+            })
                 .await
                 .unwrap_or_else(|e| Outcome { ok: false, text: e.to_string(), image: None })
         };
@@ -782,6 +849,7 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
 }
 
 fn switch(track: &mut Track, session: Option<String>) {
+    track.view.approval_mode = track.approval_modes.get(&session).copied().unwrap_or_default();
     track.view.session = session;
     track.view.messages.clear();
     track.limit = PAGE_SIZE;
@@ -829,8 +897,8 @@ async fn send_with(
         return Err(Error::failed("chat.stream", "nothing to send"));
     }
     let account = account(app, id)?;
-    let gateway = account.gateway(app).await?;
     let session = account.view().session;
+    let gateway = account.gateway(app).await?;
     install_mentioned(app, &account, &gateway, mentions).await?;
     let add = |full: &mut String, block: &str| {
         if !block.is_empty() {
@@ -879,22 +947,59 @@ pub(crate) fn compose(app: &AppHandle, id: &str, text: &str) -> Result<()> {
 }
 
 /// Answer a Muse approval with one of the options it offered.
-pub(crate) async fn decide(app: &AppHandle, id: &str, approval: &str, kind: &str, scope: Option<&str>) -> Result<()> {
+pub(crate) async fn decide(
+    app: &AppHandle,
+    id: &str,
+    approval: &str,
+    kind: &str,
+    scope: Option<&str>,
+    expected: Option<&Approval>,
+) -> Result<()> {
     let account = account(app, id)?;
+    let _deciding = account.deciding.lock().await;
     let found = account
         .view()
         .approvals
         .into_iter()
         .find(|a| a.id == approval)
         .ok_or_else(|| Error::failed("egress.approval.decide", "that request is no longer waiting"))?;
+    if expected.is_some_and(|shown| shown != &found) {
+        return Err(Error::failed("egress.approval.decide", "that request changed; review it again"));
+    }
     let gateway = account.gateway(app).await?;
     ops::decide(&gateway, &found, kind, scope).await?;
     account.change(|t| {
         t.view.approvals.retain(|a| a.id != approval);
+        t.approval_attempts.insert(approval.to_string(), true);
         t.approvals_read = None;
     });
     crate::approvals::sync_muse(app, id, &account.view().approvals);
     account.publish(app);
+    account.wake.notify_one();
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn chat_approval_mode(
+    app: AppHandle,
+    webview: tauri::Webview,
+    session: Option<String>,
+    mode: ApprovalMode,
+) -> std::result::Result<(), String> {
+    let account = account(&app, &own(&webview)?).map_err(text)?;
+    let saved = account.change(|t| {
+        if t.view.session != session {
+            return false;
+        }
+        t.approval_modes.insert(session, mode);
+        t.view.approval_mode = mode;
+        t.approvals_read = None;
+        true
+    });
+    if saved != Some(true) {
+        return Err("The active chat changed. Choose a preset in the current chat.".into());
+    }
+    account.publish(&app);
     account.wake.notify_one();
     Ok(())
 }
@@ -1039,6 +1144,7 @@ pub(crate) async fn chat_delete(app: AppHandle, webview: tauri::Webview, session
     let account = account(&app, &own(&webview)?).map_err(text)?;
     ops::delete_session(&account.gateway(&app).await.map_err(text)?, &session).await.map_err(text)?;
     account.change(|t| {
+        t.approval_modes.remove(&Some(session.clone()));
         t.memory.marks.remove(&session);
         t.memory.introduced.remove(&session);
         t.log.retain(|a| a.session.as_deref() != Some(session.as_str()));
@@ -1149,12 +1255,18 @@ pub(crate) async fn get_history(app: AppHandle, webview: tauri::Webview) -> std:
 
 #[tauri::command]
 pub(crate) async fn chat_sessions(app: AppHandle, webview: tauri::Webview) -> std::result::Result<Value, String> {
-    let gateway = connected(&app, &own(&webview)?).await.map_err(text)?;
+    let account = account(&app, &own(&webview)?).map_err(text)?;
+    let gateway = account.gateway(&app).await.map_err(text)?;
     let reply = gateway.call("sessions.list", json!({})).await.map_err(text)?;
-    let sessions: Vec<Value> = reply["sessions"]
+    let sessions = reply["sessions"]
         .as_array()
         .into_iter()
-        .flatten()
+        .flatten();
+    let main = sessions.clone().find_map(|s| {
+        (s["is_thread"] == false).then(|| s["session_id"].as_str()).flatten().map(String::from)
+    });
+    account.change(|t| t.main_session_id = main);
+    let sessions: Vec<Value> = sessions
         .filter(|s| s["archived"] != Value::Bool(true) && s["is_thread"] == Value::Bool(true))
         .map(|s| json!({"id": s["session_id"], "title": s["title"], "unread": s["unread_count"]}))
         .collect();
@@ -1182,7 +1294,7 @@ pub(crate) async fn chat_decide(
     kind: String,
     scope: Option<String>,
 ) -> std::result::Result<(), String> {
-    decide(&app, &own(&webview)?, &approval, &kind, scope.as_deref()).await.map_err(text)
+    decide(&app, &own(&webview)?, &approval, &kind, scope.as_deref(), None).await.map_err(text)
 }
 
 async fn fetch(app: &AppHandle, id: &str, path: &str) -> std::result::Result<Vec<u8>, String> {
@@ -1370,7 +1482,7 @@ pub(crate) async fn chat_open(app: AppHandle, webview: tauri::Webview, url: Stri
     let id = own(&webview)?;
     let url = chat::web_link(&url).ok_or("only web links can be opened")?;
     let url = crate::pages::web_url(&url).map_err(|_| "not a web address".to_string())?;
-    let tab = crate::pages::open(&app, &id, url, false, true, None)?;
+    let tab = crate::pages::open(&app, &id, url, None, true, None)?;
     crate::notify::select(&app, &tab);
     Ok(())
 }
@@ -1589,6 +1701,25 @@ mod tests {
 
     fn message(seq: i64, role: &'static str, done: bool) -> Message {
         Message { seq, role, done, text: "x".into(), at_ms: ops::now_ms(), ..Message::default() }
+    }
+
+    #[test]
+    fn approve_all_only_applies_to_the_requesting_chat() {
+        let mut track = Track { main_session_id: Some("main-id".into()), ..Track::default() };
+        track.approval_modes.insert(None, ApprovalMode::Routine);
+        track.approval_modes.insert(Some("selected".into()), ApprovalMode::All);
+        switch(&mut track, Some("selected".into()));
+        assert_eq!(track.view.approval_mode, ApprovalMode::All);
+        switch(&mut track, Some("other".into()));
+        assert_eq!(track.view.approval_mode, ApprovalMode::Ask);
+        let reply = json!({"pending_approvals": [
+            {"approval_id": "selected", "session_scope_id": "selected"},
+            {"approval_id": "main", "session_id": "main-id"},
+            {"approval_id": "other", "session_id": "other"},
+            {"approval_id": "unknown"},
+        ]});
+        let modes: Vec<_> = chat::approvals(&reply, 0).iter().map(|a| approval_mode_for(&track, a)).collect();
+        assert_eq!(modes, [ApprovalMode::All, ApprovalMode::Routine, ApprovalMode::Ask, ApprovalMode::Ask]);
     }
 
     #[test]

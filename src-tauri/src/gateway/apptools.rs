@@ -254,7 +254,7 @@ fn clip(text: &str, most: usize) -> String {
 
 /// Do one request for `account`. Blocks (a question may wait for the user):
 /// never call it on an async worker or the main thread.
-pub fn run(app: &AppHandle, account: &str, request: &Value) -> Outcome {
+pub fn run(app: &AppHandle, account: &str, request: &Value, mode: crate::approvals::ApprovalMode) -> Outcome {
     let fail = |text: String| Outcome { ok: false, text, image: None };
     if let Some(error) = request["error"].as_str() {
         return fail(error.to_string());
@@ -274,10 +274,10 @@ pub fn run(app: &AppHandle, account: &str, request: &Value) -> Outcome {
     }
     let action = if matches!(name, "open" | "navigate") { "open_tab" } else { name };
     let result = if crate::bridge::is_app_action(action) {
-        crate::bridge::app_call(app, account, action, args)
+        crate::bridge::app_call(app, account, action, args, mode)
     } else {
         let params = request["params"].as_object().cloned().unwrap_or_default();
-        crate::bridge::app_plugin(app, account, name, params)
+        crate::bridge::app_plugin(app, account, name, params, mode)
     };
     match result {
         Err(error) => fail(error),

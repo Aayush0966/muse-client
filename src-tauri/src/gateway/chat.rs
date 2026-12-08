@@ -535,6 +535,10 @@ pub struct Approval {
     pub expires_at_ms: Option<i64>,
     pub revision: Option<i64>,
     pub options: Vec<Decision>,
+    #[serde(skip)]
+    pub session: Option<Option<String>>,
+    #[serde(skip)]
+    pub message_id: Option<String>,
 }
 
 impl Approval {
@@ -553,20 +557,30 @@ impl Approval {
         body
     }
 
+    pub fn once(&self) -> Option<&Decision> {
+        self.options.iter().find(|d| matches!(d.kind.as_str(), "allow_once" | "approve_once"))
+            .or_else(|| self.options.iter().find(|d| {
+                d.scope.is_none() && matches!(d.kind.as_str(), "allow" | "approve")
+            }))
+    }
+
     /// The option behind a plain Allow, "always allow", or Deny.
     pub fn pick(&self, allow: bool, always: bool) -> Option<&Decision> {
+        if allow && !always {
+            return self.once();
+        }
         let wanted = |d: &&Decision| {
             let kind = d.kind.as_str();
             if !allow {
                 kind.starts_with("deny") || kind.starts_with("reject")
             } else {
-                kind.starts_with("allow") && kind.contains("always") == always
+                kind.starts_with("allow_always")
             }
         };
-        // "allow once" before a wider one, plain "deny" before others.
+        // Plain "deny" before wider options.
         self.options
             .iter()
-            .find(|d| wanted(d) && (d.kind == "allow_once" || d.kind == "deny"))
+            .find(|d| !allow && d.kind == "deny")
             .or_else(|| self.options.iter().find(wanted))
     }
 }
@@ -643,6 +657,11 @@ fn approval(a: &Value, now_ms: i64) -> Option<Approval> {
             Decision { kind: "deny".into(), label: "Deny".into(), scope: None },
         ];
     }
+    let session = if a["is_thread"] == false {
+        Some(None)
+    } else {
+        first(&[&a["session_id"], &a["session_scope_id"]]).map(Some)
+    };
     Some(Approval {
         id,
         title,
@@ -651,6 +670,8 @@ fn approval(a: &Value, now_ms: i64) -> Option<Approval> {
         expires_at_ms: expires,
         revision: a["message_revision"].as_i64().filter(|v| *v >= 0),
         options,
+        session,
+        message_id: clean(&a["message_id"]),
     })
 }
 

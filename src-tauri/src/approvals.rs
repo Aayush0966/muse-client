@@ -4,21 +4,33 @@
 // minutes. Only the app's own interface and notifications can answer.
 // The light chat adds Muse's own approvals (gateway/service.rs) to the same
 // list; their answer goes back to the Muse server.
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_PENDING: usize = 8;
 const MAX_HISTORY: usize = 60;
-/// A longer detail isn't fully readable in a notification, so it can only be
-/// allowed from the app.
-const NOTIFICATION_DETAIL: usize = 180;
 const CHANGED_EVENT: &str = "approvals://changed";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ApprovalMode {
+    #[default]
+    Ask,
+    Routine,
+    All,
+}
+
+impl ApprovalMode {
+    pub(crate) fn auto_approves(self, routine: bool) -> bool {
+        self == Self::All || (self == Self::Routine && routine)
+    }
+}
 
 #[derive(Serialize, Clone, PartialEq)]
 pub(crate) struct Request {
@@ -55,8 +67,6 @@ struct Inner {
     next: u64,
     pending: Vec<(Request, Reply)>,
     history: VecDeque<Entry>,
-    /// Muse approvals already notified, so a re-read doesn't repeat them.
-    told: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -116,7 +126,12 @@ pub(crate) fn ask(
     title: &str,
     detail: &str,
     tool: Option<&str>,
+    auto_approve: bool,
 ) -> Result<bool, String> {
+    if auto_approve {
+        record(app, account, title.to_string(), "approved by chat preset");
+        return Ok(true);
+    }
     let (tx, rx) = mpsc::sync_channel(1);
     let request = {
         let state = app.state::<Approvals>();
@@ -139,11 +154,7 @@ pub(crate) fn ask(
     };
     super::bridge::publish("approval", json!({"id": request.id, "account_id": account, "title": title}));
     changed(app);
-    super::notify::approval(
-        app,
-        &request,
-        request.detail.chars().count() <= NOTIFICATION_DETAIL,
-    );
+    super::notify::approval(app, &request, true, true);
     let allowed = rx.recv_timeout(TIMEOUT);
     if allowed.is_err() {
         if let Ok(mut inner) = app.state::<Approvals>().0.lock() {
@@ -157,14 +168,26 @@ pub(crate) fn ask(
 
 /// The user's answer. A request that already ended is ignored.
 pub(crate) fn answer(app: &AppHandle, id: u64, allow: bool, always: bool) {
-    let found = app.state::<Approvals>().0.lock().ok().and_then(|mut inner| {
-        let at = inner.pending.iter().position(|(r, _)| r.id == id)?;
-        Some(inner.pending.remove(at))
-    });
-    let Some((request, reply)) = found else { return };
+    let (request, reply) = {
+        let state = app.state::<Approvals>();
+        let Ok(mut inner) = state.0.lock() else { return };
+        let Some(at) = inner.pending.iter().position(|(r, _)| r.id == id) else { return };
+        match &inner.pending[at] {
+            // Keep a server question visible until the decision succeeds.
+            (request, Reply::Muse(approval)) => (request.clone(), Reply::Muse(approval.clone())),
+            _ => inner.pending.remove(at),
+        }
+    };
     let tx = match reply {
         Reply::Local(tx) => tx,
-        Reply::Muse(approval) => return answer_muse(app, request, *approval, allow, always),
+        Reply::Muse(approval) => {
+            if let Some(option) = approval.pick(allow, always).cloned() {
+                answer_muse(app, request, *approval, option, allow);
+            } else if let Some(account) = &request.account {
+                crate::notify::select(app, account);
+            }
+            return;
+        }
     };
     if allow && always {
         if let (Some(account), Some(tool)) = (&request.account, &request.tool) {
@@ -185,20 +208,15 @@ fn answer_muse(
     app: &AppHandle,
     request: Request,
     approval: crate::gateway::chat::Approval,
+    option: crate::gateway::chat::Decision,
     allow: bool,
-    always: bool,
 ) {
     let account = request.account.clone().unwrap_or_default();
-    let Some(option) = approval.pick(allow, always).cloned() else {
-        // The server offers other choices: let the user pick in the chat.
-        record(app, request.account.as_deref(), request.title, "answer in the chat");
-        crate::notify::select(app, &account);
-        return changed(app);
-    };
-    changed(app);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let sent = crate::gateway::service::decide(&app, &account, &approval.id, &option.kind, option.scope.as_deref()).await;
+        let sent = crate::gateway::service::decide(
+            &app, &account, &approval.id, &option.kind, option.scope.as_deref(), Some(&approval),
+        ).await;
         let outcome = match sent {
             Ok(()) if allow => "allowed",
             Ok(()) => "denied",
@@ -221,12 +239,14 @@ pub(crate) fn sync_muse(app: &AppHandle, account: &str, waiting: &[crate::gatewa
     if let Ok(mut inner) = state.0.lock() {
         let before = inner.pending.len();
         inner.pending.retain(|(request, reply)| match reply {
-            Reply::Muse(a) => request.account.as_deref() != Some(account) || waiting.iter().any(|w| w.id == a.id),
+            Reply::Muse(a) => request.account.as_deref() != Some(account) || waiting.contains(a),
             Reply::Local(_) => true,
         });
         dropped = before != inner.pending.len();
         for approval in waiting {
-            if inner.pending.iter().any(|(_, r)| matches!(r, Reply::Muse(a) if a.id == approval.id)) {
+            if inner.pending.iter().any(|(r, reply)| {
+                r.account.as_deref() == Some(account) && matches!(reply, Reply::Muse(a) if a.id == approval.id)
+            }) {
                 continue;
             }
             inner.next += 1;
@@ -244,17 +264,14 @@ pub(crate) fn sync_muse(app: &AppHandle, account: &str, waiting: &[crate::gatewa
                 at: now(),
             };
             inner.pending.push((request.clone(), Reply::Muse(Box::new(approval.clone()))));
-            if inner.told.insert(approval.id.clone()) {
-                fresh.push((request, approval.pick(true, false).is_some()));
-            }
+            fresh.push((request, approval.once().is_some(), approval.pick(false, false).is_some()));
         }
     }
     if !fresh.is_empty() || dropped {
         changed(app);
     }
-    for (request, plain_allow) in fresh {
-        let readable = request.detail.chars().count() <= NOTIFICATION_DETAIL;
-        crate::notify::approval(app, &request, plain_allow && readable);
+    for (request, allow, deny) in fresh {
+        crate::notify::approval(app, &request, allow, deny);
     }
 }
 

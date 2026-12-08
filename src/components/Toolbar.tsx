@@ -1,13 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useState, type CSSProperties } from "react";
 import { shortUrl } from "../storage";
-import type { TabStatus } from "../types";
-import { Mark } from "./bits";
+import type { Account, TabStatus } from "../types";
+import { Mark, TabActivity } from "./bits";
 import { Icon } from "./icons";
 
 /** The bar over one pane: where it is, and who is driving. */
 export function Toolbar({
   accountId,
+  accounts,
   tab,
   hue,
   museName,
@@ -15,6 +16,7 @@ export function Toolbar({
   onAsk,
 }: {
   accountId: string;
+  accounts: Account[];
   tab: TabStatus | undefined;
   hue: string;
   museName: string;
@@ -73,6 +75,7 @@ export function Toolbar({
           else if (e.key === "Escape") e.currentTarget.blur();
         }}
       />
+      {page && <TabActivity muses={tab.muses} accounts={accounts} compact />}
       <button
         className={`button drive${tab?.takeover ? " warn" : ""}`}
         disabled={!tab}

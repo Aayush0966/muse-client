@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { CSSProperties } from "react";
 import { hueFor, shortUrl } from "../storage";
 import type { Account, Approval, TabStatus, View } from "../types";
-import { Favicon, Mark } from "./bits";
+import { Favicon, Mark, TabActivity } from "./bits";
 import { Icon } from "./icons";
 
 function museStatus(chat: TabStatus | undefined, busy: boolean, asking: boolean) {
@@ -141,7 +141,7 @@ export function Sidebar({
           const chat = tabs.find((t) => t.kind === "chat" && t.account_id === a.id);
           const pages = tabs.filter((t) => t.kind === "page" && t.account_id === a.id);
           const hue = hueFor(accounts, a.id);
-          const busy = pages.some((p) => p.working);
+          const busy = tabs.some((t) => t.kind === "page" && t.muses.some((m) => m.account_id === a.id && m.action));
           const status = museStatus(chat, busy, approvals.some((r) => r.account === a.id));
           const onScreen = !view && visibleIds.includes(a.id);
           const chatShown = onScreen && (chat?.shown ?? true);
@@ -166,7 +166,7 @@ export function Sidebar({
               </div>
               {pages.map((t) => {
                 const title = t.title || shortUrl(t.url) || "New tab";
-                const tone = t.attention ? "wait" : t.working ? "work" : t.unseen ? "new" : "";
+                const tone = t.attention ? "wait" : t.unseen ? "new" : "";
                 const holder = t.claimed_by && accounts.find((x) => x.id === t.claimed_by)?.label;
                 return (
                   <div key={t.tab_id} className={`tab${onScreen && t.shown ? " shown" : ""}${t.asleep ? " asleep" : ""}`}>
@@ -176,7 +176,10 @@ export function Sidebar({
                       title={[shortUrl(t.url), holder ? `Claimed by ${holder}` : "", t.asleep ? "Asleep" : ""].filter(Boolean).join("\n")}
                     >
                       <Favicon url={t.url} />
-                      <span className="tab-title">{title}</span>
+                      <span className="tab-text">
+                        <span className="tab-title">{title}</span>
+                        <TabActivity muses={t.muses} accounts={accounts} />
+                      </span>
                       {t.takeover && <Icon name="hand" size={12} />}
                       {tone && <span className={`dot ${tone}`} />}
                     </button>

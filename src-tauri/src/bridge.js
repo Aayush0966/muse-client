@@ -8,6 +8,78 @@
     return { error: "only HTTP and HTTPS pages are supported" };
   }
   const tidy = (s, n) => String(s || "").replace(/\s+/g, " ").trim().slice(0, n);
+  const showCursor = (element, action) => {
+    if (!a.muse_cursor) return;
+    try {
+      const rect = element.getBoundingClientRect();
+      const scrolling = action === "Scroll";
+      const middleX = (Math.max(0, rect.left) + Math.min(innerWidth, rect.right)) / 2;
+      const middleY = (Math.max(0, rect.top) + Math.min(innerHeight, rect.bottom)) / 2;
+      const x = Math.max(0, Math.min(innerWidth - 1, scrolling ? rect.right - 24 : middleX));
+      const y = Math.max(0, Math.min(innerHeight - 1, middleY));
+      const label = `${tidy(a.muse_cursor, 30)} · ${action}`;
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      const font = "600 12px system-ui, sans-serif";
+      ctx.font = font;
+      const labelWidth = Math.ceil(ctx.measureText(label).width) + 16;
+      const width = labelWidth + 36;
+      const height = 59;
+      const left = Math.max(0, Math.min(x - 16, innerWidth - width));
+      const top = Math.max(0, Math.min(y - 16, innerHeight - height));
+      const px = x - left;
+      const py = y - top;
+      const bx = Math.max(0, Math.min(px + 14, width - labelWidth));
+      const by = py + 42 > height ? py - 24 : py + 17;
+      const scale = Math.max(1, devicePixelRatio);
+      canvas.width = Math.ceil(width * scale);
+      canvas.height = Math.ceil(height * scale);
+      ctx.scale(scale, scale);
+      ctx.fillStyle = "#b6c9ff";
+      ctx.strokeStyle = "#162342";
+      ctx.lineWidth = 2;
+      if (action === "Click") {
+        ctx.beginPath();
+        ctx.arc(px, py, 10, 0, Math.PI * 2);
+        ctx.strokeStyle = "#b6c9ff";
+        ctx.stroke();
+        ctx.strokeStyle = "#162342";
+      }
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.lineTo(px + 2, py + 19);
+      ctx.lineTo(px + 7, py + 14);
+      ctx.lineTo(px + 13, py + 14);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.roundRect(bx, by, labelWidth, 22, 6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.font = font;
+      ctx.fillStyle = "#162342";
+      ctx.fillText(label, bx + 8, by + 15);
+
+      // The marker is visual only. It stays outside the page body and its form controls.
+      canvas.id = "muse-client-cursor";
+      canvas.setAttribute("aria-hidden", "true");
+      for (const [key, value] of Object.entries({
+        position: "fixed", inset: `${top}px auto auto ${left}px`, "z-index": "2147483647",
+        "pointer-events": "none", width: `${width}px`, height: `${height}px`, margin: "0", border: "0",
+      })) canvas.style.setProperty(key, value, "important");
+      document.getElementById(canvas.id)?.remove();
+      document.documentElement.append(canvas);
+      const fade = canvas.animate([{ opacity: 1 }, { opacity: 1, offset: 0.8 }, { opacity: 0 }], {
+        duration: 1750, fill: "forwards",
+      });
+      fade.onfinish = () => canvas.remove();
+      setTimeout(() => canvas.remove(), 1750);
+    } catch (_) {
+      // A page that blocks the marker can still receive the original action.
+    }
+  };
   const visible = (e) => {
     if (!e || e.nodeType !== 1) return false;
     const cs = getComputedStyle(e);
@@ -342,11 +414,13 @@
       if (a.to === "top") panel.scrollTop = 0;
       else if (a.to === "bottom") panel.scrollTop = panel.scrollHeight;
       else panel.scrollTop += a.pixels === null ? Math.round(panel.clientHeight * 0.8) * (a.up ? -1 : 1) : a.pixels;
+      showCursor(panel, "Scroll");
       return { scroll_y: Math.round(panel.scrollTop), scroll_height: panel.scrollHeight };
     }
     if (a.to === "top") scrollTo(0, 0);
     else if (a.to === "bottom") scrollTo(0, document.documentElement.scrollHeight);
     else scrollBy(0, a.pixels === null ? Math.round(innerHeight * 0.8) * (a.up ? -1 : 1) : a.pixels);
+    showCursor(document.documentElement, "Scroll");
     return { scroll_y: Math.round(scrollY), scroll_height: document.documentElement.scrollHeight };
   }
 
@@ -502,8 +576,9 @@
         return { open_url: to.href };
       }
     }
-    r.e.scrollIntoView({ block: "center" });
+    r.e.scrollIntoView({ block: "center", behavior: "instant" });
     r.e.focus?.();
+    showCursor(r.e, "Click");
     r.e.click();
     return { clicked: describe(r.e), selector: uniqueSelector(r.e), matches: r.match_count };
   }
@@ -518,8 +593,9 @@
     if (isDisabled(e) || e.readOnly) {
       return { error: "field is disabled or read-only" };
     }
-    e.scrollIntoView({ block: "center" });
+    e.scrollIntoView({ block: "center", behavior: "instant" });
     e.focus();
+    showCursor(e, "Type");
     const text = String(a.text ?? "");
     if (e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement) {
       const proto = e instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -570,8 +646,9 @@
       picked = opts[Number(a.option_index)] || null;
     }
     if (!picked) return { error: "no matching option in select element" };
-    e.scrollIntoView({ block: "center" });
+    e.scrollIntoView({ block: "center", behavior: "instant" });
     e.focus();
+    showCursor(e, "Select");
     e.value = picked.value;
     picked.selected = true;
     e.dispatchEvent(new Event("input", { bubbles: true }));
@@ -644,6 +721,7 @@
       bubbles: true,
       cancelable: true,
     };
+    if (e !== document.body) showCursor(e, "Key press");
     const go = e.dispatchEvent(new KeyboardEvent("keydown", opts));
     if (spec.key === "Enter" || spec.key.length === 1) {
       e.dispatchEvent(new KeyboardEvent("keypress", opts));
@@ -663,8 +741,9 @@
         if (curIdx === -1) nextIdx = opts.shiftKey ? tabbables.length - 1 : 0;
         else nextIdx = (curIdx + (opts.shiftKey ? -1 : 1) + tabbables.length) % tabbables.length;
         const nextEl = tabbables[nextIdx];
-        nextEl.scrollIntoView({ block: "nearest" });
+        nextEl.scrollIntoView({ block: "nearest", behavior: "instant" });
         nextEl.focus();
+        showCursor(nextEl, "Focus");
         focused = { ...describe(nextEl), selector: uniqueSelector(nextEl) };
       }
     } else if (go && spec.key === "Enter" && e !== document.body) {
