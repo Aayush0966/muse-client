@@ -231,6 +231,31 @@ const nearby = new IntersectionObserver(
   { root: scroller, rootMargin: "300px" },
 );
 
+/** File kinds whose contents copy to the clipboard as text or an image. */
+const COPY_IMAGE: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+};
+
+function copyable(file: MuseFile): boolean {
+  const kind = how(file);
+  if (kind === "markdown" || kind === "table" || kind === "text" || kind === "page") return true;
+  return kind === "image" && extension(file.name) in COPY_IMAGE;
+}
+
+async function copyFile(file: MuseFile): Promise<void> {
+  const bytes = await invoke<ArrayBuffer>("chat_file", { path: file.path });
+  const mime = COPY_IMAGE[extension(file.name)];
+  if (mime) {
+    await navigator.clipboard.write([new ClipboardItem({ [mime]: new Blob([bytes], { type: mime }) })]);
+  } else {
+    await navigator.clipboard.writeText(new TextDecoder().decode(bytes));
+  }
+}
+
 function fileView(file: MuseFile): HTMLElement {
   const wrap = el("figure", file.kind);
   const save = el("button", "", "Save");
@@ -259,6 +284,33 @@ function fileView(file: MuseFile): HTMLElement {
       if (event.isTrusted) void viewFile(file, problem);
     });
     caption.append(look);
+    // The whole card opens the file, same as View. Buttons and media keep
+    // their own actions, so a click from inside one does not open it.
+    wrap.classList.add("openable");
+    wrap.addEventListener("click", (event) => {
+      if (!event.isTrusted || (event.target as HTMLElement).closest("button, audio, video")) return;
+      void viewFile(file, problem);
+    });
+  }
+  if (copyable(file)) {
+    const copy = el("button", "", "Copy");
+    copy.type = "button";
+    copy.setAttribute("aria-label", `Copy ${file.name}`);
+    copy.addEventListener("click", async () => {
+      copy.disabled = true;
+      try {
+        await copyFile(file);
+        copy.textContent = "Copied";
+        setTimeout(() => {
+          copy.textContent = "Copy";
+          copy.disabled = false;
+        }, 1500);
+      } catch (e) {
+        copy.disabled = false;
+        problem(e);
+      }
+    });
+    caption.append(copy);
   }
   caption.append(save);
   if (file.kind === "image") {
@@ -267,7 +319,6 @@ function fileView(file: MuseFile): HTMLElement {
     img.addEventListener("load", () => {
       if (stuck) scroller.scrollTop = scroller.scrollHeight;
     });
-    img.addEventListener("click", () => void viewFile(file, problem));
     img.dataset.path = file.path;
     nearby.observe(img);
     wrap.append(img);

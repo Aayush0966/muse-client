@@ -564,6 +564,17 @@ impl Approval {
             }))
     }
 
+    /// The option "Approve all in chat" should use: a one-time allow when the
+    /// server offers one, else the first allow/approve option — including a
+    /// scoped `allow_always`, whose scope bounds the grant.
+    pub fn allow_option(&self) -> Option<&Decision> {
+        self.once().or_else(|| {
+            self.options
+                .iter()
+                .find(|d| d.kind.starts_with("allow") || d.kind.starts_with("approve"))
+        })
+    }
+
     /// The option behind a plain Allow, "always allow", or Deny.
     pub fn pick(&self, allow: bool, always: bool) -> Option<&Decision> {
         if allow && !always {

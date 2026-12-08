@@ -24,8 +24,6 @@ use super::{login, ops, routes};
 
 const PAGE_SIZE: u32 = 40;
 const MAX_PAGE: u32 = 200;
-/// How long a send is shown as "working" without an answer.
-const REPLY_WAIT: Duration = Duration::from_secs(300);
 /// Muse often adds files a while after its text.
 const SETTLE: Duration = Duration::from_secs(8);
 const MAX_PREVIEW: usize = 25 * 1024 * 1024;
@@ -427,12 +425,22 @@ fn is_working(track: &Track, now: Instant) -> bool {
         .messages
         .last()
         .is_some_and(|m| !m.done && ops::now_ms() - m.at_ms < 10 * 60 * 1000);
-    let awaiting = track.replied.is_none() && recent(track.sent, REPLY_WAIT);
+    // A send with no reply yet is still working, however long the answer
+    // takes: the old five-minute cap flipped the status to "Ready" with no
+    // reply and no message, so a stalled run looked finished.
+    let awaiting = track.replied.is_none() && track.sent.is_some();
     let busy = track
         .statuses
         .get(&apptools::key(track.view.session.as_deref()))
         .is_some_and(|s| s.busy && ops::now_ms() - s.at_ms < STATUS_MS);
-    drafting || awaiting || busy || track.acting || recent(track.replied, SETTLE)
+    // A Muse tool started but not finished yet: the reply may already be
+    // done (or old), so this is the only thing saying work is still going.
+    // `settle` marks it done when Muse goes idle or the run is stopped.
+    let tool_running = track
+        .log
+        .iter()
+        .any(|a| a.source == "muse" && a.state == "running" && a.session == track.view.session);
+    drafting || awaiting || busy || tool_running || track.acting || recent(track.replied, SETTLE)
 }
 
 /// Fold a history read into the state; returns the messages that are new.
@@ -535,14 +543,13 @@ async fn refresh_approvals(app: &AppHandle, account: &Account, gateway: &Gateway
             continue;
         }
         let mode = account.change(|t| approval_mode_for(t, &approval)).unwrap_or_default();
-        if let Some(option) = approval.once().filter(|_| attempt.is_none() && mode == ApprovalMode::All) {
+        // "Approve all in chat" uses any allow the server offers, and a
+        // failed auto-decide is retried instead of leaving the card up.
+        if let Some(option) = approval.allow_option().filter(|_| attempt != Some(true) && mode == ApprovalMode::All) {
             let result = ops::decide(gateway, &approval, &option.kind, option.scope.as_deref()).await;
             account.change(|t| t.approval_attempts.insert(approval.id.clone(), result.is_ok()));
             match result {
-                Ok(()) => {
-                    crate::approvals::record(app, Some(&account.id), approval.title, "approved by chat preset");
-                    continue;
-                }
+                Ok(()) => continue,
                 Err(error) => eprintln!("Muse automatic approval: {error}"),
             }
         }
@@ -566,13 +573,16 @@ fn approval_mode_for(track: &Track, approval: &Approval) -> ApprovalMode {
         let id = approval.message_id.as_deref()?;
         track.view.messages.iter().any(|m| m.id == id).then_some(&track.view.session)
     });
-    session.and_then(|id| {
-        if id.is_some() && *id == track.main_session_id {
-            track.approval_modes.get(&None)
-        } else {
-            track.approval_modes.get(id)
-        }
-    }).copied().unwrap_or_default()
+    // A question with no session anywhere is shown in the open chat, so the
+    // open chat's preset decides — it is not "Ask" by default.
+    let Some(session) = session else { return track.view.approval_mode };
+    if session.is_some() && session == &track.main_session_id {
+        track.approval_modes.get(&None)
+    } else {
+        track.approval_modes.get(session)
+    }
+    .copied()
+    .unwrap_or_default()
 }
 
 /// Start whatever Muse newly asked the app to do in the open chat.
@@ -1720,6 +1730,35 @@ mod tests {
         ]});
         let modes: Vec<_> = chat::approvals(&reply, 0).iter().map(|a| approval_mode_for(&track, a)).collect();
         assert_eq!(modes, [ApprovalMode::All, ApprovalMode::Routine, ApprovalMode::Ask, ApprovalMode::Ask]);
+        // A question with no session follows the open chat's preset.
+        switch(&mut track, Some("selected".into()));
+        let modes: Vec<_> = chat::approvals(&reply, 0).iter().map(|a| approval_mode_for(&track, a)).collect();
+        assert_eq!(modes, [ApprovalMode::All, ApprovalMode::Routine, ApprovalMode::Ask, ApprovalMode::All]);
+    }
+
+    #[test]
+    fn working_waits_for_a_reply_past_five_minutes() {
+        let start = Instant::now();
+        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
+        track.baseline = Some(1);
+        track.sent = Some(start);
+        assert!(is_working(&track, start + Duration::from_secs(301)), "no reply yet: still working");
+    }
+
+    #[test]
+    fn working_while_a_muse_tool_runs() {
+        let start = Instant::now();
+        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
+        assert!(!is_working(&track, start));
+        track.log.push(Activity {
+            source: "muse".into(),
+            state: "running".into(),
+            session: None,
+            ..Activity::default()
+        });
+        assert!(is_working(&track, start), "a tool started but not done is work");
+        track.log[0].state = "done".into();
+        assert!(!is_working(&track, start), "a finished tool is not work");
     }
 
     #[test]
