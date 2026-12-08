@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useState, type CSSProperties } from "react";
-import { hueFor, museDisplayName, shortUrl } from "../storage";
+import { hueFor, museDisplayName } from "../storage";
 import type { Account, TabStatus } from "../types";
 import { Mark } from "./bits";
 
@@ -40,6 +40,10 @@ export function AskMuse({
   const [note, setNote] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
+  // What the message is about, shown in the dialog and sent with it.
+  const contextText = page
+    ? [tab.title || "Untitled tab", tab.url].filter(Boolean).join(" — ")
+    : `Chat with ${museNameOf(who) || accounts.find((a) => a.id === who)?.label || "Muse"}`;
   const nameOf = (id: string) => museDisplayName(accounts.find((a) => a.id === id)?.label ?? "Muse", museNameOf(id));
   const message = [...requests.filter((r) => picked.includes(r.label)).map((r) => r.text), note.trim()]
     .filter(Boolean)
@@ -61,7 +65,8 @@ export function AskMuse({
           return;
         }
       } else {
-        await invoke("send_to_chat", { accountId: who, text: message, submit: true });
+        // Chats get the tab detail too: the message says which chat it is about.
+        await invoke("send_to_chat", { accountId: who, text: `[About this chat: ${contextText}] ${message}`, submit: true });
       }
       onClose();
     } catch (e) {
@@ -85,7 +90,12 @@ export function AskMuse({
         onKeyDown={(e) => e.key === "Escape" && onClose()}
       >
         <h2>Ask {museNameOf(who) || accounts.find((a) => a.id === who)?.label || "Muse"}</h2>
-        <p className="dialog-about">{page ? tab.title || shortUrl(tab.url) || "New tab" : "In the chat"}</p>
+        <div className="tab-context">
+          <span className="tab-context-label">{page ? "About this tab" : "About this chat"}</span>
+          <span className="tab-context-text" title={contextText}>
+            {contextText}
+          </span>
+        </div>
         <div className="who">
           {accounts.map((a) => (
             <button

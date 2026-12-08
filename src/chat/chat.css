@@ -53,7 +53,9 @@ article.user > .body {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 22%, transparent);
   border-radius: var(--r-xl) var(--r-xl) var(--r-s) var(--r-xl);
 }
-article.assistant > .body { max-width: 68ch; overflow-wrap: anywhere; }
+article.assistant > .body { max-width: 68ch; padding: 14px 16px; overflow-wrap: anywhere; background: var(--panel); border-radius: var(--r-l); box-shadow: inset 0 0 0 1px var(--line); }
+.msg-head { display: flex; align-items: center; gap: 8px; color: var(--faint); font-size: 12.5px; font-weight: 600; }
+.msg-head .mark { --size: 22px; }
 article.draft > .body, article.sending { opacity: 0.6; }
 .quoted { margin: 0; max-width: 80%; padding: 5px 11px; border-radius: var(--r); background: var(--panel); color: var(--faint); font-size: 12.5px; }
 .note { color: var(--faint); font-size: 12px; }
@@ -86,6 +88,9 @@ article:hover .meta, article:focus-within .meta { opacity: 1; pointer-events: au
 .body code { font: 12.5px var(--mono); background: var(--raised); padding: 1.5px 6px; border-radius: var(--r-s); }
 .code { background: var(--panel); border-radius: var(--r-l); box-shadow: inset 0 0 0 1px var(--line); overflow: hidden; }
 .code-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 5px 8px 5px 14px; border-bottom: 1px solid var(--line); color: var(--faint); font-size: 11.5px; }
+.code-actions { display: flex; align-items: center; gap: 2px; }
+/* Long code folds so a wall of code never swallows the reply. */
+.code.folded pre { max-height: 240px; overflow: hidden; }
 .code pre { margin: 0; padding: 13px 14px; overflow-x: auto; line-height: 1.6; }
 .code pre code { background: none; padding: 0; }
 .table { overflow-x: auto; border-radius: var(--r-l); box-shadow: inset 0 0 0 1px var(--line); }
@@ -150,7 +155,22 @@ textarea { width: 100%; box-sizing: border-box; min-width: 0; resize: none; bord
 textarea:focus-visible { outline: none; }
 textarea::placeholder { color: var(--faint); }
 .actions { display: flex; align-items: center; gap: 2px; }
-#approval-mode { min-width: 0; margin-left: 4px; font-size: 12px; }
+/* Approvals: a pill showing the mode, opening a menu that says what each
+   mode does — instead of a bare native dropdown. */
+#approval-mode { position: relative; min-width: 0; margin-left: 4px; }
+#mode-button { display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); color: var(--soft); font-size: 12px; white-space: nowrap; transition: border-color var(--move), color var(--move); }
+#mode-button:hover:not(:disabled) { border-color: var(--edge); color: var(--text); }
+#mode-button svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.mode-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--wait); }
+#mode-button[data-mode="routine"] .mode-dot { background: var(--focus); }
+#mode-button[data-mode="all"] .mode-dot { background: var(--good); }
+#mode-menu { position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 5; width: 284px; padding: 6px; border-radius: var(--r-l); background: var(--raised); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); }
+#mode-menu button { display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 8px 10px; border-radius: var(--r); text-align: left; }
+#mode-menu button:hover { background: var(--high); }
+#mode-menu button b { font-size: 13px; font-weight: 600; }
+#mode-menu button small { color: var(--faint); font-size: 12px; }
+#mode-menu button[aria-checked="true"] { background: color-mix(in srgb, var(--hue) 14%, var(--raised)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 55%, transparent); }
+#mode-menu button[aria-checked="true"] b::after { content: " \2713"; color: var(--hue); }
 .hint { flex: 1; min-width: 0; padding: 0 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: right; color: var(--faint); font-size: 11.5px; opacity: 0; transition: opacity var(--move); }
 #composer:focus-within .hint { opacity: 0.75; }
 #mic[aria-pressed="true"] { background: color-mix(in srgb, var(--bad) 18%, var(--raised)); color: var(--bad); box-shadow: inset 0 0 0 1px var(--bad); }
@@ -278,6 +298,36 @@ figcaption .look { color: var(--text); background: var(--high); }
 .textLayer :is(span, br) { position: absolute; color: transparent; white-space: pre; cursor: text; transform-origin: 0% 0%; }
 .textLayer > :not(.markedContent), .textLayer .markedContent span:not(.markedContent) { --font-height: 0; --scale-x: 1; --rotate: 0deg; font-size: calc(var(--text-scale-factor) * var(--font-height)); transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv)); }
 .textLayer .markedContent { display: contents; }
+
+
+/* What matters stands out: notes, tips, warnings, results and key points
+   render as callouts instead of reading like the rest of the reply. */
+.callout { padding: 10px 14px; border-radius: var(--r); background: var(--raised); border-left: 3px solid var(--hue); box-shadow: inset 0 0 0 1px var(--line); }
+.callout-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; color: var(--text); font-size: 12.5px; font-weight: 650; }
+.callout-head::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.callout-note { border-left-color: var(--focus); }
+.callout-note .callout-head { color: var(--focus); }
+.callout-tip, .callout-result { border-left-color: var(--good); }
+.callout-tip .callout-head, .callout-result .callout-head { color: var(--good); }
+.callout-important, .callout-key { border-left-color: var(--hue); }
+.callout-important .callout-head, .callout-key .callout-head { color: var(--hue); }
+.callout-warning { border-left-color: var(--wait); }
+.callout-warning .callout-head { color: var(--wait); }
+.callout-caution { border-left-color: var(--bad); }
+.callout-caution .callout-head { color: var(--bad); }
+
+/* Syntax highlighting, in the app's own colours. */
+.code .hljs-comment, .code .hljs-quote { color: var(--faint); font-style: italic; }
+.code .hljs-keyword, .code .hljs-selector-tag, .code .hljs-doctag, .code .hljs-template-tag, .code .hljs-name { color: var(--focus); }
+.code .hljs-string, .code .hljs-regexp, .code .hljs-meta .hljs-string { color: var(--good); }
+.code .hljs-number, .code .hljs-literal, .code .hljs-symbol, .code .hljs-bullet, .code .hljs-link { color: var(--wait); }
+.code .hljs-title, .code .hljs-title.function_, .code .hljs-section { color: #fff; }
+.code .hljs-built_in, .code .hljs-type, .code .hljs-class .hljs-title { color: var(--wait); }
+.code .hljs-attr, .code .hljs-attribute, .code .hljs-variable, .code .hljs-template-variable, .code .hljs-selector-class, .code .hljs-selector-id { color: var(--soft); }
+.code .hljs-emphasis { font-style: italic; }
+.code .hljs-strong { font-weight: 700; }
+.code .hljs-addition { color: var(--good); background: color-mix(in srgb, var(--good) 12%, transparent); }
+.code .hljs-deletion { color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
 
 @media (max-width: 560px) {
   .who span, .hint { visibility: hidden; }

@@ -300,6 +300,7 @@ export default function App() {
             accounts={accounts}
             activeId={activeId}
             museName={nameOf(activeId)}
+            onAsk={() => setAsking({ tabId: shownTab(activeId)?.tab_id ?? activeId, accountId: activeId })}
             files={attached}
             onRemoveFile={(path) => setAttached((prev) => prev.filter((f) => f.path !== path))}
             onSent={backToChat}

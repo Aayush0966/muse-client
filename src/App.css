@@ -263,7 +263,9 @@ select.field {
 .overlay { position: fixed; inset: 0; z-index: 10; display: flex; align-items: flex-start; justify-content: center; padding: 12vh 20px 20px; background: rgba(6, 7, 10, 0.72); animation: fade var(--move); }
 .dialog { width: 520px; max-width: 100%; max-height: 100%; display: flex; flex-direction: column; gap: 14px; padding: 22px; border-radius: var(--r-xl); background: var(--raised); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); animation: rise var(--move); }
 .dialog h2 { font: 400 28px/1.1 var(--serif); }
-.dialog-about { margin-top: -10px; color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tab-context { display: flex; flex-direction: column; gap: 2px; margin-top: -6px; padding: 9px 12px; border-radius: var(--r); background: var(--panel); box-shadow: inset 0 0 0 1px var(--line); }
+.tab-context-label { font-size: 11px; font-weight: 650; letter-spacing: 0.04em; text-transform: uppercase; color: var(--faint); }
+.tab-context-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--soft); font-size: 13px; }
 @keyframes fade { from { opacity: 0; } }
 @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
 .who, .chips { display: flex; flex-wrap: wrap; gap: 7px; }
