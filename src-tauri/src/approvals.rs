@@ -4,7 +4,6 @@
 // minutes. Only the app's own interface and notifications can answer.
 // The light chat adds Muse's own approvals (gateway/service.rs) to the same
 // list; their answer goes back to the Muse server.
-use std::collections::VecDeque;
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,7 +13,6 @@ use tauri::{AppHandle, Emitter, Manager};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_PENDING: usize = 8;
-const MAX_HISTORY: usize = 60;
 const CHANGED_EVENT: &str = "approvals://changed";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -54,19 +52,10 @@ enum Reply {
     Muse(Box<crate::gateway::chat::Approval>),
 }
 
-#[derive(Serialize, Clone)]
-pub(crate) struct Entry {
-    pub(crate) account: Option<String>,
-    pub(crate) text: String,
-    pub(crate) outcome: &'static str,
-    pub(crate) at: u64,
-}
-
 #[derive(Default)]
 struct Inner {
     next: u64,
     pending: Vec<(Request, Reply)>,
-    history: VecDeque<Entry>,
 }
 
 #[derive(Default)]
@@ -110,15 +99,6 @@ pub(crate) fn waiting_for(app: &AppHandle, account: &str) -> bool {
         .is_ok_and(|i| i.pending.iter().any(|(request, _)| request.account.as_deref() == Some(account)))
 }
 
-/// Add a line to the activity list (newest first).
-pub(crate) fn record(app: &AppHandle, account: Option<&str>, text: String, outcome: &'static str) {
-    if let Ok(mut inner) = app.state::<Approvals>().0.lock() {
-        inner.history.push_front(Entry { account: account.map(String::from), text, outcome, at: now() });
-        inner.history.truncate(MAX_HISTORY);
-    }
-    let _ = app.emit(CHANGED_EVENT, ());
-}
-
 /// Ask the user and wait for the answer. Never call it on the main thread.
 pub(crate) fn ask(
     app: &AppHandle,
@@ -129,7 +109,6 @@ pub(crate) fn ask(
     auto_approve: bool,
 ) -> Result<bool, String> {
     if auto_approve {
-        record(app, account, title.to_string(), "approved by chat preset");
         return Ok(true);
     }
     let (tx, rx) = mpsc::sync_channel(1);
@@ -160,7 +139,6 @@ pub(crate) fn ask(
         if let Ok(mut inner) = app.state::<Approvals>().0.lock() {
             inner.pending.retain(|(r, _)| r.id != request.id);
         }
-        record(app, account, title.to_string(), "no answer");
         changed(app);
     }
     Ok(allowed.unwrap_or(false))
@@ -182,7 +160,7 @@ pub(crate) fn answer(app: &AppHandle, id: u64, allow: bool, always: bool) {
         Reply::Local(tx) => tx,
         Reply::Muse(approval) => {
             if let Some(option) = approval.pick(allow, always).cloned() {
-                answer_muse(app, request, *approval, option, allow);
+                answer_muse(app, request, *approval, option);
             } else if let Some(account) = &request.account {
                 crate::notify::select(app, account);
             }
@@ -195,12 +173,6 @@ pub(crate) fn answer(app: &AppHandle, id: u64, allow: bool, always: bool) {
         }
     }
     let _ = tx.try_send(allow);
-    record(
-        app,
-        request.account.as_deref(),
-        request.title,
-        if allow { "allowed" } else { "denied" },
-    );
     changed(app);
 }
 
@@ -209,23 +181,15 @@ fn answer_muse(
     request: Request,
     approval: crate::gateway::chat::Approval,
     option: crate::gateway::chat::Decision,
-    allow: bool,
 ) {
     let account = request.account.clone().unwrap_or_default();
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let sent = crate::gateway::service::decide(
+        if let Err(e) = crate::gateway::service::decide(
             &app, &account, &approval.id, &option.kind, option.scope.as_deref(), Some(&approval),
-        ).await;
-        let outcome = match sent {
-            Ok(()) if allow => "allowed",
-            Ok(()) => "denied",
-            Err(e) => {
-                eprintln!("Muse approval: {e}");
-                "could not send"
-            }
-        };
-        record(&app, Some(&account), request.title, outcome);
+        ).await {
+            eprintln!("Muse approval: {e}");
+        }
         changed(&app);
     });
 }
@@ -281,7 +245,6 @@ pub(crate) fn get_approvals(app: AppHandle) -> Result<serde_json::Value, String>
     let inner = state.0.lock().map_err(|e| e.to_string())?;
     Ok(json!({
         "pending": inner.pending.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(),
-        "history": inner.history,
     }))
 }
 

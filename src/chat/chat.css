@@ -249,9 +249,11 @@ body.dropping #dropzone { display: grid; }
 #signin #signin-status.bad { color: var(--bad); }
 
 figure img { cursor: zoom-in; }
+figure.file.openable { cursor: pointer; }
+figure.file.openable figcaption:hover { background: var(--raised); }
 figcaption .look { color: var(--text); background: var(--high); }
 
-#viewer { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; background: var(--canvas); }
+#viewer { position: fixed; top: 0; right: 0; bottom: 0; width: min(620px, 94%); z-index: 10; display: flex; flex-direction: column; background: var(--canvas); border-left: 1px solid var(--line); box-shadow: -16px 0 40px rgb(0 0 0 / 0.22); }
 .view-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .view-head h2 { flex: 1; min-width: 0; font: 500 18px/1.3 var(--serif); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #view-page { color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }

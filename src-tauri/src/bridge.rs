@@ -1097,7 +1097,6 @@ fn agent_action(app: &AppHandle, action: &str, args: &Value, mode: ApprovalMode)
                 }
             }
             publish("plugin", json!({"name": name, "agent": agent}));
-            super::approvals::record(app, agent.as_deref(), format!("Ran {name}"), "ran");
             if let Some(spec) = &plugin.command {
                 let output = super::agents::run_command_plugin(spec, &params)?;
                 return Ok(json!({"name": name, "output": output}));

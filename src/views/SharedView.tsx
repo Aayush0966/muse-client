@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { Page } from "../components/bits";
 import { useCommand } from "../hooks";
-import type { Account, Approvals, AttachedFile, Handoff, Note } from "../types";
+import type { Account, AttachedFile, Handoff, Note } from "../types";
 
 const time = (at: number) => new Date(at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
@@ -30,7 +30,7 @@ function Inbox({ account }: { account: Account }) {
   );
 }
 
-/** What the Muses pass between them, the files you gave them, and what happened. */
+/** What the Muses pass between them and the files you gave them. */
 export function SharedView({
   accounts,
   activeId,
@@ -47,11 +47,10 @@ export function SharedView({
   onSent: () => void;
 }) {
   const [notes] = useCommand<Record<string, Note>>("get_notes", {}, "agents://changed");
-  const [approvals] = useCommand<Approvals>("get_approvals", {}, "approvals://changed");
   const nameOf = (id: string | null) => accounts.find((a) => a.id === id)?.label ?? "Muse";
   const entries = Object.entries(notes ?? {}).sort((a, b) => b[1].at - a[1].at);
   return (
-    <Page title="Shared" intro="Files you hand over, notes both Muses keep, and what they've done.">
+    <Page title="Shared" intro="Files you hand over and notes both Muses keep.">
       {accounts.map((a) => (
         <Inbox key={a.id} account={a} />
       ))}
@@ -103,24 +102,6 @@ export function SharedView({
               </article>
             ))}
           </div>
-        )}
-      </section>
-      <section className="group">
-        <h2>Activity since the app started</h2>
-        {!approvals?.history.length ? (
-          <p className="empty">Tools a Muse runs, and your yes or no, show up here.</p>
-        ) : (
-          <ul className="activity">
-            {approvals.history.map((h, i) => (
-              <li key={i}>
-                <time>{time(h.at)}</time>
-                <span>
-                  {nameOf(h.account)}: {h.text}
-                </span>
-                <b className={h.outcome}>{h.outcome}</b>
-              </li>
-            ))}
-          </ul>
         )}
       </section>
     </Page>

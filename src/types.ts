@@ -64,8 +64,7 @@ export type Approval = {
   always: boolean;
   at: number;
 };
-export type Activity = { account: string | null; text: string; outcome: string; at: number };
-export type Approvals = { pending: Approval[]; history: Activity[] };
+export type Approvals = { pending: Approval[] };
 export type Settings = { notify_approvals: boolean; notify_finished: boolean; keep_running: boolean; app_tools: boolean };
 export type View = "skills" | "tasks" | "shared" | "usage" | "settings";
 // Mirrors State in src-tauri/src/update.rs.
