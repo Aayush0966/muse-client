@@ -234,3 +234,34 @@ $("view-body").addEventListener(
   },
   { passive: false },
 );
+
+// Drag the panel's left edge to make it wider or narrower. The width is
+// remembered; double-clicking the edge resets it.
+const WIDTH_KEY = "muse-viewer-width";
+const savedWidth = Number(localStorage.getItem(WIDTH_KEY));
+if (savedWidth >= 360) $("viewer").style.setProperty("--viewer-width", `${savedWidth}px`);
+$("view-drag").addEventListener("pointerdown", (event) => {
+  const handle = $("view-drag");
+  handle.setPointerCapture(event.pointerId);
+  document.body.classList.add("viewer-dragging");
+  const move = (e: PointerEvent) => {
+    const width = Math.min(window.innerWidth * 0.97, Math.max(360, window.innerWidth - e.clientX));
+    $("viewer").style.setProperty("--viewer-width", `${Math.round(width)}px`);
+  };
+  const up = () => {
+    handle.removeEventListener("pointermove", move);
+    handle.removeEventListener("pointerup", up);
+    document.body.classList.remove("viewer-dragging");
+    const width = $("viewer").getBoundingClientRect().width;
+    localStorage.setItem(WIDTH_KEY, String(Math.round(width)));
+    // A PDF page is drawn to the panel's width, so redraw it at the new one.
+    pdf?.refit();
+  };
+  handle.addEventListener("pointermove", move);
+  handle.addEventListener("pointerup", up);
+});
+$("view-drag").addEventListener("dblclick", () => {
+  $("viewer").style.removeProperty("--viewer-width");
+  localStorage.removeItem(WIDTH_KEY);
+  requestAnimationFrame(() => pdf?.refit());
+});
