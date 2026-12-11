@@ -7,7 +7,7 @@ import { el } from "./markdown";
 /** More pages than this are left to another program. */
 const MOST_PAGES = 600;
 
-export type Pdf = { node: HTMLElement; pages: number; zoom: (step: number) => void; close: () => void };
+export type Pdf = { node: HTMLElement; pages: number; zoom: (step: number) => void; refit: () => void; close: () => void };
 
 export async function openPdf(bytes: ArrayBuffer, scroller: HTMLElement, at: (page: number) => void): Promise<Pdf> {
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
@@ -28,7 +28,7 @@ export async function openPdf(bytes: ArrayBuffer, scroller: HTMLElement, at: (pa
 
   const fit = () => {
     const room = Math.max(240, scroller.clientWidth - 36);
-    scale = Math.min(room / first.width, 1.6) * factor;
+    scale = Math.min(room / first.width, 2.2) * factor;
   };
 
   async function draw(index: number) {
@@ -97,6 +97,15 @@ export async function openPdf(bytes: ArrayBuffer, scroller: HTMLElement, at: (pa
     pages: document_.numPages,
     zoom(step) {
       factor = Math.min(3, Math.max(0.5, factor * step));
+      generation++;
+      fit();
+      sheets.forEach((_, i) => clear(i));
+      size();
+      for (const i of shown) void draw(i).catch(() => {});
+    },
+    refit() {
+      // The sidebar changed width; draw the pages at the new size.
+      if (closed) return;
       generation++;
       fit();
       sheets.forEach((_, i) => clear(i));
