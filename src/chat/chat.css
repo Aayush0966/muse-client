@@ -208,7 +208,11 @@ img.going { max-width: 200px; max-height: 160px; border-radius: var(--r-l); }
 
 /* Tools Muse ran, between its messages. */
 .steps { display: flex; flex-direction: column; gap: 2px; margin-top: 14px; min-width: 0; font-size: 12.5px; color: var(--soft); border-left: 2px solid var(--line); padding-left: 10px; }
-.steps-head { padding: 2px 8px 4px; color: var(--faint); font-size: 11.5px; font-weight: 600; letter-spacing: 0.02em; }
+.steps-head { padding: 2px 8px 4px; color: var(--faint); font-size: 11.5px; font-weight: 600; letter-spacing: 0.02em; cursor: pointer; list-style: none; }
+.steps-head::-webkit-details-marker { display: none; }
+.steps-head::after { content: "Show"; margin-left: 8px; font-weight: 500; text-decoration: underline; text-underline-offset: 3px; }
+details.steps[open] > .steps-head::after { content: "Hide"; }
+.steps-head:hover { color: var(--soft); }
 .step-clock { flex: none; color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
 .step-name { flex: none; font: 11px var(--mono); color: var(--faint); background: var(--panel); padding: 1px 6px; border-radius: var(--r-s); }
 .step.from-think .step-head b { font-weight: 500; font-style: italic; color: var(--soft); }

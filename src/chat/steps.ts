@@ -56,17 +56,23 @@ function row(step: Step, open: Set<string>): HTMLElement {
   return node;
 }
 
-/** One run of steps. `open` remembers what the user unfolded. */
+/** One run of steps, hidden until the user asks to see the timeline.
+    `open` remembers what the user unfolded. */
 export function stepsView(steps: Step[], open: Set<string>): HTMLElement {
-  const wrap = el("div", "steps");
+  const wrap = el("details", "steps");
+  const key = `run-${steps[0]?.id ?? ""}`;
+  wrap.open = open.has(key);
+  wrap.addEventListener("toggle", () => (wrap.open ? open.add(key) : open.delete(key)));
   const tools = steps.filter((s) => s.source !== "think").length;
   const failed = steps.filter((s) => s.state === "failed").length;
+  const running = steps.find((s) => s.state === "running");
   const start = steps[0]?.at_ms ?? 0;
   const end = Math.max(...steps.map((s) => s.done_ms ?? s.at_ms), start);
-  const bits = [`${steps.length} steps`, `${tools} tools`];
+  const bits = ["Timeline", `${steps.length} steps`, `${tools} tools`];
   if (failed) bits.push(`${failed} failed`);
   if (end > start) bits.push(span(end - start));
-  wrap.append(el("div", "steps-head", bits.join(" · ")));
+  if (running) bits.push(`running: ${running.title}`);
+  wrap.append(el("summary", "steps-head", bits.join(" · ")));
   const fold = steps.length > SHOWN + 1 ? steps.length - SHOWN : 0;
   if (fold) {
     const earlier = el("details", "steps-earlier");
