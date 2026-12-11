@@ -1,7 +1,7 @@
-// Updating from GitHub: fetch the source of the main branch, build it, and put
-// the new program where this one runs from. Only ever forward: the new version
-// must include everything this one was built from, so unpushed work is never
-// replaced. Runs only when the user asks, from the app's own interface.
+// Updating from GitHub Releases: download the prebuilt binary for the latest
+// release — the same asset install.sh installs — verify it when GitHub gives
+// a checksum, and put it where this one runs from. Runs only when the user
+// asks, from the app's own interface.
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -11,18 +11,20 @@ use std::sync::{Mutex, mpsc};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, EventTarget, Manager};
 
-const REPOSITORY: &str = "https://github.com/Aayush0966/muse-client.git";
-const BRANCH: &str = "main";
-/// Set by build.rs; empty when built outside a git checkout.
-const BUILT_FROM: &str = env!("MUSE_BUILD_COMMIT");
+/// Where releases are published: owner/repository on GitHub.
+const REPOSITORY: &str = "Aayush0966/muse-client";
+/// This build's version. Releases are tagged `v<version>`; bump the version
+/// in tauri.conf.json and Cargo.toml when cutting one.
+const CURRENT: &str = env!("CARGO_PKG_VERSION");
+/// Set by build.rs; non-empty when built with uncommitted changes.
 const BUILT_DIRTY: &str = env!("MUSE_BUILD_DIRTY");
 /// Lines of a failed step kept for the error.
 const TAIL: usize = 12;
 
 #[derive(Serialize, Clone, Default)]
 pub(crate) struct State {
-    /// "idle", "checking", "confirm", "building", "installed", "current",
-    /// "blocked" or "failed".
+    /// "idle", "checking", "confirm", "downloading", "installed",
+    /// "current", "blocked" or "failed".
     phase: &'static str,
     message: String,
     /// The newest line from the step that is running.
@@ -34,10 +36,6 @@ pub(crate) struct State {
 
 #[derive(Default)]
 pub(crate) struct Updater(Mutex<State>);
-
-fn short(commit: &str) -> &str {
-    commit.get(..7).unwrap_or(commit)
-}
 
 fn set(app: &AppHandle, change: impl FnOnce(&mut State)) {
     if let Ok(mut state) = app.state::<Updater>().0.lock() {
@@ -54,16 +52,12 @@ fn say(app: &AppHandle, phase: &'static str, message: impl Into<String>) {
     });
 }
 
-/// A build tool, without the bridge's secret and with cargo's folder on PATH.
+/// A helper program, without the bridge's secret.
 fn tool(program: &str) -> Command {
-    let home = std::env::var("HOME").unwrap_or_default();
     let path = std::env::var("PATH").unwrap_or_default();
     let mut command = Command::new(program);
     command
-        .env("PATH", format!("{path}:{home}/.cargo/bin:/usr/local/bin:/usr/bin"))
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("CARGO_TERM_COLOR", "never")
-        .env("NO_COLOR", "1")
+        .env("PATH", format!("{path}:/usr/local/bin:/usr/bin:/bin"))
         .env_remove("MUSE_CLIENT_BRIDGE_TOKEN");
     command
 }
@@ -108,32 +102,84 @@ fn run(command: &mut Command, mut line: impl FnMut(&str)) -> Result<(), String> 
     Err(format!("{name} failed.\n{}", Vec::from(tail).join("\n")))
 }
 
-fn git(folder: &Path, args: &[&str]) -> Result<Vec<String>, String> {
+/// Run a helper and collect everything it prints.
+fn capture(command: &mut Command) -> Result<String, String> {
     let mut lines = Vec::new();
-    run(tool("git").arg("-C").arg(folder).args(args), |l| lines.push(l.to_string()))?;
-    Ok(lines)
+    run(command, |line| lines.push(line.to_string()))?;
+    Ok(lines.join("\n"))
 }
 
-#[derive(PartialEq, Debug)]
-enum Verdict {
-    Current,
-    Newer,
-    /// The running build has commits GitHub's branch lacks.
-    Diverged,
-    /// GitHub does not know what the running build was made from.
-    Unknown,
+/// "v1.2.3" or "1.2.3" as a comparable triple; anything else is not a version.
+fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = text.trim().trim_start_matches('v').split('.');
+    let mut next = || parts.next()?.split('-').next()?.parse::<u64>().ok();
+    Some((next()?, next()?, next()?))
 }
 
-fn compare(folder: &Path, built: &str, latest: &str) -> Verdict {
-    if built.is_empty() || git(folder, &["cat-file", "-e", &format!("{built}^{{commit}}")]).is_err() {
-        Verdict::Unknown
-    } else if built == latest {
-        Verdict::Current
-    } else if git(folder, &["merge-base", "--is-ancestor", built, latest]).is_ok() {
-        Verdict::Newer
-    } else {
-        Verdict::Diverged
+/// The release asset's architecture name for this machine, if one is built.
+fn asset_arch() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Some("amd64"),
+        "aarch64" => Some("arm64"),
+        _ => None,
     }
+}
+
+struct Release {
+    tag: String,
+    version: (u64, u64, u64),
+    asset_url: String,
+    /// SHA-256 of the asset, when GitHub reports one.
+    sha256: Option<String>,
+    /// Release notes, one short line each.
+    notes: Vec<String>,
+}
+
+fn asset_name(arch: &str) -> String {
+    format!("muse-client_linux_{arch}.tar.gz")
+}
+
+/// Release notes as a few plain lines for the settings screen.
+fn note_lines(body: &str) -> Vec<String> {
+    body.lines()
+        .map(|line| line.trim().trim_start_matches(['#', '-', '*', '>', ' ']).trim())
+        .filter(|line| !line.is_empty())
+        .take(8)
+        .map(|line| line.chars().take(120).collect())
+        .collect()
+}
+
+/// The latest release from the GitHub API: tag, notes, asset and checksum.
+fn latest_from_api(arch: &str) -> Result<Release, String> {
+    let url = format!("https://api.github.com/repos/{REPOSITORY}/releases/latest");
+    let json = capture(tool("curl").args(["-fsSL", "-H", "Accept: application/vnd.github+json", &url]))?;
+    let value: serde_json::Value = serde_json::from_str(&json).map_err(|e| format!("GitHub's answer was not understood: {e}"))?;
+    let tag = value["tag_name"].as_str().ok_or("GitHub's answer had no release tag")?.to_string();
+    let version = parse_version(&tag).ok_or_else(|| format!("release tag {tag} is not a version"))?;
+    let wanted = asset_name(arch);
+    let asset = value["assets"]
+        .as_array()
+        .and_then(|assets| assets.iter().find(|asset| asset["name"].as_str() == Some(wanted.as_str())))
+        .ok_or_else(|| format!("release {tag} has no {wanted}"))?;
+    let asset_url = asset["browser_download_url"].as_str().ok_or("the release asset has no download address")?.to_string();
+    let sha256 = asset["digest"].as_str().and_then(|digest| digest.strip_prefix("sha256:")).map(str::to_string);
+    let notes = note_lines(value["body"].as_str().unwrap_or_default());
+    Ok(Release { tag, version, asset_url, sha256, notes })
+}
+
+/// The latest release without the API (which rate-limits): follow the
+/// /releases/latest redirect to its tag and build the asset address.
+fn latest_from_redirect(arch: &str) -> Result<Release, String> {
+    let url = format!("https://github.com/{REPOSITORY}/releases/latest");
+    let effective = capture(tool("curl").args(["-fsSLI", "-o", "/dev/null", "-w", "%{url_effective}", &url]))?;
+    let tag = effective.trim().rsplit("/tag/").next().filter(|tag| parse_version(tag).is_some()).ok_or("could not tell what the latest release is")?.to_string();
+    let version = parse_version(&tag).unwrap_or_default();
+    let asset_url = format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{}", asset_name(arch));
+    Ok(Release { tag, version, asset_url, sha256: None, notes: Vec::new() })
+}
+
+fn latest_release(arch: &str) -> Result<Release, String> {
+    latest_from_api(arch).or_else(|_| latest_from_redirect(arch))
 }
 
 /// Put `new` where `running` is, keeping the old one beside it.
@@ -149,70 +195,93 @@ fn install(new: &Path, running: &Path, label: &str) -> Result<PathBuf, String> {
     Ok(backup)
 }
 
+/// The same swap with one password prompt, for a system-wide install the
+/// user cannot write to directly (install.sh puts it in /usr/local/bin).
+fn install_elevated(new: &Path, running: &Path, label: &str) -> Result<PathBuf, String> {
+    let name = running.file_name().and_then(|n| n.to_str()).ok_or("this program has no file name")?;
+    let backup = running.with_file_name(format!("{name}.before-{label}"));
+    let staged = running.with_file_name(format!(".{name}.new"));
+    run(
+        tool("pkexec")
+            .arg("sh")
+            .arg("-c")
+            .arg("cp \"$1\" \"$2\" && install -m755 \"$3\" \"$4\" && mv \"$4\" \"$5\"")
+            .arg("sh")
+            .arg(running)
+            .arg(&backup)
+            .arg(new)
+            .arg(&staged)
+            .arg(running),
+        |_| {},
+    )?;
+    Ok(backup)
+}
+
 fn update(app: &AppHandle, confirmed: bool) -> Result<(), String> {
     if !cfg!(target_os = "linux") {
         return Err("Updating from inside the app works on Linux only.".into());
     }
-    let root = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("update");
-    let source = root.join("source");
-    let target = root.join("target");
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    for needed in ["git", "npm", "cargo", "cmake"] {
+    let arch = asset_arch().ok_or("No prebuilt release is made for this computer's architecture.")?;
+    for needed in ["curl", "tar"] {
         run(tool(needed).arg("--version"), |_| {}).map_err(|_| format!("Updating needs {needed}, which was not found."))?;
     }
 
-    if source.join(".git").is_dir() {
-        git(&source, &["remote", "set-url", "origin", REPOSITORY])?;
-        git(&source, &["fetch", "--prune", "origin"])?;
-    } else {
-        let _ = std::fs::remove_dir_all(&source);
-        run(tool("git").args(["clone", "--quiet", REPOSITORY]).arg(&source), |_| {})?;
+    let release = latest_release(arch)?;
+    let current = parse_version(CURRENT).unwrap_or_default();
+    if release.version <= current {
+        say(app, "current", format!("You have the latest release ({}).", release.tag));
+        return Ok(());
     }
-    let latest = git(&source, &["rev-parse", &format!("origin/{BRANCH}")])?.concat();
-    match compare(&source, BUILT_FROM, &latest) {
-        Verdict::Current => {
-            let local = if BUILT_DIRTY.is_empty() { "" } else { " This build also has changes that are not on GitHub." };
-            say(app, "current", format!("This is the latest version on GitHub.{local}"));
-            return Ok(());
-        }
-        Verdict::Unknown => {
-            say(app, "blocked", "This app was built from commits that are not on GitHub. Push them to main, then check again. Nothing was changed.");
-            return Ok(());
-        }
-        Verdict::Diverged => {
-            say(app, "blocked", "GitHub's main does not have everything this app has. Merge your work into main, then check again. Nothing was changed.");
-            return Ok(());
-        }
-        Verdict::Newer => {}
-    }
-    let changes = git(&source, &["log", "--no-merges", "--format=%s", "-n", "12", &format!("{BUILT_FROM}..{latest}")])?;
-    set(app, |s| s.changes = changes);
+    let notes = if release.notes.is_empty() { vec![format!("Release {} is available.", release.tag)] } else { release.notes.clone() };
+    set(app, |s| s.changes = notes);
     if !BUILT_DIRTY.is_empty() && !confirmed {
-        say(app, "confirm", "A newer version is on GitHub. This build was made with uncommitted changes: if they are not in that version, updating removes them.");
+        say(
+            app,
+            "confirm",
+            format!("Release {} is available. This build was made with uncommitted changes: updating replaces it with the release.", release.tag),
+        );
         return Ok(());
     }
 
-    let step = |message: &str, command: &mut Command| {
-        say(app, "building", message);
-        run(command, |line| set(app, |s| s.detail = line.chars().take(200).collect()))
-    };
-    git(&source, &["checkout", "--force", "--detach", &latest])?;
-    git(&source, &["clean", "-fdq", "-e", "node_modules"])?;
-    step("Getting the new version's libraries…", tool("npm").args(["ci", "--no-audit", "--no-fund"]).current_dir(&source))?;
-    step(
-        "Building. This takes a few minutes; you can keep using the app.",
-        tool("npm").args(["run", "tauri", "build", "--", "--no-bundle"]).current_dir(&source).env("CARGO_TARGET_DIR", &target),
-    )?;
-    let built = target.join("release").join("muse-client");
-    if !built.is_file() {
-        return Err("The build finished but produced no program.".into());
+    let root = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("update");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let archive = root.join(asset_name(arch));
+    say(app, "downloading", format!("Downloading {}…", release.tag));
+    run(tool("curl").args(["-fsSL", "-o"]).arg(&archive).arg(&release.asset_url), |line| {
+        set(app, |s| s.detail = line.chars().take(200).collect())
+    })?;
+    if let Some(expected) = &release.sha256 {
+        let printed = capture(tool("sha256sum").arg(&archive))?;
+        let actual = printed.split_whitespace().next().unwrap_or_default();
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err("The download did not match GitHub's checksum, so it was not installed.".into());
+        }
+    }
+    run(tool("tar").arg("-xzf").arg(&archive).arg("-C").arg(&root), |_| {})?;
+    let binary = root.join("muse-client");
+    if !binary.is_file() {
+        return Err("The release archive did not contain the program.".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755));
     }
     let running = tauri::process::current_binary(&app.env()).map_err(|e| e.to_string())?;
-    let backup = install(&built, &running, short(&latest))?;
+    let backup = match install(&binary, &running, &release.tag) {
+        Ok(backup) => backup,
+        Err(direct) => install_elevated(&binary, &running, &release.tag).map_err(|_| {
+            format!(
+                "Could not replace {} ({direct}). Re-run the installer instead:\n  curl -fsSL https://raw.githubusercontent.com/{REPOSITORY}/main/install.sh | sh",
+                running.display()
+            )
+        })?,
+    };
     say(
         app,
         "installed",
-        format!("Version {} is installed. Restart to use it. The old one is kept as {}.", short(&latest), backup.display()),
+        format!("Version {} is installed. Restart to use it. The old one is kept as {}.", release.tag, backup.display()),
     );
     Ok(())
 }
@@ -224,18 +293,18 @@ pub(crate) fn update_state(app: AppHandle) -> State {
         state.phase = "idle";
     }
     let dirty = if BUILT_DIRTY.is_empty() { "" } else { " with local changes" };
-    state.version = if BUILT_FROM.is_empty() { "unknown".into() } else { format!("{}{dirty}", short(BUILT_FROM)) };
+    state.version = format!("v{CURRENT}{dirty}");
     state
 }
 
-/// Check GitHub and, if there is something newer, build and install it.
-/// `confirmed` accepts losing uncommitted changes in the running build.
+/// Check GitHub Releases and, if there is a newer one, download and install
+/// its prebuilt binary. `confirmed` accepts replacing a locally changed build.
 #[tauri::command]
 pub(crate) fn update_run(app: AppHandle, confirmed: bool) -> Result<(), String> {
     {
         let updater = app.state::<Updater>();
         let mut state = updater.0.lock().map_err(|e| e.to_string())?;
-        if matches!(state.phase, "checking" | "building" | "installed") {
+        if matches!(state.phase, "checking" | "downloading" | "installed") {
             return Ok(());
         }
         *state = State { phase: "checking", message: "Checking GitHub…".into(), ..State::default() };
@@ -270,30 +339,13 @@ mod tests {
     }
 
     #[test]
-    fn only_a_version_that_has_everything_is_installed() {
-        let repo = scratch("git");
-        let run = |args: &[&str]| {
-            let mut all = vec!["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"];
-            all.extend(args);
-            git(&repo, &all).unwrap().concat()
-        };
-        let commit = |message: &str| {
-            run(&["commit", "-q", "--allow-empty", "-m", message]);
-            run(&["rev-parse", "HEAD"])
-        };
-        run(&["init", "-q", "-b", "main"]);
-        let first = commit("first");
-        let second = commit("second");
-        run(&["checkout", "-q", "-b", "side", &first]);
-        let side = commit("side");
-        assert_eq!(compare(&repo, &second, &second), Verdict::Current);
-        assert_eq!(compare(&repo, &first, &second), Verdict::Newer);
-        // Behind or beside the running build: left alone.
-        assert_eq!(compare(&repo, &second, &first), Verdict::Diverged);
-        assert_eq!(compare(&repo, &side, &second), Verdict::Diverged);
-        assert_eq!(compare(&repo, &"0".repeat(40), &second), Verdict::Unknown);
-        assert_eq!(compare(&repo, "", &second), Verdict::Unknown);
-        std::fs::remove_dir_all(repo).unwrap();
+    fn versions_compare_in_order() {
+        assert_eq!(parse_version("v0.1.2"), Some((0, 1, 2)));
+        assert_eq!(parse_version("1.10.0"), Some((1, 10, 0)));
+        assert!(parse_version("v0.2.0") > parse_version("v0.1.9"));
+        assert!(parse_version("v1.0.0") > parse_version("v0.9.9"));
+        assert_eq!(parse_version("latest"), None);
+        assert_eq!(parse_version("v1.2"), None);
     }
 
     #[test]
@@ -302,10 +354,10 @@ mod tests {
         let (new, running) = (folder.join("new"), folder.join("muse-client"));
         std::fs::write(&new, "2").unwrap();
         std::fs::write(&running, "1").unwrap();
-        let backup = install(&new, &running, "abc1234").unwrap();
+        let backup = install(&new, &running, "v0.1.3").unwrap();
         assert_eq!(std::fs::read_to_string(&running).unwrap(), "2");
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "1");
-        assert!(backup.ends_with("muse-client.before-abc1234"));
+        assert!(backup.ends_with("muse-client.before-v0.1.3"));
         assert!(install(&folder.join("missing"), &running, "x").is_err());
         assert_eq!(std::fs::read_to_string(&running).unwrap(), "2");
         std::fs::remove_dir_all(folder).unwrap();

@@ -43,15 +43,48 @@ function link(href: string, open: Open): HTMLAnchorElement {
   return a;
 }
 
+/** Copy `text`, falling back to a hidden textarea when the Clipboard API
+    refuses — in the Tauri webview the async write can reject (no focus or
+    no permission), and the old code then just relabelled the button
+    "Select and copy" without copying anything. */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // Last resort: select a temporary textarea and use the legacy command.
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    area.remove();
+    return ok;
+  }
+}
+
 /** A button that puts `text` on the clipboard and says how it went. */
 export function copyButton(text: string): HTMLButtonElement {
   const copy = el("button", "", "Copy");
   copy.type = "button";
+  copy.title = "Copy";
+  let timer: ReturnType<typeof setTimeout> | undefined;
   copy.addEventListener("click", () => {
-    navigator.clipboard.writeText(text).then(
-      () => (copy.textContent = "Copied"),
-      () => (copy.textContent = "Select and copy"),
-    );
+    void copyText(text).then((ok) => {
+      copy.textContent = ok ? "Copied" : "Copy failed";
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        copy.textContent = "Copy";
+      }, 1500);
+    });
   });
   return copy;
 }

@@ -130,7 +130,7 @@ Every tab endpoint also accepts `"agent": "<your account id>"`; see
 - **click:** `selector` matches all **visible** elements matching the CSS
   selector (`querySelectorAll`). `text` matches visible links, buttons, tabs,
   menu items, options, switches and labels (exact match wins first, then
-  substring). Use `"near_text": "lowkeybuilds.dev"` to pick the match inside
+  substring). Use `"near_text": "example.com"` to pick the match inside
   the tightest container with that text, `"within": "<css>"` to scope inside a
   modal/section, or `"index": 1` (0-based) for the Nth match.
 - **type:** targets `selector`, `label` / `placeholder` / `name` / `field`, or
@@ -254,7 +254,7 @@ endpoints help them cooperate instead of colliding. Identify yourself with
 ### Plugins
 
 A plugin is a JSON file in the plugins folder (`plugins/` in the app's data
-folder, on Linux `~/.local/share/com.lowkey.muse-client/`). Muse can also ask
+folder, on Linux `~/.local/share/com.muse-client.app/`). Muse can also ask
 for one from the chat ([LIGHT-CHAT.md](LIGHT-CHAT.md#how-muse-uses-the-app)).
 Two kinds:
 

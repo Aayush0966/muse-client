@@ -53,12 +53,12 @@ function TabSharing() {
   );
 }
 
-/** Pull the latest version from GitHub, build it and install it. */
+/** Download the latest prebuilt release from GitHub and install it. */
 function Updates() {
   const [state] = useCommand<UpdateState>("update_state", {}, "update://changed");
   const [error, setError] = useState("");
   if (!state) return null;
-  const busy = state.phase === "checking" || state.phase === "building";
+  const busy = state.phase === "checking" || state.phase === "downloading";
   const call = (command: string, args?: Record<string, unknown>) => {
     setError("");
     void invoke(command, args).catch((e) => setError(String(e)));
@@ -68,7 +68,7 @@ function Updates() {
       <div className="item-text">
         <strong>Updates</strong>
         <span className="wrap">
-          {state.message || "Gets the latest version from GitHub, builds it on this computer and installs it."}
+          {state.message || "Downloads the latest prebuilt release from GitHub and installs it."}
         </span>
         {state.phase !== "current" && state.changes.length > 0 && (
           <ul className="changes">
