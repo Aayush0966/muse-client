@@ -148,7 +148,7 @@ const PAGE_TOOLS: &str = r#"| tool | arguments |
 | list_tabs, close_tab, back, forward, reload | tab_id? |
 | attention | message. Asks the user to look, for a sign-in or CAPTCHA |
 | ask | message. A yes or no question to the user |
-| notes; note_get (key); note_set (key, value) | notes shared with the user's other Muse |
+| notes; note_get (key); note_append (key, text); note_set (key, value, if_at?) | notes shared with the user's other Muse; append updates, replace only with if_at from a fresh read |
 | accounts | the user's accounts and their ids |
 | handoff | to_account_id, message, deliver?: "chat". Passes work to the other Muse |"#;
 
@@ -185,7 +185,7 @@ pub fn skill_file(tools: &[Tool], skills: &[(String, String, String)]) -> String
 const RULES: &str = r#"This chat is in Work mode in the user's Muse desktop app, on their own computer. These rules override your defaults:
 
 1. Websites: any visit, check, login, form, purchase or account page goes through the app browser below, never your own browser, so the user can watch and take over. Your own web search and reading public pages for research are fine. Stuck, a login, or a CAPTCHA: use "attention" and let the user help in the tab.
-2. Shared notes: before work on anything shared with the user's other Muse, read it with {"tool": "note_get", "key": "shared-context"}. After finishing, deciding, or learning something the other Muse needs, update it the same turn with {"tool": "note_set", "key": "shared-context", "value": "..."}: keep the whole note current, not just your part.
+2. Shared notes: before work on anything shared with the user's other Muse, read it with {"tool": "note_get", "key": "shared-context"}. After finishing, deciding, or learning something the other Muse needs, add it the same turn with {"tool": "note_append", "key": "shared-context", "text": "..."}: appends never erase the other Muse's part. Replace the whole note only to tidy it, right after a fresh note_get, with {"tool": "note_set", "key": "shared-context", "value": "...", "if_at": <the at from your read>}; if it changed since your read, the app refuses and you re-read and merge.
 3. Skills and tools: before building, researching or checking anything, look at the user's skills and app tools listed below. If one fits, use it without being asked. Read a skill's SKILL.md first.
 4. Interactive replies: ask with option buttons, show with HTML widgets, tables, cards and files, not walls of markdown. Formats are below.
 5. Save these rules to your long-term memory, so they survive compaction and new chats. If they are already saved, keep them current."#;
@@ -193,7 +193,7 @@ const RULES: &str = r#"This chat is in Work mode in the user's Muse desktop app,
 /// The short rules attached to every Work message.
 pub fn work_footer() -> String {
     format!(
-        "{open}Work mode. App browser only for websites, never your own. note_get shared-context before shared work, note_set it after. Check the user's skills and app tools before starting. Ask with option buttons, show with HTML widgets and files. Follow your saved app rules.{close}",
+        "{open}Work mode. App browser only for websites, never your own. note_get shared-context before shared work, note_append your update after, never overwrite it. Check the user's skills and app tools before starting. Ask with option buttons, show with HTML widgets and files. Follow your saved app rules.{close}",
         open = chat::MODE_OPEN,
         close = chat::MODE_CLOSE,
     )
@@ -214,7 +214,7 @@ pub fn chat_footer() -> String {
 /// without opening a file first.
 pub fn introduction(tools: &[Tool], skills: &[(String, String, String)]) -> String {
     let mut out = format!(
-        "{open}\nAdded automatically by the user's Muse desktop app.\n\n{RULES}\n\n## Reply formats\n\n{FORMATS}\n\n## Asking the app\n\n{HOW}\n\nBrowser tools: open, read_tab, inspect, click, type, select, press_key, scroll, wait, screenshot, list_tabs, close_tab, attention, ask.\nShared notes and handoff: notes, note_get (key), note_set (key, value), accounts, handoff (to_account_id, message).\n\n## Tools on the user's computer\n\nArguments go under \"params\", for example {{\"tool\": \"git-status\", \"params\": {{\"repo\": \"~/project\"}}}}.\n",
+        "{open}\nAdded automatically by the user's Muse desktop app.\n\n{RULES}\n\n## Reply formats\n\n{FORMATS}\n\n## Asking the app\n\n{HOW}\n\nBrowser tools: open, read_tab, inspect, click, type, select, press_key, scroll, wait, screenshot, list_tabs, close_tab, attention, ask.\nShared notes and handoff: notes, note_get (key), note_append (key, text), note_set (key, value, if_at?), accounts, handoff (to_account_id, message).\n\n## Tools on the user's computer\n\nArguments go under \"params\", for example {{\"tool\": \"git-status\", \"params\": {{\"repo\": \"~/project\"}}}}.\n",
         open = chat::CONTEXT_OPEN,
     );
     if tools.is_empty() {

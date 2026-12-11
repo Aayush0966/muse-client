@@ -792,7 +792,7 @@ fn action_label(action: &str) -> &'static str {
 /// What a request written in the chat (gateway/apptools.rs) may call.
 const APP_ACTIONS: &[&str] = &[
     "open_tab", "read_tab", "inspect", "click", "type", "select", "press_key", "scroll", "wait", "screenshot", "back",
-    "forward", "reload", "close_tab", "list_tabs", "attention", "ask", "notes", "note_get", "note_set", "handoff",
+    "forward", "reload", "close_tab", "list_tabs", "attention", "ask", "notes", "note_get", "note_set", "note_append", "handoff",
     "accounts",
 ];
 
@@ -1037,13 +1037,21 @@ fn agent_action(app: &AppHandle, action: &str, args: &Value, mode: ApprovalMode)
         "notes" => Ok(json!({"notes": super::agents::notes(app)?})),
         "note_get" => {
             let key = str_arg(args, "key")?;
-            let notes = super::agents::notes(app)?;
-            let note = notes.get(key).ok_or_else(|| Error::NotFound(format!("no note {key}")))?;
+            let (key, note) = super::agents::note_get(app, key)?
+                .ok_or_else(|| Error::NotFound(format!("no note {key}")))?;
             Ok(json!({"key": key, "value": note.value, "by": note.by, "at": note.at}))
         }
         "note_set" => {
             let key = str_arg(args, "key")?;
-            super::agents::note_set(app, key, str_arg(args, "value")?, agent.as_deref())?;
+            let if_at = args.get("if_at").and_then(Value::as_u64);
+            let key = super::agents::note_set(app, key, str_arg(args, "value")?, agent.as_deref(), if_at)?;
+            Ok(json!({"key": key, "saved": true}))
+        }
+        "note_append" => {
+            let key = str_arg(args, "key")?;
+            let text = args.get("text").or_else(|| args.get("value")).and_then(Value::as_str)
+                .ok_or_else(|| Error::Bad("give \"text\"".into()))?;
+            let key = super::agents::note_append(app, key, text, agent.as_deref())?;
             Ok(json!({"key": key, "saved": true}))
         }
         "note_delete" => {
