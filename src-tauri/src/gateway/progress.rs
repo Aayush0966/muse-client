@@ -8,7 +8,7 @@ use serde_json::Value;
 const BUSY: &[&str] = &["responding", "composing", "making_something", "working", "waiting_for_subagents", "compacting"];
 /// Tool entries kept per account.
 const MOST: usize = 300;
-const MOST_TEXT: usize = 600;
+const MOST_TEXT: usize = 2000;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 pub struct Activity {
@@ -17,8 +17,12 @@ pub struct Activity {
     pub session: Option<String>,
     pub at_ms: i64,
     pub done_ms: Option<i64>,
-    /// "muse" ran on its own computer, "app" on yours.
+    /// "muse" ran on its own computer, "app" on yours, "think" is a
+    /// status line Muse showed while thinking.
     pub source: String,
+    /// The raw tool name, when there is one.
+    #[serde(default)]
+    pub name: String,
     pub title: String,
     pub detail: String,
     /// "running", "done" or "failed".
@@ -111,9 +115,24 @@ fn tool(payload: &Value, done: bool, now: i64, log: &mut Vec<Activity>) -> Effec
             entry.title = text(&request["label"]).map(String::from).unwrap_or_else(|| pretty(name));
         }
     }
-    let detail = [&payload["summary"], &request["summary"], &request["detail"]].into_iter().find_map(text);
+    if let Some(name) = text(&payload["name"]) {
+        entry.name = name.to_string();
+    }
+    let detail = [&payload["summary"], &request["summary"], &request["detail"]]
+        .into_iter()
+        .find_map(text)
+        .map(String::from)
+        .or_else(|| {
+            // No summary: show the arguments that say what it acted on.
+            let parts: Vec<&str> = ["query", "url", "path", "file", "command", "pattern", "text", "title"]
+                .into_iter()
+                .filter_map(|key| text(&request[key]))
+                .take(2)
+                .collect();
+            (!parts.is_empty()).then(|| parts.join(" · "))
+        });
     if let Some(detail) = detail {
-        entry.detail = short(detail);
+        entry.detail = short(&detail);
     }
     if entry.title.is_empty() {
         entry.title = "Tool".into();
@@ -122,7 +141,9 @@ fn tool(payload: &Value, done: bool, now: i64, log: &mut Vec<Activity>) -> Effec
         let failed = result["success"] == false;
         entry.state = if failed { "failed" } else { "done" }.into();
         entry.done_ms = Some(payload["completed_at_ms"].as_i64().unwrap_or(now));
-        let output = [&result["error"], &result["summary"], &result["detail"]].into_iter().find_map(text);
+        let output = [&result["error"], &result["summary"], &result["detail"], &result["output"], &result["text"], &result["message"]]
+            .into_iter()
+            .find_map(text);
         entry.output = output.map(short).unwrap_or_default();
     }
     upsert(log, entry);
@@ -137,12 +158,33 @@ pub fn apply(record: &Value, now: i64, status: &mut Option<Status>, log: &mut Ve
         "agent.status" => {
             let code = text(&payload["activity_code"]).unwrap_or_default();
             let words = text(&payload["activity_text"]).map(String::from);
+            let session = session_of(payload);
+            // Keep each new thinking line in the timeline, once.
+            if BUSY.contains(&code) {
+                if let Some(words) = &words {
+                    let last = log.iter().rev().find(|a| a.session == session);
+                    if last.map(|a| (a.source.as_str(), a.title.as_str())) != Some(("think", words.as_str())) {
+                        log.push(Activity {
+                            id: format!("think-{now}-{}", log.len()),
+                            session: session.clone(),
+                            at_ms: now,
+                            done_ms: Some(now),
+                            source: "think".into(),
+                            title: words.clone(),
+                            state: "done".into(),
+                            ..Activity::default()
+                        });
+                        let over = log.len().saturating_sub(MOST);
+                        log.drain(..over);
+                    }
+                }
+            }
             *status = Some(Status {
                 busy: BUSY.contains(&code),
                 text: words.unwrap_or_else(|| pretty(code)),
                 emoji: text(&payload["activity_emoji"]).map(String::from),
                 at_ms: now,
-                session: session_of(payload),
+                session,
             });
             Effect::Show
         }
@@ -180,8 +222,9 @@ mod tests {
         assert_eq!(see(json!({"event": "delta.message_done", "payload": {}})), Effect::Read);
         let status = status.unwrap();
         assert!(status.busy && status.session.is_none() && status.text == "Researching trails");
-        assert_eq!(log.len(), 1);
-        assert_eq!((log[0].title.as_str(), log[0].detail.as_str()), ("Web search", "hiking"));
-        assert_eq!((log[0].state.as_str(), log[0].output.as_str(), log[0].at_ms), ("failed", "offline", 5));
+        assert_eq!(log.len(), 2);
+        assert_eq!((log[0].source.as_str(), log[0].title.as_str()), ("think", "Researching trails"));
+        assert_eq!((log[1].title.as_str(), log[1].detail.as_str(), log[1].name.as_str()), ("Web search", "hiking", "web_search"));
+        assert_eq!((log[1].state.as_str(), log[1].output.as_str(), log[1].at_ms), ("failed", "offline", 5));
     }
 }
