@@ -177,7 +177,7 @@ export async function view(file: MuseFile, problem: (e: unknown) => void) {
   $("view-body").className = as;
   $("view-body").replaceChildren(el("p", "note", "Opening…"));
   $("viewer").hidden = false;
-  $("view-close").focus();
+  $("view-body").focus();
   try {
     const node = await draw(file, as);
     if (showing === file.path) $("view-body").replaceChildren(node);
@@ -202,7 +202,7 @@ export function viewText(title: string, text: string) {
   $("view-body").replaceChildren(body);
   $("view-body").scrollTop = 0;
   $("viewer").hidden = false;
-  $("view-close").focus();
+  $("view-body").focus();
 }
 
 $("view-close").addEventListener("click", closeViewer);
@@ -211,3 +211,26 @@ $("view-out").addEventListener("click", () => pdf?.zoom(1 / 1.2));
 window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") closeViewer();
 });
+
+// The wheel must scroll the sidebar even over a PDF page, whose text layer
+// swallows the native scroll in this webview. Nested scrollers (code
+// blocks, tables) keep their own wheel until they reach their end.
+$("view-body").addEventListener(
+  "wheel",
+  (event) => {
+    const body = $("view-body");
+    const nested = (event.target as HTMLElement).closest?.("pre, .table") as HTMLElement | null;
+    if (nested && nested !== body) {
+      const down = event.deltaY > 0 && nested.scrollTop + nested.clientHeight < nested.scrollHeight - 1;
+      const up = event.deltaY < 0 && nested.scrollTop > 0;
+      const right = event.deltaX > 0 && nested.scrollLeft + nested.clientWidth < nested.scrollWidth - 1;
+      const left = event.deltaX < 0 && nested.scrollLeft > 0;
+      if (down || up || right || left) return;
+    }
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? body.clientHeight : 1;
+    body.scrollTop += event.deltaY * unit;
+    body.scrollLeft += event.deltaX * unit;
+    event.preventDefault();
+  },
+  { passive: false },
+);
