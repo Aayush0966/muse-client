@@ -653,6 +653,7 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
             session: session.clone(),
             at_ms: ops::now_ms(),
             source: "app".into(),
+            name: request["tool"].as_str().unwrap_or_default().to_string(),
             title: title.clone(),
             detail,
             state: "running".into(),

@@ -1,12 +1,13 @@
-// What Muse did between its messages: the tools it ran, on its own computer
-// or in this app.
+// What Muse did between its messages: what it was thinking, and the tools
+// it ran, on its own computer or in this app, as one timeline.
 import { el } from "./markdown";
 
 export type Step = {
   id: string;
   at_ms: number;
   done_ms: number | null;
-  source: "muse" | "app";
+  source: "muse" | "app" | "think";
+  name: string;
   title: string;
   detail: string;
   state: "running" | "done" | "failed";
@@ -14,12 +15,19 @@ export type Step = {
 };
 
 /** More finished steps than this fold away. */
-const SHOWN = 4;
+const SHOWN = 8;
 
-const took = (step: Step) => {
-  const seconds = step.done_ms === null ? 0 : Math.round((step.done_ms - step.at_ms) / 1000);
-  return seconds < 2 ? "" : seconds < 90 ? `${seconds}s` : `${Math.round(seconds / 60)} min`;
+const clock = (ms: number) =>
+  new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+const span = (ms: number) => {
+  const seconds = ms / 1000;
+  if (seconds < 1) return `${Math.max(1, Math.round(ms))}ms`;
+  if (seconds < 90) return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)}s`;
+  return `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
 };
+
+const took = (step: Step) => (step.done_ms === null ? "" : span(step.done_ms - step.at_ms));
 
 function row(step: Step, open: Set<string>): HTMLElement {
   const more = step.output || step.detail.length > 60;
@@ -27,10 +35,15 @@ function row(step: Step, open: Set<string>): HTMLElement {
   const head = el(more ? "summary" : "div", "step-head");
   const mark = el("span", "step-mark");
   mark.setAttribute("role", "img");
-  mark.setAttribute("aria-label", step.state === "running" ? "Running" : step.state === "done" ? "Done" : "Failed");
-  head.append(mark, el("b", "", step.title), el("span", "step-detail", step.detail));
+  mark.setAttribute(
+    "aria-label",
+    step.source === "think" ? "Thinking" : step.state === "running" ? "Running" : step.state === "done" ? "Done" : "Failed",
+  );
+  head.append(mark, el("span", "step-clock", clock(step.at_ms)), el("b", "", step.title));
+  if (step.name && step.name !== step.title) head.append(el("code", "step-name", step.name));
+  head.append(el("span", "step-detail", step.detail));
   if (step.source === "app") head.append(el("span", "step-where", "in this app"));
-  const time = took(step);
+  const time = step.state === "running" ? "running…" : took(step);
   if (time) head.append(el("span", "step-time", time));
   node.append(head);
   if (more) {
@@ -46,6 +59,14 @@ function row(step: Step, open: Set<string>): HTMLElement {
 /** One run of steps. `open` remembers what the user unfolded. */
 export function stepsView(steps: Step[], open: Set<string>): HTMLElement {
   const wrap = el("div", "steps");
+  const tools = steps.filter((s) => s.source !== "think").length;
+  const failed = steps.filter((s) => s.state === "failed").length;
+  const start = steps[0]?.at_ms ?? 0;
+  const end = Math.max(...steps.map((s) => s.done_ms ?? s.at_ms), start);
+  const bits = [`${steps.length} steps`, `${tools} tools`];
+  if (failed) bits.push(`${failed} failed`);
+  if (end > start) bits.push(span(end - start));
+  wrap.append(el("div", "steps-head", bits.join(" · ")));
   const fold = steps.length > SHOWN + 1 ? steps.length - SHOWN : 0;
   if (fold) {
     const earlier = el("details", "steps-earlier");
