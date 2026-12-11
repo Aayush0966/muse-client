@@ -121,8 +121,17 @@ function codeBlock(code: string, language: string): HTMLElement {
     });
     actions.append(toggle);
   }
-  actions.append(copyButton(code));
-  head.append(el("span", "", language || "Code"), actions);
+  const wrapToggle = el("button", "", "Wrap");
+  wrapToggle.type = "button";
+  wrapToggle.title = "Wrap long lines instead of scrolling sideways";
+  wrapToggle.setAttribute("aria-pressed", "false");
+  wrapToggle.addEventListener("click", () => {
+    const wrapped = wrap.classList.toggle("wrap");
+    wrapToggle.textContent = wrapped ? "Unwrap" : "Wrap";
+    wrapToggle.setAttribute("aria-pressed", String(wrapped));
+  });
+  actions.append(wrapToggle, copyButton(code));
+  head.append(el("span", "", `${language || "Code"} · ${lines} ${lines === 1 ? "line" : "lines"}`), actions);
   const pre = el("pre");
   pre.append(highlight(code, language) ?? el("code", "", code));
   wrap.append(head, pre);
