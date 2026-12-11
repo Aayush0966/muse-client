@@ -47,7 +47,7 @@ function link(href: string, open: Open): HTMLAnchorElement {
     refuses — in the Tauri webview the async write can reject (no focus or
     no permission), and the old code then just relabelled the button
     "Select and copy" without copying anything. */
-export async function copyText(text: string): Promise<boolean> {
+async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
     return true;
@@ -72,17 +72,17 @@ export async function copyText(text: string): Promise<boolean> {
 }
 
 /** A button that puts `text` on the clipboard and says how it went. */
-export function copyButton(text: string, label = "Copy", title = label): HTMLButtonElement {
-  const copy = el("button", "", label);
+export function copyButton(text: string): HTMLButtonElement {
+  const copy = el("button", "", "Copy");
   copy.type = "button";
-  copy.title = title;
+  copy.title = "Copy";
   let timer: ReturnType<typeof setTimeout> | undefined;
   copy.addEventListener("click", () => {
     void copyText(text).then((ok) => {
       copy.textContent = ok ? "Copied" : "Copy failed";
       clearTimeout(timer);
       timer = setTimeout(() => {
-        copy.textContent = label;
+        copy.textContent = "Copy";
       }, 1500);
     });
   });
@@ -109,33 +109,20 @@ function codeBlock(code: string, language: string): HTMLElement {
   const head = el("div", "code-head");
   const lines = code.replace(/\n$/, "").split("\n").length;
   const actions = el("span", "code-actions");
-  const wrapBtn = el("button", "", "Wrap");
-  wrapBtn.type = "button";
-  wrapBtn.title = "Toggle line wrapping";
-  wrapBtn.setAttribute("aria-pressed", "false");
-  wrapBtn.addEventListener("click", () => {
-    const wrapped = wrap.classList.toggle("wrapped");
-    wrapBtn.setAttribute("aria-pressed", String(wrapped));
-    wrapBtn.textContent = wrapped ? "Unwrap" : "Wrap";
-  });
-  actions.append(wrapBtn);
   if (lines > FOLD_AFTER) {
     wrap.classList.add("folded");
-    const toggle = el("button", "", "Expand");
+    const toggle = el("button", "", `Show all ${lines} lines`);
     toggle.type = "button";
-    toggle.title = `Show all ${lines} lines`;
     toggle.setAttribute("aria-expanded", "false");
     toggle.addEventListener("click", () => {
       const folded = wrap.classList.toggle("folded");
-      toggle.textContent = folded ? "Expand" : "Collapse";
-      toggle.title = folded ? `Show all ${lines} lines` : "Collapse to scrollable view";
+      toggle.textContent = folded ? `Show all ${lines} lines` : "Show less";
       toggle.setAttribute("aria-expanded", String(!folded));
     });
     actions.append(toggle);
   }
   actions.append(copyButton(code));
-  const title = lines > 1 ? `${language || "Code"} · ${lines} lines` : language || "Code";
-  head.append(el("span", "code-lang", title), actions);
+  head.append(el("span", "", language || "Code"), actions);
   const pre = el("pre");
   pre.append(highlight(code, language) ?? el("code", "", code));
   wrap.append(head, pre);

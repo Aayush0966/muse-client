@@ -7,52 +7,7 @@ import { el } from "./markdown";
 /** More pages than this are left to another program. */
 const MOST_PAGES = 600;
 
-export type Pdf = {
-  node: HTMLElement;
-  pages: number;
-  zoom: (step: number) => void;
-  fit: () => void;
-  goTo: (page: number) => void;
-  extractText: (pageNumber?: number) => Promise<string>;
-  close: () => void;
-};
-
-async function readPageText(document_: { getPage: (n: number) => Promise<{ getTextContent: () => Promise<{ items: unknown[] }> }> }, pageNumber: number): Promise<string> {
-  const page = await document_.getPage(pageNumber);
-  const content = await page.getTextContent();
-  const lines: string[] = [];
-  let line = "";
-  for (const item of content.items as Array<{ str?: string; hasEOL?: boolean }>) {
-    if (typeof item.str !== "string") continue;
-    line += item.str;
-    if (item.hasEOL) {
-      lines.push(line.trimEnd());
-      line = "";
-    } else if (item.str && !item.str.endsWith(" ")) {
-      line += " ";
-    }
-  }
-  if (line.trim()) lines.push(line.trimEnd());
-  return lines.join("\n");
-}
-
-export async function extractPdfText(bytes: ArrayBuffer): Promise<string> {
-  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
-  pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
-  const task = pdfjs.getDocument({ data: new Uint8Array(bytes), useWasm: false });
-  try {
-    const document_ = await task.promise;
-    const total = Math.min(document_.numPages, MOST_PAGES);
-    const parts: string[] = [];
-    for (let i = 1; i <= total; i++) {
-      const text = await readPageText(document_, i);
-      if (text) parts.push(text);
-    }
-    return parts.join("\n\n");
-  } finally {
-    void task.destroy();
-  }
-}
+export type Pdf = { node: HTMLElement; pages: number; zoom: (step: number) => void; close: () => void };
 
 export async function openPdf(bytes: ArrayBuffer, scroller: HTMLElement, at: (page: number) => void): Promise<Pdf> {
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
@@ -137,37 +92,16 @@ export async function openPdf(bytes: ArrayBuffer, scroller: HTMLElement, at: (pa
   // Observed once they are on screen, or nothing would count as near.
   requestAnimationFrame(() => sheets.forEach((s) => observer.observe(s)));
 
-  function rerender() {
-    generation++;
-    fit();
-    sheets.forEach((_, i) => clear(i));
-    size();
-    for (const i of shown) void draw(i).catch(() => {});
-  }
-
   return {
     node,
     pages: document_.numPages,
     zoom(step) {
       factor = Math.min(3, Math.max(0.5, factor * step));
-      rerender();
-    },
-    fit() {
-      factor = 1;
-      rerender();
-    },
-    goTo(page) {
-      const idx = Math.max(0, Math.min(sheets.length - 1, page - 1));
-      sheets[idx]?.scrollIntoView({ behavior: "smooth", block: "start" });
-    },
-    async extractText(pageNumber) {
-      if (pageNumber !== undefined) return readPageText(document_, pageNumber);
-      const parts: string[] = [];
-      for (let i = 1; i <= count; i++) {
-        const text = await readPageText(document_, i);
-        if (text) parts.push(text);
-      }
-      return parts.join("\n\n");
+      generation++;
+      fit();
+      sheets.forEach((_, i) => clear(i));
+      size();
+      for (const i of shown) void draw(i).catch(() => {});
     },
     close() {
       closed = true;
