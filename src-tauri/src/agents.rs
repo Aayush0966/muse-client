@@ -246,7 +246,70 @@ pub(crate) fn notes(app: &AppHandle) -> Result<BTreeMap<String, Note>, String> {
     with(app, |s| s.notes.clone())
 }
 
-pub(crate) fn note_set(app: &AppHandle, key: &str, value: &str, by: Option<&str>) -> Result<(), String> {
+/// The one shared note has had two names: the long title the user sees and
+/// the short key the agents are told. Both resolve to whichever exists, so
+/// an update can never land in a second, empty note.
+fn resolve_note_key(notes: &BTreeMap<String, Note>, key: &str) -> String {
+    let shared = |k: &str| k == "shared-context" || k.to_lowercase().starts_with("shared context");
+    if shared(key) {
+        if let Some(existing) = notes.keys().find(|k| shared(k)) {
+            return existing.clone();
+        }
+    }
+    key.to_string()
+}
+
+pub(crate) fn note_get(app: &AppHandle, key: &str) -> Result<Option<(String, Note)>, String> {
+    with(app, |s| {
+        let key = resolve_note_key(&s.notes, key.trim());
+        s.notes.get(&key).cloned().map(|note| (key, note))
+    })
+}
+
+/// Append to a note instead of replacing it. This is how agents update the
+/// shared note: an append can never erase the other Muse's part.
+pub(crate) fn note_append(app: &AppHandle, key: &str, text: &str, by: Option<&str>) -> Result<String, String> {
+    let key = key.trim();
+    if key.is_empty() || key.len() > 100 {
+        return Err("note key must be 1-100 characters".into());
+    }
+    let resolved = with(app, |s| {
+        let resolved = resolve_note_key(&s.notes, key);
+        if !s.notes.contains_key(&resolved) && s.notes.len() >= MAX_NOTES {
+            return Err(format!("at most {MAX_NOTES} notes"));
+        }
+        let note = s.notes.entry(resolved.clone()).or_insert_with(|| Note {
+            value: String::new(),
+            by: None,
+            at: now(),
+        });
+        if note.value.len() + text.len() + 8 > MAX_NOTE_BYTES {
+            return Err("note is larger than 64 KiB; rewrite it shorter with note_set".into());
+        }
+        if !note.value.is_empty() {
+            note.value.push_str("\n\n---\n");
+        }
+        note.value.push_str(text.trim());
+        note.by = by.map(String::from);
+        note.at = now();
+        Ok(resolved)
+    })??;
+    persist(app);
+    super::bridge::publish("note", json!({"key": resolved, "by": by}));
+    let _ = app.emit_handoff();
+    Ok(resolved)
+}
+
+/// Replace a whole note. With `if_at`, the replace only lands when the
+/// note has not changed since that read, so a stale copy cannot clobber
+/// the other Muse's newer update.
+pub(crate) fn note_set(
+    app: &AppHandle,
+    key: &str,
+    value: &str,
+    by: Option<&str>,
+    if_at: Option<u64>,
+) -> Result<String, String> {
     let key = key.trim();
     if key.is_empty() || key.len() > 100 {
         return Err("note key must be 1-100 characters".into());
@@ -254,24 +317,36 @@ pub(crate) fn note_set(app: &AppHandle, key: &str, value: &str, by: Option<&str>
     if value.len() > MAX_NOTE_BYTES {
         return Err("note is larger than 64 KiB".into());
     }
-    with(app, |s| {
-        if !s.notes.contains_key(key) && s.notes.len() >= MAX_NOTES {
+    let resolved = with(app, |s| {
+        let resolved = resolve_note_key(&s.notes, key);
+        if let (Some(want), Some(current)) = (if_at, s.notes.get(&resolved)) {
+            if current.at != want {
+                return Err(format!(
+                    "note changed since you read it (now at {}); note_get again and merge, or use note_append",
+                    current.at
+                ));
+            }
+        }
+        if !s.notes.contains_key(&resolved) && s.notes.len() >= MAX_NOTES {
             return Err(format!("at most {MAX_NOTES} notes"));
         }
         s.notes.insert(
-            key.to_string(),
+            resolved.clone(),
             Note { value: value.to_string(), by: by.map(String::from), at: now() },
         );
-        Ok(())
+        Ok(resolved)
     })??;
     persist(app);
-    super::bridge::publish("note", json!({"key": key, "by": by}));
+    super::bridge::publish("note", json!({"key": resolved, "by": by}));
     let _ = app.emit_handoff();
-    Ok(())
+    Ok(resolved)
 }
 
 pub(crate) fn note_delete(app: &AppHandle, key: &str) -> Result<bool, String> {
-    let removed = with(app, |s| s.notes.remove(key).is_some())?;
+    let removed = with(app, |s| {
+        let resolved = resolve_note_key(&s.notes, key.trim());
+        s.notes.remove(&resolved).is_some()
+    })?;
     if removed {
         persist(app);
         super::bridge::publish("note", json!({"key": key, "deleted": true}));
