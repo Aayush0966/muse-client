@@ -59,6 +59,16 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: package linux binary
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64) arch="amd64" ;;
+            aarch64) arch="arm64" ;;
+          esac
+          tar -C src-tauri/target/release -czf "src-tauri/target/release/bundle/muse-client_linux_${arch}.tar.gz" muse-client
+
       - name: upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -80,7 +90,7 @@ jobs:
           name: muse-client-ubuntu-22.04
           path: bundle
 
-      - name: publish AppImage to GitHub Release
+      - name: publish Linux assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.tag }}
@@ -95,11 +105,11 @@ jobs:
             TAG="v$(node -p "require('./src-tauri/tauri.conf.json').version")"
           fi
 
-          mapfile -t appimages < <(find bundle -type f -name '*.AppImage')
-          if [ "${#appimages[@]}" -eq 0 ]; then
-            echo "No AppImage artifact found under bundle/" >&2
+          mapfile -t assets < <(find bundle -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name '*.AppImage' \))
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "No Linux release assets found under bundle/" >&2
             exit 1
           fi
 
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
-          gh release upload "$TAG" "${appimages[@]}" --clobber
+          gh release upload "$TAG" "${assets[@]}" --clobber
