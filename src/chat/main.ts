@@ -10,11 +10,11 @@ import { hueFor, STORAGE_ACCOUNTS } from "../storage";
 import type { Account, Approval as LocalQuestion } from "../types";
 import { createAttachments, size, type Attachment } from "./attach";
 import { createChats } from "./chats";
-import { copyButton, el, markdown } from "./markdown";
+import { copyButton, copyText, el, markdown } from "./markdown";
 import { createMentions, type Mention } from "./mention";
 import { createPicker } from "./picker";
 import { stepsView, type Step } from "./steps";
-import { extension, how, view as viewFile, type MuseFile } from "./viewer";
+import { extension, how, view as viewFile, viewMarkdown, type MuseFile } from "./viewer";
 import "./chat.css";
 
 type Card = { id: string | null; kind: string; title: string; subtitle: string | null; url: string | null; status: string | null };
@@ -245,17 +245,26 @@ const COPY_IMAGE: Record<string, string> = {
 
 function copyable(file: MuseFile): boolean {
   const kind = how(file);
-  if (kind === "markdown" || kind === "table" || kind === "text" || kind === "page") return true;
+  if (kind === "markdown" || kind === "table" || kind === "text" || kind === "page" || kind === "pdf") return true;
   return kind === "image" && extension(file.name) in COPY_IMAGE;
 }
 
 async function copyFile(file: MuseFile): Promise<void> {
   const bytes = await invoke<ArrayBuffer>("chat_file", { path: file.path });
+  if (how(file) === "pdf") {
+    const { extractPdfText } = await import("./pdf");
+    const text = await extractPdfText(bytes);
+    if (!text) throw new Error("No selectable text found in this PDF.");
+    const ok = await copyText(text);
+    if (!ok) throw new Error("Copy failed.");
+    return;
+  }
   const mime = COPY_IMAGE[extension(file.name)];
   if (mime) {
     await navigator.clipboard.write([new ClipboardItem({ [mime]: new Blob([bytes], { type: mime }) })]);
   } else {
-    await navigator.clipboard.writeText(new TextDecoder().decode(bytes));
+    const ok = await copyText(new TextDecoder().decode(bytes));
+    if (!ok) throw new Error("Copy failed.");
   }
 }
 
@@ -296,19 +305,22 @@ function fileView(file: MuseFile): HTMLElement {
     });
   }
   if (copyable(file)) {
-    const copy = el("button", "", "Copy");
+    const labelText = how(file) === "pdf" ? "Copy text" : "Copy";
+    const copy = el("button", "", labelText);
     copy.type = "button";
-    copy.setAttribute("aria-label", `Copy ${file.name}`);
+    copy.setAttribute("aria-label", `${labelText} ${file.name}`);
     copy.addEventListener("click", async () => {
       copy.disabled = true;
+      if (how(file) === "pdf") copy.textContent = "Copying…";
       try {
         await copyFile(file);
         copy.textContent = "Copied";
         setTimeout(() => {
-          copy.textContent = "Copy";
+          copy.textContent = labelText;
           copy.disabled = false;
         }, 1500);
       } catch (e) {
+        copy.textContent = labelText;
         copy.disabled = false;
         problem(e);
       }
@@ -393,11 +405,12 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   if (message.push) node.append(el("span", "note", `${museName()} wrote first`));
   if (message.uses?.length) node.append(usesView(message.uses));
   if (message.role === "assistant" && message.text) node.append(msgHead());
+  let bodyEl: HTMLElement | null = null;
   if (message.text) {
-    const body = el("div", "body");
-    if (message.role === "assistant") body.append(markdown(message.text, open));
-    else body.textContent = message.text;
-    node.append(body);
+    bodyEl = el("div", "body");
+    if (message.role === "assistant") bodyEl.append(markdown(message.text, open));
+    else bodyEl.textContent = message.text;
+    node.append(bodyEl);
   }
   for (const file of message.files) node.append(fileView(file));
   if (message.card) node.append(cardView(message.card));
@@ -427,6 +440,43 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
     const note = el("span", "note", "Sent with this app's instructions");
     note.title = `${museName()} was told how to open sites and use tools here. It also shows on muse.ai.`;
     node.append(note);
+  }
+  if (message.role === "assistant" && message.text) {
+    const actions = el("div", "msg-actions");
+    actions.append(copyButton(message.text, "Copy", "Copy markdown"));
+    if (bodyEl) {
+      const copyPlain = el("button", "", "Copy text");
+      copyPlain.type = "button";
+      copyPlain.title = "Copy plain text";
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      copyPlain.addEventListener("click", () => {
+        void copyText(bodyEl!.innerText).then((ok) => {
+          copyPlain.textContent = ok ? "Copied" : "Copy failed";
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            copyPlain.textContent = "Copy text";
+          }, 1500);
+        });
+      });
+      actions.append(copyPlain);
+    }
+    const read = el("button", "", "View");
+    read.type = "button";
+    read.title = "Open reply in reader";
+    read.addEventListener("click", () => viewMarkdown(`${museName()} reply`, message.text));
+    actions.append(read);
+    if (message.id) {
+      const reply = el("button", "", "Reply");
+      reply.type = "button";
+      reply.addEventListener("click", () => {
+        replyTo = message;
+        quote.querySelector("span")!.textContent = message.text.slice(0, 120);
+        quote.hidden = false;
+        box.focus();
+      });
+      actions.append(reply);
+    }
+    node.append(actions);
   }
   const meta = el("div", "meta");
   if (message.at_ms) {
