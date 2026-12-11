@@ -46,6 +46,7 @@ const COMMANDS: &[&str] = &[
     "chat_switch",
     "chat_decide",
     "chat_approval_mode",
+    "chat_work_mode",
     "chat_file",
     "chat_save",
     "chat_open",
