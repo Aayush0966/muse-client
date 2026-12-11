@@ -386,16 +386,7 @@ function choiceView(message: Message, options: string[], picked: string | null, 
   return row;
 }
 
-/** One-tap ways to answer a reply, sent as a reply to it. */
-const FOLLOWUPS: [string, string][] = [
-  ["Continue", "Continue."],
-  ["Explain simpler", "Explain that more simply."],
-  ["More detail", "Give me more detail on that."],
-  ["Shorter", "Say that shorter."],
-  ["Example", "Show me an example."],
-];
-
-function draw(message: Message, answer: string | null, byId: Map<string, Message>, last = false): HTMLElement {
+function draw(message: Message, answer: string | null, byId: Map<string, Message>): HTMLElement {
   const node = el("article", `${message.role}${message.done ? "" : " draft"}`);
   const quoted = message.reply_to ? byId.get(message.reply_to) : undefined;
   if (quoted?.text) node.append(el("blockquote", "quoted", quoted.text.slice(0, 160)));
@@ -431,21 +422,6 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   for (const choice of message.choices) {
     const picked = choice.selected ?? (answer && choice.options.includes(answer) ? answer : null);
     node.append(choiceView(message, choice.options, picked, picked !== null || answer !== null));
-  }
-  // The newest reply gets one-tap follow-ups, unless Muse already offered
-  // its own options for it.
-  if (last && message.role === "assistant" && message.done && message.id && message.text && !message.choices.length) {
-    const row = el("div", "choices followups");
-    for (const [label, text] of FOLLOWUPS) {
-      const button = el("button", "chip", label);
-      button.type = "button";
-      button.addEventListener("click", () => {
-        row.querySelectorAll("button").forEach((b) => (b.disabled = true));
-        void send(text, message.id || null);
-      });
-      row.append(button);
-    }
-    node.append(row);
   }
   if (message.intro) {
     const note = el("span", "note", "Sent with this app's instructions");
@@ -576,16 +552,14 @@ function drawLog(messages: Message[], steps: Step[], more: boolean) {
     nodes.push(entry.node);
     speaker = "";
   };
-  const lastReply = [...shown].reverse().find((m) => m.role === "assistant" && m.done && m.text)?.seq;
   for (const message of shown) {
     if (message.at_ms) stepsBefore(message.at_ms - 1);
     date(message.at_ms);
     const answer = answers.get(message.seq) ?? (pending[0]?.text || null);
-    const last = message.seq === lastReply && !pending.length;
-    const key = JSON.stringify([message, answer, last]);
+    const key = JSON.stringify([message, answer]);
     let entry = drawn.get(message.seq);
     if (entry?.key !== key) {
-      const node = message.tool_result === null ? draw(message, answer, byId, last) : resultView(message.tool_result);
+      const node = message.tool_result === null ? draw(message, answer, byId) : resultView(message.tool_result);
       entry = { key, node };
       drawn.set(message.seq, entry);
     }

@@ -71,18 +71,6 @@ let url: string | null = null;
 let before: Element | null = null;
 let pdf: Pdf | null = null;
 
-/** Big sidebar for documents; the choice sticks while the app runs. */
-let wide = false;
-function setWide(on: boolean) {
-  wide = on;
-  $("viewer").classList.toggle("wide", on);
-  const button = $("view-wide") as HTMLButtonElement;
-  button.textContent = on ? "Narrow" : "Wide";
-  button.setAttribute("aria-pressed", String(on));
-  // A PDF page is drawn to the sidebar's width, so redraw it at the new one.
-  requestAnimationFrame(() => pdf?.refit());
-}
-
 /** The buttons only a PDF has. */
 function pdfTools(on: boolean) {
   for (const id of ["view-page", "view-out", "view-in"]) $(id).hidden = !on;
@@ -174,9 +162,6 @@ export async function view(file: MuseFile, problem: (e: unknown) => void) {
   pdf = null;
   pdfTools(false);
   showing = file.path;
-  // Markdown and PDFs open big; everything else keeps the last choice.
-  if (as === "pdf" || as === "markdown") setWide(true);
-  else setWide(wide);
   $("view-name").textContent = file.name;
   const save = $("view-save") as HTMLButtonElement;
   save.hidden = false;
@@ -208,7 +193,6 @@ export function viewText(title: string, text: string) {
   pdf = null;
   pdfTools(false);
   showing = null;
-  setWide(true);
   $("view-name").textContent = title;
   ($("view-save") as HTMLButtonElement).hidden = true;
   ($("view-open") as HTMLButtonElement).hidden = true;
@@ -222,7 +206,6 @@ export function viewText(title: string, text: string) {
 }
 
 $("view-close").addEventListener("click", closeViewer);
-$("view-wide").addEventListener("click", () => setWide(!wide));
 $("view-in").addEventListener("click", () => pdf?.zoom(1.2));
 $("view-out").addEventListener("click", () => pdf?.zoom(1 / 1.2));
 window.addEventListener("keydown", (event) => {

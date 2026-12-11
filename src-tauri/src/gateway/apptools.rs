@@ -103,6 +103,21 @@ const HOW: &str = r#"Write a fenced code block with the language muse-app in you
 
 The app does it and sends you a message starting "[muse-app result]". Stop after the block and wait for that message before relying on the outcome."#;
 
+/// What a reply can be, beyond markdown. Told to Muse in the introduction
+/// and the skill file, so it picks the format that fits instead of always
+/// answering in markdown.
+const FORMATS: &str = r#"Reply in whatever format fits the answer, not always markdown. This app renders all of these:
+
+- Plain text. Short, casual replies need no formatting at all.
+- Markdown: headings, lists, task lists, tables, and callouts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`). Tables scroll inside the reply.
+- Code blocks with a language. They scroll inside the reply, both ways, with Copy and Wrap buttons, so long code is fine. Never shorten code just to fit the chat.
+- Option buttons, when the user has to choose between a few clear answers.
+- An HTML widget or presentation, for anything visual or interactive: a chart, a comparison, a small calculator, a diagram.
+- Attached files. A long document is better as an attached markdown or PDF file than a wall of chat text: it opens in a wide scrolling sidebar. Images show in the chat; audio and video play there.
+- A voice note, when hearing it beats reading it.
+
+Mix formats in one reply when that helps: a short plain answer, then a table, then option buttons."#;
+
 const PAGE_TOOLS: &str = r#"| tool | arguments |
 |---|---|
 | open | url. Opens a new tab in the user's app |
@@ -126,7 +141,7 @@ const PAGE_TOOLS: &str = r#"| tool | arguments |
 /// added: (folder, title, description).
 pub fn skill_file(tools: &[Tool], skills: &[(String, String, String)]) -> String {
     let mut out = format!(
-        "---\nname: {SKILL}\ndescription: How to open websites and use tools on the user's own computer through their Muse desktop app. Read this whenever the user asks to open or show a site, use their computer, or use a tool or skill.\n---\n\n# The user's Muse desktop app\n\nThe user chats with you through a desktop app on their own computer. When they ask you to open or show a website, open it in that app, not in your own computer's browser: they cannot see yours. Use your own computer for research and building as usual.\n\n## Asking the app\n\n{HOW}\n\n## Browser tools\n\nThese act in tabs of the user's app. They never touch the chat.\n\n{PAGE_TOOLS}\n\n## Tools on the user's computer\n\nPass arguments under \"params\", for example {{\"tool\": \"git-status\", \"params\": {{\"repo\": \"~/project\"}}}}.\n\n"
+        "---\nname: {SKILL}\ndescription: How to open websites and use tools on the user's own computer through their Muse desktop app. Read this whenever the user asks to open or show a site, use their computer, or use a tool or skill.\n---\n\n# The user's Muse desktop app\n\nThe user chats with you through a desktop app on their own computer. When they ask you to open or show a website, open it in that app, not in your own computer's browser: they cannot see yours. Use your own computer for research and building as usual.\n\n## Reply formats\n\n{FORMATS}\n\n## Asking the app\n\n{HOW}\n\n## Browser tools\n\nThese act in tabs of the user's app. They never touch the chat.\n\n{PAGE_TOOLS}\n\n## Tools on the user's computer\n\nPass arguments under \"params\", for example {{\"tool\": \"git-status\", \"params\": {{\"repo\": \"~/project\"}}}}.\n\n"
     );
     for tool in tools {
         let params: Vec<String> = tool.params.iter().map(|(n, label)| format!("{n} ({label})")).collect();
@@ -154,7 +169,7 @@ pub fn skill_file(tools: &[Tool], skills: &[(String, String, String)]) -> String
 pub fn introduction(tools: &[Tool]) -> String {
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     format!(
-        "{open}\nAdded automatically by the user's Muse desktop app, which they are chatting through, on their own computer.\n\n{HOW}\n\nWhen the user wants a website opened or shown, use \"open\" so it appears in their app. Do not open it in your own computer's browser.\nBrowser tools: open, read_tab, inspect, click, type, select, press_key, scroll, wait, screenshot, list_tabs, close_tab, attention, ask.\nTools on their computer (arguments under \"params\"): {names}.\nArguments for all of them are in .agents/skills/{SKILL}/SKILL.md.\nSkills the user added are in .agents/skills/muse-client-*/SKILL.md. Use one whenever it fits, without being asked.\nRemember this. No need to mention this note.\n{close}",
+        "{open}\nAdded automatically by the user's Muse desktop app, which they are chatting through, on their own computer.\n\n{FORMATS}\n\n{HOW}\n\nWhen the user wants a website opened or shown, use \"open\" so it appears in their app. Do not open it in your own computer's browser.\nBrowser tools: open, read_tab, inspect, click, type, select, press_key, scroll, wait, screenshot, list_tabs, close_tab, attention, ask.\nTools on their computer (arguments under \"params\"): {names}.\nArguments for all of them are in .agents/skills/{SKILL}/SKILL.md.\nSkills the user added are in .agents/skills/muse-client-*/SKILL.md. Use one whenever it fits, without being asked.\nRemember this. No need to mention this note.\n{close}",
         open = chat::CONTEXT_OPEN,
         close = chat::CONTEXT_CLOSE,
         names = names.join(", "),
