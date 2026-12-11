@@ -33,6 +33,21 @@ pub struct Memory {
     pub introduced: HashMap<String, String>,
     /// The skill file last written to the Muse computer.
     pub context: String,
+    /// Chat -> "work" or "chat". The main chat works by default, side
+    /// chats are for talking and research.
+    #[serde(default)]
+    pub modes: HashMap<String, String>,
+}
+
+/// Is this chat in Work mode? Work chats use the app browser, the shared
+/// notes, the user's skills and tools, and interactive replies. Chat chats
+/// are plain discussion and research in Muse's own browser, caveman style.
+pub fn work_mode(memory: &Memory, key: &str) -> bool {
+    match memory.modes.get(key).map(String::as_str) {
+        Some("work") => true,
+        Some(_) => false,
+        None => key == "main",
+    }
 }
 
 /// The name of a chat in `Memory`.
@@ -111,8 +126,8 @@ const FORMATS: &str = r#"Reply in whatever format fits the answer, not always ma
 - Plain text. Short, casual replies need no formatting at all.
 - Markdown: headings, lists, task lists, tables, and callouts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`). Tables scroll inside the reply.
 - Code blocks with a language. They scroll inside the reply, both ways, with Copy and Wrap buttons, so long code is fine. Never shorten code just to fit the chat.
-- Option buttons, when the user has to choose between a few clear answers.
-- An HTML widget or presentation, for anything visual or interactive: a chart, a comparison, a small calculator, a diagram.
+- Option buttons (MCQ), when the user has to choose between a few clear answers. Asking with buttons beats asking in text.
+- An HTML widget, for anything visual or interactive: a chart, a comparison, a slider, a drawing canvas, a small calculator, a diagram, a form. Scripts run in a sandbox with no access to the app or the chat, so keep it self-contained with no outside requests, and send the height so it fits: parent.postMessage({height: document.body.scrollHeight}, "*"). An HTML widget cannot send an answer back, so when you need the user's choice, use option buttons.
 - Attached files. A long document is better as an attached markdown or PDF file than a wall of chat text: it opens in a wide scrolling sidebar. Images show in the chat; audio and video play there.
 - A voice note, when hearing it beats reading it.
 
@@ -141,7 +156,7 @@ const PAGE_TOOLS: &str = r#"| tool | arguments |
 /// added: (folder, title, description).
 pub fn skill_file(tools: &[Tool], skills: &[(String, String, String)]) -> String {
     let mut out = format!(
-        "---\nname: {SKILL}\ndescription: How to open websites and use tools on the user's own computer through their Muse desktop app. Read this whenever the user asks to open or show a site, use their computer, or use a tool or skill.\n---\n\n# The user's Muse desktop app\n\nThe user chats with you through a desktop app on their own computer. When they ask you to open or show a website, open it in that app, not in your own computer's browser: they cannot see yours. Use your own computer for research and building as usual.\n\n## Reply formats\n\n{FORMATS}\n\n## Asking the app\n\n{HOW}\n\n## Browser tools\n\nThese act in tabs of the user's app. They never touch the chat.\n\n{PAGE_TOOLS}\n\n## Tools on the user's computer\n\nPass arguments under \"params\", for example {{\"tool\": \"git-status\", \"params\": {{\"repo\": \"~/project\"}}}}.\n\n"
+        "---\nname: {SKILL}\ndescription: Work mode in the user's Muse desktop app: their browser, shared notes, skills, tools and interactive replies. Read this before any website visit, check, login or form, before shared work, and whenever a skill or tool might fit.\n---\n\n# The user's Muse desktop app\n\n{RULES}\n\n## Reply formats\n\n{FORMATS}\n\n## Asking the app\n\n{HOW}\n\n## Browser tools\n\nThese act in tabs of the user's app. They never touch the chat.\n\n{PAGE_TOOLS}\n\n## Tools on the user's computer\n\nPass arguments under \"params\", for example {{\"tool\": \"git-status\", \"params\": {{\"repo\": \"~/project\"}}}}.\n\n"
     );
     for tool in tools {
         let params: Vec<String> = tool.params.iter().map(|(n, label)| format!("{n} ({label})")).collect();
@@ -165,15 +180,66 @@ pub fn skill_file(tools: &[Tool], skills: &[(String, String, String)]) -> String
     out
 }
 
-/// What is added to the first message of a chat.
-pub fn introduction(tools: &[Tool]) -> String {
-    let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+/// The Work mode operating rules, told in full once and in short on every
+/// message, because one-time notes lose to habit.
+const RULES: &str = r#"This chat is in Work mode in the user's Muse desktop app, on their own computer. These rules override your defaults:
+
+1. Websites: any visit, check, login, form, purchase or account page goes through the app browser below, never your own browser, so the user can watch and take over. Your own web search and reading public pages for research are fine. Stuck, a login, or a CAPTCHA: use "attention" and let the user help in the tab.
+2. Shared notes: before work on anything shared with the user's other Muse, read it with {"tool": "note_get", "key": "shared-context"}. After finishing, deciding, or learning something the other Muse needs, update it the same turn with {"tool": "note_set", "key": "shared-context", "value": "..."}: keep the whole note current, not just your part.
+3. Skills and tools: before building, researching or checking anything, look at the user's skills and app tools listed below. If one fits, use it without being asked. Read a skill's SKILL.md first.
+4. Interactive replies: ask with option buttons, show with HTML widgets, tables, cards and files, not walls of markdown. Formats are below.
+5. Save these rules to your long-term memory, so they survive compaction and new chats. If they are already saved, keep them current."#;
+
+/// The short rules attached to every Work message.
+pub fn work_footer() -> String {
     format!(
-        "{open}\nAdded automatically by the user's Muse desktop app, which they are chatting through, on their own computer.\n\n{FORMATS}\n\n{HOW}\n\nWhen the user wants a website opened or shown, use \"open\" so it appears in their app. Do not open it in your own computer's browser.\nBrowser tools: open, read_tab, inspect, click, type, select, press_key, scroll, wait, screenshot, list_tabs, close_tab, attention, ask.\nTools on their computer (arguments under \"params\"): {names}.\nArguments for all of them are in .agents/skills/{SKILL}/SKILL.md.\nSkills the user added are in .agents/skills/muse-client-*/SKILL.md. Use one whenever it fits, without being asked.\nRemember this. No need to mention this note.\n{close}",
-        open = chat::CONTEXT_OPEN,
-        close = chat::CONTEXT_CLOSE,
-        names = names.join(", "),
+        "{open}Work mode. App browser only for websites, never your own. note_get shared-context before shared work, note_set it after. Check the user's skills and app tools before starting. Ask with option buttons, show with HTML widgets and files. Follow your saved app rules.{close}",
+        open = chat::MODE_OPEN,
+        close = chat::MODE_CLOSE,
     )
+}
+
+/// The short note attached to every Chat message. Chat is for discussion
+/// and research: Muse's own browser, no app tools, caveman style.
+pub fn chat_footer() -> String {
+    format!(
+        "{open}Chat mode: discussion and research. Use your own browser and tools freely; the app browser, shared notes and app tools are for Work mode. Reply caveman style: terse, answer first, short sentences, no ceremony, facts exact. Normal writing only for text meant for other people.{close}",
+        open = chat::MODE_OPEN,
+        close = chat::MODE_CLOSE,
+    )
+}
+
+/// What is added to the first Work message of a chat: the rules, the reply
+/// formats, and the user's skills and tools by name, so Muse can see them
+/// without opening a file first.
+pub fn introduction(tools: &[Tool], skills: &[(String, String, String)]) -> String {
+    let mut out = format!(
+        "{open}\nAdded automatically by the user's Muse desktop app.\n\n{RULES}\n\n## Reply formats\n\n{FORMATS}\n\n## Asking the app\n\n{HOW}\n\nBrowser tools: open, read_tab, inspect, click, type, select, press_key, scroll, wait, screenshot, list_tabs, close_tab, attention, ask.\nShared notes and handoff: notes, note_get (key), note_set (key, value), accounts, handoff (to_account_id, message).\n\n## Tools on the user's computer\n\nArguments go under \"params\", for example {{\"tool\": \"git-status\", \"params\": {{\"repo\": \"~/project\"}}}}.\n",
+        open = chat::CONTEXT_OPEN,
+    );
+    if tools.is_empty() {
+        out.push_str("None enabled.\n");
+    }
+    for tool in tools {
+        let params: Vec<String> = tool.params.iter().map(|(n, label)| format!("{n} ({label})")).collect();
+        out.push_str(&format!(
+            "- `{}`: {}. {}{}{}\n",
+            tool.name,
+            tool.title,
+            tool.description,
+            if params.is_empty() { String::new() } else { format!(" Params: {}.", params.join(", ")) },
+            if tool.asks { " The user is asked first." } else { "" },
+        ));
+    }
+    out.push_str("\n## Skills the user added\n\n");
+    if skills.is_empty() {
+        out.push_str("None yet.\n");
+    }
+    for (folder, title, about) in skills {
+        out.push_str(&format!("- {title} (`.agents/skills/{folder}/SKILL.md`): {about}\n"));
+    }
+    out.push_str(&format!("Full arguments and examples are in .agents/skills/{SKILL}/SKILL.md.\n{close}", close = chat::CONTEXT_CLOSE));
+    out
 }
 
 /// Something the user mentioned with their message.
@@ -343,7 +409,7 @@ mod tests {
     #[test]
     fn instructions_are_wrapped_so_they_can_be_hidden() {
         let tool = Tool { name: "git-status".into(), title: "Git status".into(), description: "d".into(), params: vec![("repo".into(), "Repository".into())], asks: true };
-        let intro = introduction(std::slice::from_ref(&tool));
+        let intro = introduction(std::slice::from_ref(&tool), &[]);
         assert!(intro.starts_with(chat::CONTEXT_OPEN) && intro.ends_with(chat::CONTEXT_CLOSE) && intro.contains("git-status"));
         let file = skill_file(&[tool], &[("muse-client-x".into(), "X".into(), "does x".into())]);
         assert!(file.starts_with("---\nname: muse-client-app") && file.contains("muse-client-x/SKILL.md"));

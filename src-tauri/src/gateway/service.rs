@@ -52,6 +52,9 @@ pub(crate) struct View {
     messages: Vec<Message>,
     approvals: Vec<Approval>,
     approval_mode: ApprovalMode,
+    /// Work mode: app browser, shared notes, skills, interactive replies.
+    /// Chat mode: discussion and research, caveman style.
+    work_mode: bool,
     /// "connecting", "online", "offline", "expired" or "signed_out".
     connection: &'static str,
     error: Option<String>,
@@ -211,15 +214,17 @@ fn account(app: &AppHandle, id: &str) -> Result<Arc<Account>> {
     if let Some(found) = accounts.get(id) {
         return Ok(found.clone());
     }
+    let memory: Memory = kept(id, "app.json");
+    let work_mode = apptools::work_mode(&memory, "main");
     let created = Arc::new(Account {
         id: id.to_string(),
         gateway: Default::default(),
         deciding: Default::default(),
         track: Mutex::new(Track {
-            view: View { account: id.to_string(), connection: "connecting", ..View::default() },
+            view: View { account: id.to_string(), connection: "connecting", work_mode, ..View::default() },
             limit: PAGE_SIZE,
             log: saved_activity(id),
-            memory: kept(id, "app.json"),
+            memory,
             ..Track::default()
         }),
         wake: Notify::new(),
@@ -890,6 +895,7 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
 
 fn switch(track: &mut Track, session: Option<String>) {
     track.view.approval_mode = track.approval_modes.get(&session).copied().unwrap_or_default();
+    track.view.work_mode = apptools::work_mode(&track.memory, &apptools::key(session.as_deref()));
     track.view.session = session;
     track.view.messages.clear();
     track.limit = PAGE_SIZE;
@@ -949,16 +955,25 @@ async fn send_with(
         }
     };
     add(&mut full, &apptools::mentions(mentions));
-    // The first message of a chat says what the app can do.
+    // Work chats get the full rules once and a short reminder on every
+    // message. Chat chats get one caveman line and nothing else.
     let key = apptools::key(session.as_deref());
+    let work = account.change(|t| apptools::work_mode(&t.memory, &key)).unwrap_or(false);
     let mut introduced = None;
-    if crate::agents::settings(app).app_tools {
-        let note = apptools::introduction(&apptools::tools(app, id));
+    if work && crate::agents::settings(app).app_tools {
+        let skills: Vec<(String, String, String)> = crate::agents::skill_list(app)
+            .into_iter()
+            .map(|(folder, _, title, about)| (folder, title, about))
+            .collect();
+        let note = apptools::introduction(&apptools::tools(app, id), &skills);
         let mark = apptools::fingerprint(&note);
         if account.change(|t| t.memory.introduced.get(&key) != Some(&mark)) == Some(true) {
             add(&mut full, &note);
             introduced = Some(mark);
         }
+        add(&mut full, &apptools::work_footer());
+    } else if !work {
+        add(&mut full, &apptools::chat_footer());
     }
     let items = ops::items(&gateway, &full, uploads).await?;
     let baseline = ops::send(&gateway, &saved(id).node_id, session.as_deref(), items, in_reply_to).await?;
@@ -1041,6 +1056,32 @@ pub(crate) fn chat_approval_mode(
     }
     account.publish(&app);
     account.wake.notify_one();
+    Ok(())
+}
+
+/// Switch this chat between Work and Chat. Remembered per chat.
+#[tauri::command]
+pub(crate) fn chat_work_mode(
+    app: AppHandle,
+    webview: tauri::Webview,
+    session: Option<String>,
+    work: bool,
+) -> std::result::Result<(), String> {
+    let account = account(&app, &own(&webview)?).map_err(text)?;
+    let saved = account.change(|t| {
+        if t.view.session != session {
+            return false;
+        }
+        let key = apptools::key(session.as_deref());
+        t.memory.modes.insert(key, if work { "work" } else { "chat" }.to_string());
+        t.view.work_mode = work;
+        true
+    });
+    if saved != Some(true) {
+        return Err("The active chat changed. Switch mode in the current chat.".into());
+    }
+    account.persist();
+    account.publish(&app);
     Ok(())
 }
 
