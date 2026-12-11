@@ -69,7 +69,7 @@ export type Settings = { notify_approvals: boolean; notify_finished: boolean; ke
 export type View = "skills" | "tasks" | "shared" | "usage" | "settings";
 // Mirrors State in src-tauri/src/update.rs.
 export type UpdateState = {
-  phase: "idle" | "checking" | "confirm" | "building" | "installed" | "current" | "blocked" | "failed";
+  phase: "idle" | "checking" | "confirm" | "downloading" | "installed" | "current" | "blocked" | "failed";
   message: string;
   detail: string;
   changes: string[];

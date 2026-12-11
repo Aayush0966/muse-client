@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "muse-client",
-  "version": "0.1.0",
-  "identifier": "com.lowkey.muse-client",
+  "version": "0.1.2",
+  "identifier": "com.muse-client.app",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
