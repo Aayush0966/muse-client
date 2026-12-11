@@ -950,6 +950,7 @@ pub fn run() {
             gateway::service::chat_switch,
             gateway::service::chat_decide,
             gateway::service::chat_approval_mode,
+            gateway::service::chat_work_mode,
             gateway::service::chat_file,
             gateway::service::chat_save,
             gateway::service::chat_open,

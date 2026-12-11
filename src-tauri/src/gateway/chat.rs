@@ -66,6 +66,8 @@ pub const CONTEXT_OPEN: &str = "<muse-app-context>";
 pub const CONTEXT_CLOSE: &str = "</muse-app-context>";
 pub const USE_OPEN: &str = "<muse-app-use>";
 pub const USE_CLOSE: &str = "</muse-app-use>";
+pub const MODE_OPEN: &str = "<muse-app-mode>";
+pub const MODE_CLOSE: &str = "</muse-app-mode>";
 pub const RESULT_MARK: &str = "[muse-app result]";
 /// The code block language Muse writes its requests in.
 pub const FENCE: &str = "muse-app";
@@ -92,6 +94,7 @@ fn strip_user(message: &mut Message) {
         return;
     }
     message.intro = !take_blocks(&mut message.text, CONTEXT_OPEN, CONTEXT_CLOSE).is_empty();
+    take_blocks(&mut message.text, MODE_OPEN, MODE_CLOSE);
     for block in take_blocks(&mut message.text, USE_OPEN, USE_CLOSE) {
         // Each line names one thing in quotes.
         message.uses.extend(block.lines().filter_map(|l| l.split('"').nth(1).map(String::from)));

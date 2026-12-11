@@ -48,6 +48,7 @@ type View = {
   messages: Message[];
   approvals: Approval[];
   approval_mode: ApprovalMode;
+  work_mode: boolean;
   connection: "connecting" | "online" | "offline" | "expired" | "signed_out";
   error: string | null;
   name: string | null;
@@ -402,10 +403,11 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   for (const file of message.files) node.append(fileView(file));
   if (message.card) node.append(cardView(message.card));
   if (message.html !== null) {
-    // No scripts, no forms, no navigation: a picture made of HTML.
+    // Interactive HTML: scripts run in a sandbox with no access to the
+    // app, the chat, or the user's files. The widget reports its height.
     const frame = el("iframe");
-    frame.setAttribute("sandbox", "");
-    frame.title = "Presentation from Muse";
+    frame.setAttribute("sandbox", "allow-scripts");
+    frame.title = "Interactive reply from Muse";
     frame.srcdoc = message.html;
     node.append(frame);
   }
@@ -823,6 +825,33 @@ function setModeDisabled(disabled: boolean) {
   modeButton.disabled = disabled;
   if (disabled) modeOpen(false);
 }
+let workMode = true;
+function setWorkUI(work: boolean) {
+  workMode = work;
+  $("work-label").textContent = work ? "Work" : "Chat";
+  $("work-mode").setAttribute("aria-pressed", String(work));
+  $("work-mode").classList.toggle("chat", !work);
+}
+$("work-mode").addEventListener("click", (event) => {
+  if (!event.isTrusted || !view) return;
+  const session = view.session;
+  const work = !workMode;
+  setWorkUI(work);
+  invoke("chat_work_mode", { session, work }).catch((error) => {
+    setWorkUI(view?.work_mode ?? true);
+    problem(error);
+  });
+});
+// An interactive reply reports its height so it fits without scrolling.
+window.addEventListener("message", (event) => {
+  const height = (event.data as { height?: unknown })?.height;
+  if (typeof height !== "number" || !Number.isFinite(height)) return;
+  for (const frame of document.querySelectorAll<HTMLIFrameElement>("#log iframe")) {
+    if (frame.contentWindow === event.source) {
+      frame.style.height = `${Math.min(900, Math.max(120, Math.round(height)))}px`;
+    }
+  }
+});
 /** Pick a mode: same invoke and same recovery as the old selector. */
 function pickMode(mode: ApprovalMode) {
   modeOpen(false);
@@ -863,6 +892,7 @@ function show(next: View) {
   const first = !view?.messages.length;
   const expired = next.connection === "expired" && view !== null && view.connection !== "expired";
   if (opened || view?.approval_mode !== next.approval_mode) setModeUI(next.approval_mode);
+  if (opened || view?.work_mode !== next.work_mode) setWorkUI(next.work_mode);
   setModeDisabled(changingApproval !== null || next.connection !== "online");
   view = next;
   if (opened) {
