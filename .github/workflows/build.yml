@@ -4,7 +4,17 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (defaults to v<version> from tauri.conf.json)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -54,3 +64,42 @@ jobs:
         with:
           name: muse-client-${{ matrix.platform }}
           path: src-tauri/target/release/bundle/
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: download linux bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: muse-client-ubuntu-22.04
+          path: bundle
+
+      - name: publish AppImage to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="v$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          fi
+
+          mapfile -t appimages < <(find bundle -type f -name '*.AppImage')
+          if [ "${#appimages[@]}" -eq 0 ]; then
+            echo "No AppImage artifact found under bundle/" >&2
+            exit 1
+          fi
+
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
+          gh release upload "$TAG" "${appimages[@]}" --clobber
