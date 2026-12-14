@@ -46,7 +46,7 @@ pub(crate) fn action(text: &str) {
 }
 
 /// Seconds since 1970 as "YYYY-MM-DD HH:MM:SSZ" (UTC), without a date crate.
-fn stamp(secs: u64) -> String {
+pub(crate) fn stamp(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rest = secs % 86_400;
     // Howard Hinnant's civil_from_days.
@@ -189,6 +189,9 @@ pub(crate) fn report(app: &AppHandle) -> String {
         let label = crate::account_label(app, id);
         let mark = if active.as_deref() == Some(id) { " (active)" } else { "" };
         let _ = writeln!(r, "- {label}{mark}: signed in {}", crate::gateway::service::signed_in(id));
+        if let Some(relay) = crate::relay::debug_line(id) {
+            let _ = writeln!(r, "  {relay}");
+        }
         if let Some(chat) = chats.iter().find(|c| c["account"] == id.as_str()) {
             let _ = writeln!(
                 r,

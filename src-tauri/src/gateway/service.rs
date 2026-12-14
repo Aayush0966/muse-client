@@ -1224,7 +1224,7 @@ pub(crate) fn chat_usage_reset(app: AppHandle, webview: tauri::Webview, session:
     Ok(())
 }
 
-async fn connected(app: &AppHandle, id: &str) -> Result<Gateway> {
+pub(crate) async fn connected(app: &AppHandle, id: &str) -> Result<Gateway> {
     account(app, id)?.gateway(app).await
 }
 

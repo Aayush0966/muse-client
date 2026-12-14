@@ -582,6 +582,7 @@ async fn sync_accounts(app: tauri::AppHandle, accounts: Vec<AccountMeta>) -> Res
             .retain(|id| wanted.contains(id));
     }
     gateway::service::sync(&app, &wanted);
+    relay::sync(&app, &wanted);
     let ids: Vec<String> = wanted.into_iter().collect();
     pages::restore(&app, &ids);
     layout_visible(&app)
@@ -971,6 +972,12 @@ pub fn run() {
             sync_accounts,
             set_active_account,
             set_visible_accounts,
+            relay::relay_status,
+            relay::relay_pair,
+            relay::relay_enable,
+            relay::relay_rotate,
+            relay::relay_revoke,
+            relay::relay_unpair,
             set_account_skills,
             browser_navigate,
             browser_reload,

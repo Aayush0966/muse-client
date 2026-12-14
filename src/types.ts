@@ -73,6 +73,17 @@ export type Settings = {
   ssh_access: boolean;
   allowed_folders: string[];
 };
+// Mirrors View and Status in src-tauri/src/relay.rs.
+export type RelayView = {
+  paired: boolean;
+  enabled: boolean;
+  url: string;
+  slot: string;
+  revoked: boolean;
+  /** Hashes only: safe to show and copy. */
+  enroll: string;
+  status: { state: "off" | "connecting" | "connected" | "disconnected"; since: number; error: string | null; calls: number };
+};
 export type View = "skills" | "shared" | "usage" | "settings" | "debug";
 // Mirrors State in src-tauri/src/update.rs.
 export type UpdateState = {

@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { Page, Switch } from "../components/bits";
 import { useCommand } from "../hooks";
 import { Accounts } from "./Accounts";
-import type { Account, Settings, UpdateState } from "../types";
+import type { Account, RelayView, Settings, UpdateState } from "../types";
 
 function Option({ title, about, on, onChange }: { title: string; about: string; on: boolean; onChange: (on: boolean) => void }) {
   return (
@@ -162,6 +162,116 @@ function ComputerAccess({ folders, save }: { folders: string[]; save: (folders: 
   );
 }
 
+
+const RELAY_STATE: Record<RelayView["status"]["state"], string> = {
+  off: "Off",
+  connecting: "Connecting…",
+  connected: "Connected",
+  disconnected: "Disconnected, retrying",
+};
+
+/** One account's relay slot: pair, enroll, switch on, rotate, revoke. */
+function RelayAccount({ account, url }: { account: Account; url: string }) {
+  const [view] = useCommand<RelayView>("relay_status", { account: account.id }, "relay://changed");
+  const [error, setError] = useState("");
+  const [sure, setSure] = useState(false);
+  const [copied, setCopied] = useState(false);
+  if (!view) return null;
+  const call = (command: string, args: Record<string, unknown> = {}) => {
+    setError("");
+    void invoke(command, { account: account.id, ...args }).catch((e) => setError(String(e)));
+  };
+  const connected = view.status.state === "connected";
+  const detail = !view.paired
+    ? "Not paired."
+    : view.revoked
+      ? "Caller secret revoked: Muse cannot call. Rotate to make a new one."
+      : `${RELAY_STATE[view.status.state]}${view.status.calls ? `, ${view.status.calls} calls` : ""}${view.status.error ? `. ${view.status.error}` : ""}`;
+  return (
+    <article className="item">
+      <div className="item-text">
+        <strong>{account.label}</strong>
+        <span>{detail}</span>
+        {view.paired && !connected && (
+          <>
+            <span>Enroll this slot once, from your own shell, with your ADMIN_SECRET set (the command holds hashes only):</span>
+            <code className="enroll">{view.enroll}</code>
+          </>
+        )}
+        {error && <em className="error">{error}</em>}
+      </div>
+      <div className="relay-actions">
+        {!view.paired && (
+          <button className="button small" disabled={!url.trim()} onClick={() => call("relay_pair", { url })}>
+            Pair
+          </button>
+        )}
+        {view.paired && !connected && (
+          <button
+            className="button small"
+            onClick={() => void navigator.clipboard.writeText(view.enroll).then(() => setCopied(true), (e) => setError(String(e)))}
+          >
+            {copied ? "Copied" : "Copy command"}
+          </button>
+        )}
+        {view.paired && connected && (
+          <>
+            <button className="button small" onClick={() => call("relay_rotate")} title="New secrets for the app and for Muse">
+              Rotate
+            </button>
+            {!view.revoked && (
+              <button className="button small" onClick={() => call("relay_revoke")} title="Muse's secret stops working at once">
+                Revoke
+              </button>
+            )}
+          </>
+        )}
+        {view.paired && (
+          <button className={`button small${sure ? " warn" : ""}`} onClick={() => (sure ? call("relay_unpair") : setSure(true))}>
+            {sure ? "Really unpair" : "Unpair"}
+          </button>
+        )}
+        {view.paired && <Switch on={view.enabled} onChange={(on) => call("relay_enable", { on })} label={`Relay for ${account.label}`} />}
+      </div>
+    </article>
+  );
+}
+
+/** The outbound relay (docs/outbound-channel.md): Muse calls the app through
+ * a relay the app dials out to, no SSH tunnel needed. Off by default. */
+function Relay({ accounts }: { accounts: Account[] }) {
+  const [url, setUrl] = useState("");
+  return (
+    <section className="group">
+      <h2>Relay</h2>
+      <div className="list">
+        <article className="item">
+          <div className="item-text">
+            <strong>Let Muse reach this app through your relay</strong>
+            <span>
+              The app dials out to your relay, so Muse needs no SSH tunnel. Work chats only. Browser and notes tools work
+              with SSH access off; computer tools still need it, your allowed folders, and your OK for writes. Each account
+              has its own slot and secrets. Off until you switch it on.
+            </span>
+          </div>
+        </article>
+        <form className="item folder-add" onSubmit={(event) => event.preventDefault()}>
+          <input
+            className="field"
+            value={url}
+            onChange={(event) => setUrl(event.target.value)}
+            placeholder="https://muse-client-relay.<you>.workers.dev"
+            aria-label="Relay URL"
+          />
+        </form>
+        {accounts.map((account) => (
+          <RelayAccount key={account.id} account={account} url={url} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
 export function SettingsView({
   accounts,
   museNameOf,
@@ -252,6 +362,7 @@ export function SettingsView({
         </section>
       )}
       {settings && <ComputerAccess folders={settings.allowed_folders} save={(allowed_folders) => save({ allowed_folders })} />}
+      <Relay accounts={accounts} />
       <TabSharing />
       <section className="group">
         <h2>Shortcuts</h2>
