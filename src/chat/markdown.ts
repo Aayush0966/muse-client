@@ -30,17 +30,67 @@ function decode(text: string): string {
   });
 }
 
-function link(href: string, open: Open): HTMLAnchorElement {
+/** How long a press must last to copy instead of open. */
+const LONG_PRESS_MS = 550;
+
+/** A link: click opens; right-click or a long press copies the real URL; a
+    Copy button shows while pointing at it. `data-href` lets the message list
+    every URL in plain text, so link text can never hide where it goes. */
+function link(href: string, open: Open): { wrap: HTMLSpanElement; a: HTMLAnchorElement } {
+  const wrap = el("span", "link");
   const a = el("a");
   a.href = "#";
-  a.title = href;
+  a.title = `${href}\nRight-click or hold to copy`;
+  a.dataset.href = href;
+  const copy = el("button", "link-copy", "Copy");
+  copy.type = "button";
+  copy.tabIndex = -1;
+  copy.setAttribute("aria-label", `Copy link ${href}`);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const copied = () =>
+    void copyText(href).then((ok) => {
+      copy.textContent = ok ? "Copied" : "Copy failed";
+      wrap.classList.add("copied");
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        copy.textContent = "Copy";
+        wrap.classList.remove("copied");
+      }, 1500);
+    });
+  copy.addEventListener("click", (event) => {
+    event.preventDefault();
+    copied();
+  });
+  let press: ReturnType<typeof setTimeout> | undefined;
+  let held = false;
+  a.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    held = false;
+    press = setTimeout(() => {
+      held = true;
+      copied();
+    }, LONG_PRESS_MS);
+  });
+  for (const end of ["pointerup", "pointerleave", "pointercancel"]) a.addEventListener(end, () => clearTimeout(press));
+  a.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    copied();
+  });
   a.addEventListener("click", (event) => {
     event.preventDefault();
+    // The press already copied; do not also open.
+    if (held) return void (held = false);
     // A script (a bridge agent) must not open files in the computer's programs.
     if (href.startsWith("sandbox://") && !event.isTrusted) return;
     open(href);
   });
-  return a;
+  wrap.append(a, copy);
+  return { wrap, a };
+}
+
+/** Every URL linked in `node`, once each, in order. */
+export function linksIn(node: ParentNode): string[] {
+  return [...new Set([...node.querySelectorAll<HTMLAnchorElement>("a[data-href]")].map((a) => a.dataset.href!))];
 }
 
 /** Copy `text`, falling back to a hidden textarea when the Clipboard API
@@ -72,8 +122,8 @@ async function copyText(text: string): Promise<boolean> {
 }
 
 /** A button that puts `text` on the clipboard and says how it went. */
-export function copyButton(text: string): HTMLButtonElement {
-  const copy = el("button", "", "Copy");
+export function copyButton(text: string, label = "Copy"): HTMLButtonElement {
+  const copy = el("button", "", label);
   copy.type = "button";
   copy.title = "Copy";
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -82,7 +132,7 @@ export function copyButton(text: string): HTMLButtonElement {
       copy.textContent = ok ? "Copied" : "Copy failed";
       clearTimeout(timer);
       timer = setTimeout(() => {
-        copy.textContent = "Copy";
+        copy.textContent = label;
       }, 1500);
     });
   });
@@ -264,17 +314,17 @@ function build(tokens: Token[], parent: Node, open: Open) {
         break;
       }
       case "link": {
-        const a = link(token.href, open);
+        const { wrap, a } = link(token.href, open);
         build(token.tokens ?? [], a, open);
-        parent.appendChild(a);
+        parent.appendChild(wrap);
         break;
       }
       case "image": {
         // Files on Muse's computer are listed under the message.
         if (token.href.startsWith("sandbox://")) break;
-        const a = link(token.href, open);
+        const { wrap, a } = link(token.href, open);
         a.textContent = `Image: ${token.text || token.href}`;
-        parent.appendChild(a);
+        parent.appendChild(wrap);
         break;
       }
       case "list": {

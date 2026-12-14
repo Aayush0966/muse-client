@@ -10,7 +10,7 @@ import { hueFor, STORAGE_ACCOUNTS } from "../storage";
 import type { Account, Approval as LocalQuestion } from "../types";
 import { createAttachments, size, type Attachment } from "./attach";
 import { createChats } from "./chats";
-import { copyButton, el, markdown } from "./markdown";
+import { copyButton, el, linksIn, markdown } from "./markdown";
 import { createMentions, type Mention } from "./mention";
 import { createPicker } from "./picker";
 import { stepsView, type Step } from "./steps";
@@ -428,10 +428,12 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   if (message.push) node.append(el("span", "note", `${museName()} wrote first`));
   if (message.uses?.length) node.append(usesView(message.uses));
   if (message.role === "assistant" && message.text) node.append(msgHead());
+  let links: string[] = [];
   if (message.text) {
     const body = el("div", "body");
     if (message.role === "assistant") body.append(markdown(message.text, open));
     else body.textContent = message.text;
+    links = linksIn(body);
     node.append(body);
   }
   for (const file of message.files) node.append(fileView(file));
@@ -469,6 +471,25 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
     meta.append(el("time", "", new Date(message.at_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })));
   }
   if (message.text) meta.append(copyButton(message.text));
+  if (links.length) {
+    // Every URL in plain text, each with Copy: link text never hides one.
+    const list = el("ul", "links");
+    list.hidden = true;
+    for (const href of links) {
+      const row = el("li");
+      row.append(el("code", "", href), copyButton(href));
+      list.append(row);
+    }
+    const toggle = el("button", "", `Links (${links.length})`);
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.addEventListener("click", () => {
+      list.hidden = !list.hidden;
+      toggle.setAttribute("aria-expanded", String(!list.hidden));
+    });
+    meta.append(toggle);
+    node.append(list);
+  }
   if (message.role === "assistant" && message.id && message.text) {
     const reply = el("button", "", "Reply");
     reply.type = "button";
