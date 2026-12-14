@@ -2,6 +2,7 @@
 // be loaded. Protocol from nikships/muse-cli (NOTICE.md in this folder).
 mod apptools;
 pub mod auth;
+pub mod channel;
 pub mod chat;
 pub mod conn;
 mod dictation;
