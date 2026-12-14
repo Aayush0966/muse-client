@@ -1,240 +1,283 @@
-# Outbound tool channel (design, draft)
+# Outbound tool channel (design)
 
-Status: draft for review. Slice B is on hold until the open questions
-under [Not verified](#not-verified-blocking-slice-b) are answered.
+Status: T2 chosen (2026-12-15). Code follows this note slice by slice.
 
 ## Goal
 
-Muse (the agent on its cloud computer) reaches the app's browser, shared notes
-and computer tools without an inbound SSH tunnel to the laptop. The app dials
-out and keeps the connection open. Muse sends tool calls down it, and the app
-answers on the same connection.
+Muse, the agent on its cloud computer, reaches the app's browser, shared
+notes and computer tools without an inbound SSH tunnel or bridge port. The
+app dials out to a relay and keeps one WebSocket open per account. Muse calls
+the relay over HTTPS, and the relay passes each call down that socket. The app
+runs the call with the same code and the same checks as every other path, and
+the result goes back the same way.
 
-Today there are two paths:
+The localhost bridge (`bridge.rs`) stays for local and debug use, still
+behind the SSH toggle. Pull mode (```` ```muse-app ```` blocks in chat) is
+unchanged.
 
-| Path | Direction | Latency | Notes |
-|---|---|---|---|
-| Bridge (`bridge.rs`, `127.0.0.1:8899`) | inbound, over an SSH tunnel to the laptop | per call | Token auth, SSH toggle, Work mode gate. |
-| Pull mode (`gateway/apptools.rs`) | outbound: the app reads ```` ```muse-app ```` blocks from chat history over its gateway connection | one chat turn per batch of calls | Already outbound and already authenticated, but every call costs a chat turn and history space. |
+## Rejected: the Muse gateway (T1)
 
-The outbound channel replaces the bridge as the primary path. The bridge stays
-for local and debug use, still behind the SSH toggle. Pull mode is unchanged.
+T1 used the account's own gateway connection. Live probes on Account 1, on
+2026-12-14 and 2026-12-15, showed the server accepts registrations but never
+exposes them to the agent:
 
-## What exists to build on
+- `client.register_capabilities` accepted `muse_client.ping`
+  (`accepted_hatch_app_commands=1`, `rejected_ids=[]`). At 00:13 NPT the
+  command was not in Muse's tool list or its SKILL.md, and Muse could not
+  call it.
+- `node.register` needs an open `chat.subscribe` stream on the same
+  connection (HTTP 400 otherwise: "subscribe (chat.subscribe) before
+  node.register"). With one open, a device "Muse client probe" registered at
+  00:31:14 NPT and the stream carried `node.connected`. At 00:33 and 00:37 NPT
+  Muse's device list showed only "Muse Client Browser" and Redmi: no probe
+  device and no `ping` command.
+- No invoke of any kind reached the app in either probe.
 
-- **Gateway connection** (`gateway/conn.rs`): one WebSocket per signed-in
-  account to `wss://hatch.metaaivm.com/v1/noise`, Noise_XX over TLS, carrying
-  HTTP-like requests to services on the Muse computer. It already pings every
-  25 s, declares the link dead after 80 s and is rebuilt by the account
-  watcher in `gateway/service.rs`. It supports subscription streams
-  (`chat.subscribe` is used today).
-- **One tool runner** (`gateway/apptools.rs::run`): checks the app-tools
-  switch and pause, routes computer tools to `computer::run` and browser and
-  note tools to `bridge::app_call`, applies result caps (4 000 chars by
-  default, 12 000 at most) and lifts screenshots out as images. The channel
-  calls this function and nothing else, so no tool logic is duplicated.
-- **Permissions**: `computer.rs` (folder allowlist, secret files refused,
-  `sudo` and friends never run, destructive commands ask first, 10 MiB read
-  and 1 MiB write caps), `approvals.rs` (120 s prompt timeout, 8 pending at
-  most).
-- **Debugger** (`debug.rs`): in-memory action and error logs, every line
-  redacted.
+No app change can alter that, so T1 is closed. Its message shapes are gone
+from the code. The call desk (duplicate ids, limits, gates) carries over.
 
-## Transport
+## Parts
 
-Decision (2026-12-14): the existing per-account gateway connection (T1). No
-relay.
+```
+Muse computer ──HTTPS POST /v1/call──▶ relay (Worker + Durable Object per slot)
+                                          │ WebSocket, opened by the app
+                                          ▼
+                                   Muse desktop app ── apptools::run
+```
 
-### Verified from the official Muse web client
+- **Relay** (`relay/`): one Cloudflare Worker and one Durable Object class.
+  Each account has its own slot, and each slot is one Durable Object. The DO
+  holds the app's socket with the WebSocket Hibernation API, so an idle slot
+  costs nothing.
+- **App** (`src-tauri/src/relay.rs`): one task per paired account. It holds
+  one socket, reconnects with backoff, and runs calls through
+  `apptools::run`.
+- **Agent**: `curl` from the Muse computer, as the deployed SKILL.md
+  explains.
 
-Read from the web client's own JavaScript in the app's WebKit cache (read
-only, nothing copied). The repo's `routes.json` already maps each method to
-an HTTP-over-Noise path.
+## Secrets
 
-- **Register client commands:** `client.register_capabilities`, body
-  `{client_id, platform, display_name, version, capabilities:
-  {data_sources: {}, device_commands: {}, hatch_app_commands: {<id>: spec},
-  rendering: {...}}}`. A command spec is `{description, required, optional,
-  permissions: [], datatype, timeout_ms}`. The reply carries
-  `accepted_hatch_app_commands` (a count), `rejected_ids` and
-  `capabilities`. The web client registers on every new connection and
-  retries once.
-- **Invoke, server to client:** an event named `client.invoke` with payload
-  `{invoke_id, command_id, params_json}`; `params_json` is a JSON string.
-  The web client routes it by `command_id` to the handler registered for it
-  and ignores an invoke without `invoke_id`.
-- **Result, client to server:** `client.invoke.result` with
-  `{invoke_id, ok: true, payload_json}` or
-  `{invoke_id, ok: false, error: {code, message}}`.
-- **Register as a device:** `node.register` with
-  `{node_id, display_name, platform, commands_v2: {<name>: {description}}}`.
-  The web client registers itself with one command, `ping`, and shows nodes
-  under Settings, Devices.
+Each slot has two secrets. Both are 32 random bytes, hex encoded, and the
+app makes both.
 
-### Not verified (blocking slice B)
+| Secret | Held by | Lets you |
+|---|---|---|
+| app secret | the laptop only (`accounts/<id>/relay.json`, mode 600) | connect as the app; rotate and revoke the slot's secrets |
+| caller secret | the laptop, and that account's Muse computer | call tools and read status for that one slot |
 
-1. **Delivery on our connection.** The web client receives `client.invoke`
-   as a JSON `{type: "event", event, payload}` frame on its main gateway
-   channel. `conn.rs` speaks the request/response frame form
-   (`ServiceFrame`) and silently drops anything else. Whether the server
-   pushes events to a connection like ours, and in which frame form, is
-   unknown.
-2. **Custom command ids.** Every command id the web client registers is a
-   Muse UI command (navigate, voice, pin reminder). `rejected_ids` suggests
-   the server checks ids against its own catalog. Whether it accepts ids
-   like `muse_client.read_tab`, and whether Muse's agent can then call them
-   as tools, is unknown.
-3. **Node commands.** `node.register` takes free-form command names, which
-   fits our tools better. How node invokes reach the device
-   (`nodes.invoke_ack`, `nodes.invoke_result`) is not used anywhere in the
-   web client, so their bodies and delivery are unknown.
+Splitting them means a leaked caller secret cannot be used to pose as the
+app, so nobody can intercept calls or answer them falsely.
 
-Only a live probe on a real account can settle these. See
-[Probe](#probe-needs-approval).
+- The relay stores only `sha256(secret)` per slot. The secrets are random
+  256-bit strings, so a fast hash is enough. Comparison is constant time.
+- Secrets travel only in the `Authorization: Bearer` header, never in a URL
+  or query string, so they cannot end up in access logs.
+- The Muse sign-in token never goes to the relay.
+- The slot id is 16 random hex characters, sent in `X-Muse-Slot`. It is not
+  secret. It is not the account id, and it changes when the slot is
+  re-paired.
+
+### How the agent gets the caller secret
+
+| Way | Where the secret ends up | Verdict |
+|---|---|---|
+| Work intro injection | chat history on Muse's servers, every compaction, possibly replies and long-term memory; kept forever | no |
+| One-time paste by the user | the same, and the user handles it | no |
+| **File written by the app** | one file on that account's Muse computer | **chosen** |
+
+The app already writes files on the Muse computer through the gateway's
+`fs.write` (that is how SKILL.md is deployed today). On pairing and on every
+rotation it writes `.muse-client/relay.headers`:
+
+```
+Authorization: Bearer <caller secret>
+X-Muse-Slot: <slot id>
+```
+
+SKILL.md tells Muse to send it with `curl -H @"$HOME/.muse-client/relay.headers"`.
+The secret is never in chat, never in a command line, and never in an agent
+transcript, unless Muse runs `cat` on the file. SKILL.md forbids that, but
+the app cannot enforce it. Any program on the Muse computer can read the
+file, as it can any credential the agent holds. The limits below and the
+app-side gates bound what that is worth. Revoke in Settings kills it at once.
+
+Unverified until slice 2: that `fs.write` paths are relative to `$HOME`
+(SKILL.md lands at `.agents/skills/...`, which suggests it), and whether
+`fs.write` can set the file mode.
+
+### Bootstrap: the first hashes
+
+A fresh relay has no slots. Only the holder of `ADMIN_SECRET` (set with
+`wrangler secret put`, never in the repo) can create one, so a stranger who
+finds the relay URL cannot claim a slot.
+
+1. In Settings, under Relay, the user enters the relay URL and clicks
+   **Pair** on an account. The app makes the slot id and both secrets, saves
+   them, and shows an enrollment command holding **hashes only**:
+   `curl -X PUT <relay>/v1/admin/slots/<slot> -H "Authorization: Bearer $ADMIN_SECRET" -d '{"app_hash":"…","caller_hash":"…"}'`
+2. The user runs it in their own shell. The app never sees `ADMIN_SECRET`.
+   The relay refuses to overwrite an existing slot unless the body says
+   `"replace": true`.
+3. The app connects, writes the headers file and SKILL.md to that account's
+   Muse computer, and Settings shows the slot as connected.
+
+After that the admin secret is needed only to recover a slot whose app
+secret was lost (laptop wiped).
+
+### Rotate and revoke (Settings, no admin needed)
+
+- **Rotate:** the app makes a new pair and sends
+  `{"type":"rotate","app_hash","caller_hash"}` over its own authenticated
+  socket. On `{"type":"ok"}` it saves the new pair, reconnects with the new
+  app secret and rewrites the headers file.
+- **Revoke:** `{"type":"revoke"}` clears the caller hash, so every call gets
+  401. The app deletes the headers file. Pairing again makes a new caller
+  secret.
+- **Unpair:** revoke, close the socket, forget the slot locally. The user
+  removes the slot with `DELETE /v1/admin/slots/<slot>` if they want it gone
+  from the relay too.
+
+### Failed auth
+
+Per slot and client IP (`CF-Connecting-IP`), 10 failures in 10 minutes
+answer 429 for the next 10 minutes, even with a good secret. Limiting per IP
+means a stranger cannot lock the real caller out.
 
 ## Protocol
 
-Only the gateway's own messages, in the shapes the web client uses. The code
-is `src-tauri/src/gateway/channel.rs`.
+### Agent to relay (HTTPS)
 
-Registration, app to server, on every new connection:
-`client.register_capabilities` with one `hatch_app_commands` entry per tool,
-id `muse_client.<tool>`, spec `{description, required: {}, optional: {},
-permissions: [], datatype: "void", timeout_ms: 130000}`. `version` is
-`"<app version>+<tool list hash>"`, so a change in the tool list shows.
-The reply's `rejected_ids` (or `accepted_hatch_app_commands` = 0) says which
-tools the server would not take.
+`POST /v1/call`, with the headers file and `Content-Type: application/json`:
 
-Call, server to app: the `client.invoke` event,
-`{invoke_id, command_id, params_json}`. `params_json` must be empty or a
-JSON object, at most 2 MiB. The keys `tool`, `account_id`, `agent` and
-`pages_only` are dropped from it: the connection decides the account.
+```json
+{"id": "c-7f3a9e21", "tool": "read_tab", "params": {"max_chars": 4000}}
+```
 
-Answer, app to server: `client.invoke.result`,
-`{invoke_id, ok: true, payload_json: "{\"text\": ..., \"image\": ...}"}` or
-`{invoke_id, ok: false, error: {code, message}}`.
+- `id`: 8 to 64 characters `[A-Za-z0-9_-]`, unique per call. A repeat of any
+  of the slot's last 1 024 ids is refused with 409, so a retry cannot run a
+  write twice. A retry needs a new id.
+- Body at most 2 MiB (413 otherwise).
+- Answers:
 
-Error codes: `bad_request`, `unknown_method`, `refused` (a gate said no),
-`busy` (queue full or rate limit), `duplicate`, `timeout`, `cancelled`,
-`failed` (the tool ran and failed, including a user denial).
+| Status | Body |
+|---|---|
+| 200 | `{"id", "ok": true, "result": {"text", "image"?}}` or `{"id", "ok": false, "error": {"code", "message"}}` |
+| 400 | bad JSON, id or tool name |
+| 401 | missing or wrong secret, or revoked |
+| 409 | duplicate id |
+| 413 | body too large |
+| 429 | too many failed logins, or more than 60 calls a minute |
+| 503 | the app is not connected; nothing is queued |
+| 504 | no answer in 120 s; a late answer is dropped |
 
-There is no hello, cancel or ping message of our own: registration is the
-handshake, the gateway's ping is the heartbeat, and cancel is local only.
+`GET /v1/status`, same headers: `{"online", "since_ms", "app", "tools_hash", "tools"}`.
 
-### Methods
+### Relay and app (WebSocket, JSON text)
 
-Only these, mapped one to one onto `apptools::run` requests
-(`{"tool": method, ...params}`):
+The app opens `wss://<relay>/v1/app` with `Authorization: Bearer <app secret>`,
+`X-Muse-Slot`, and `X-Muse-App: <version>+<tools hash>`. A second socket for
+the same slot replaces the first (close code 4000).
+
+| Direction | Message |
+|---|---|
+| app → relay | `{"type": "hello", "app", "tools_hash", "tools": [...]}` after connecting |
+| relay → app | `{"type": "call", "id", "tool", "params", "deadline_ms"}` |
+| app → relay | `{"type": "result", "id", "ok": true, "result": {...}}` or `{"type": "result", "id", "ok": false, "error": {"code", "message"}}` |
+| app → relay | `{"type": "rotate", "app_hash", "caller_hash"}`, `{"type": "revoke"}` |
+| relay → app | `{"type": "ok", "for": "rotate" \| "revoke"}` |
+| both | `ping` / `pong` as plain text |
+
+The heartbeat uses the Durable Object's automatic `ping`→`pong` response,
+which does not wake a hibernating object. The app sends `ping` every 30 s and
+redials after 75 s without `pong`.
+
+Error codes in `error.code`: `bad_request`, `unknown_method`, `refused` (an
+app gate said no), `busy`, `duplicate`, `timeout`, `failed` (the tool ran and
+failed, a user denial included).
+
+### Tools
+
+Only these, each mapped to an `apptools::run` request `{"tool", ...params}`:
 
 - Browser: `open`, `read_tab`, `click`, `type`, `inspect`, `screenshot`
 - Notes: `note_get`, `note_append`
 - Computer: `read_file`, `list_dir`, `write_file`, `edit_file`,
   `run_command`, `git_status`, `git_diff`
-- `attention`
+- `attention`, and `ping` (answers `pong` and runs nothing)
 
-Any other command id, including saved plugins, `note_set`, `handoff` and
-`ask`, gets `unknown_method`. Adding one is a code change and changes the
-tool list hash.
+The relay checks only that the name is well formed. The app owns the list.
 
-## Gates, per call, in order
+## App-side gates, per call, in order
 
-1. The channel switch is on (Settings, off by default).
-2. `invoke_id` is 1 to 256 printable characters.
-3. `invoke_id` is not running and not among the last 256 answered
-   (`duplicate`).
-4. `command_id` is `muse_client.` plus a listed tool (`unknown_method`).
-5. The account's open chat is in Work mode, checked at call time
-   (`refused`). Each account has its own connection, so the account is the
-   connection's; params cannot change it.
-6. Computer tools only: the SSH access switch is on (`refused`, the
-   bridge's `SSH_OFF` text).
-7. At most 2 running and 16 waiting per account, and 60 a minute (`busy`).
-8. Then `apptools::run(app, account, request, ApprovalMode::Ask, true)`,
-   which applies the app-tools switch, pause, folder allowlist, secret files,
-   `sudo` refusal, approvals and result caps exactly as pull mode and the
-   bridge do today.
+1. Relay switch on for that account (Settings, off by default).
+2. `id` well formed, and not running or among the last 256 answered.
+3. The tool is on the list.
+4. The account's open chat is in Work mode. Chat mode refuses every call.
+5. **Computer tools only:** the SSH access switch is on. Browser, notes,
+   `attention` and `ping` do not depend on it. The bridge's all-or-nothing
+   SSH gate blocked browser work over SSH; the relay keeps the gates split.
+6. At most 2 running and 16 waiting, and 60 a minute (`busy`).
+7. `apptools::run(app, account, request, ApprovalMode::Ask, true)`: app-tools
+   switch, pause, folder allowlist, secret files refused, `sudo` never,
+   approvals for writes and destructive commands, result caps (4 000 chars
+   by default, 12 000 at most).
 
-## Timeouts and cancellation
+Params cannot choose the account: `account_id`, `agent`, `tool` and
+`pages_only` are stripped. The slot decides the account. A call on Cosmo's
+slot runs as Cosmo, and Cosmo's caller secret is refused by Bona's slot.
 
-- Call timeout: 130 s, registered as each command's `timeout_ms` (the
-  approval prompt alone may wait 120 s). On timeout the app answers
-  `timeout`.
-- `apptools::run` blocks and cannot be stopped midway. There is no verified
-  cancel message from the server. When the app gives up on a call (timeout,
-  sign-out, channel switched off), a waiting call is dropped and a running
-  one is answered at once; its late result is discarded. `run_command` keeps
-  its own timeout, so nothing runs forever.
-- An open approval prompt for a given-up call is closed as denied.
+## Resilience
 
-## Reconnect
+- Reconnect: backoff 1, 2, 4 … 60 s with ±20 % jitter, reset after 60 s up.
+  Sleep and wake: a wall-clock jump past 2 heartbeats counts as a dead link.
+- The app answers a call or gives up on it within 130 s. The relay gives up at
+  120 s and answers 504. Late answers are dropped on both sides.
+- Calls in flight when the socket drops get 503 from the relay. They are
+  never replayed.
+- A screenshot over 900 KiB is dropped from the result with a note, to stay
+  under Cloudflare's 1 MiB WebSocket message limit.
 
-- Backoff 1, 2, 4 … 60 s with ±20 % jitter. Reset after 60 s connected.
-- Heartbeat: ping every 25 s, dead after 80 s with no traffic (the values in
-  `conn.rs`).
-- Sleep and wake: if wall time jumps past 2 ping intervals between ticks,
-  the link is treated as dead and redialled at once.
-- Sign-out or account removal closes the link and does not redial.
-- Calls in flight when the link drops are dropped. The server must retry
-  with a new `invoke_id`; the app never replays results.
-- Every new connection registers again, as the web client does.
+## Logging
 
-## Status and logging
-
-- Per account: `off | connecting | connected | disconnected`, since when,
-  last error (redacted, never the URL, which may carry a token), calls
-  served.
-- The sidebar and Settings show the state. The Debugger report adds one line
-  per account.
-- Every call is logged with `debug::action`:
-  `channel <method> <ok|code> <ms>ms`. Params and results are not logged.
-- Each step in the chat shows the path that ran it: channel, bridge or chat.
-
-## Auth
-
-- The gateway login per account (`gateway/auth.rs`) is the only credential.
-  It is never logged, never in the Debugger and never in errors (`conn.rs`
-  already hides socket errors because the URL holds the token).
-- The server proves itself by TLS to `hatch.metaaivm.com`. The Noise static
-  key of the server is not pinned today.
-- Account identity comes from the connection: each account has its own
-  connection, so an invoke on it is for that account. Gate 5 still checks
-  any `account` field the server sends.
+- App Debugger, one line per call: `relay <tool> <ok|code> <request bytes>B
+  <result bytes>B <ms>ms`. No params, no results, no secrets.
+- Relay: Workers observability off; the only logs are error lines with the
+  same fields.
+- Settings, per account: off / connecting / connected / disconnected, since
+  when, last error (never a URL or header).
 
 ## Security review
 
-What a compromised server or Muse account could do through this
-channel:
+What a holder of a slot's caller secret can do:
 
-- Everything Muse can do today in a Work chat: read and act in the app's
-  page tabs (which are signed in to the user's sites), read and append the
-  shared notes, read files and run allowed commands inside the allowed
-  folders. This is the same reach as the bridge with SSH on.
-- It could not: act in a chat tab, reach other accounts, run `sudo`, read
-  secret files, read or write outside the allowed folders, skip an approval
-  for writes or destructive commands, or call tools not on the list.
-- It could flood calls. Limits: 2 running, 16 waiting, 60 a minute,
-  8 pending approvals (existing), 2 MiB of params, results capped at
-  12 000 chars (screenshots excepted).
-- It could spam approval prompts. Prompts already cap at 8 and time out at
-  120 s; a "deny all from channel" button is a later option.
-- It could replay calls. Duplicate ids are refused; a replay with a new id
-  is a new call and still goes through every gate and prompt.
-- Turning the feature flag off closes the link at once. The SSH toggle off
-  stops computer tools at once. Pausing Muse stops everything.
-- No new shell: `run_command` keeps its argv-only, allowlist and approval
-  rules.
+- Anything Muse can do in a Work chat of that account: act in its page tabs,
+  read and append the shared notes, and, with SSH access on, use computer
+  tools inside the allowed folders. Writes and destructive commands still ask
+  the user.
+- It cannot act in a chat tab, reach another account, run `sudo`, read secret
+  files, leave the allowed folders, skip an approval, call unlisted tools, or
+  pose as the app.
 
-## Probe (needs approval)
+What a compromised relay (Cloudflare account) can do: send any listed call to
+any connected slot. That is the same reach as a stolen caller secret, under
+the same app gates. It sees params and results in transit, but not the Muse
+token or the app secret, only their hashes.
 
-One test against the user's real account, from a throwaway build, to settle
-the three open points:
+Limits: 60 calls a minute per slot (relay and app), 2 running and 16 waiting
+in the app, 8 open approval prompts (existing), 2 MiB per call, results at
+most 12 000 characters plus one screenshot.
 
-1. Register one custom command, `muse_client.ping`, through
-   `client.register_capabilities`, and read `rejected_ids`.
-2. Log every frame `conn.rs` drops today, by kind and size only, for
-   10 minutes, and ask Muse in a Work chat to call the command.
-3. If the command is rejected, register a node with one `ping` command,
-   read `node.list`, ask Muse to call it, then `node.unpair` it.
+Off switches: relay switch per account, SSH toggle (computer tools), Pause
+Muse, and revoke.
 
-The probe leaves no files and logs no payloads. It does show a device under
-Settings, Devices while step 3 runs.
+## Setup the user runs (slice 4, nothing deploys before the user says so)
+
+```
+cd relay && npm install
+npx wrangler login
+openssl rand -hex 32          # keep it: this is ADMIN_SECRET
+npx wrangler secret put ADMIN_SECRET
+npx wrangler deploy           # prints the relay URL
+```
+
+Then follow [Bootstrap](#bootstrap-the-first-hashes) for each account.
