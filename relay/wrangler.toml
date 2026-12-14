@@ -1,0 +1,17 @@
+# The muse-client relay: one Worker, one Durable Object per account slot.
+# ADMIN_SECRET is set with `wrangler secret put ADMIN_SECRET`, never here.
+name = "muse-client-relay"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[observability]
+enabled = false
+
+[[durable_objects.bindings]]
+name = "SLOTS"
+class_name = "Slot"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Slot"]

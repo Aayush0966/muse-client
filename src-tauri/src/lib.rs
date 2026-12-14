@@ -45,6 +45,7 @@ mod gateway;
 mod library;
 mod notify;
 mod pages;
+mod relay;
 mod tabs;
 mod tray;
 mod update;
