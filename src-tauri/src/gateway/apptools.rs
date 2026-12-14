@@ -33,8 +33,11 @@ pub struct Memory {
     pub marks: HashMap<String, i64>,
     /// Chat -> the instructions it was last given.
     pub introduced: HashMap<String, String>,
-    /// The skill file last written to the Muse computer.
+    /// The skill file last written to the Muse computer: its fingerprint,
+    /// and how many tools and skills it lists.
     pub context: String,
+    #[serde(default)]
+    pub context_counts: (usize, usize),
     /// Chat -> "work" or "chat". The main chat works by default, side
     /// chats are for talking and research.
     #[serde(default)]
@@ -227,15 +230,14 @@ pub fn chat_footer() -> String {
 /// rules, formats, tools and skills live in the deployed skill file, which
 /// Muse pulls only when it needs them. Pushing them into chat put ~3k
 /// chars into history on every new chat and every tools/skills change.
-pub fn introduction(tools: &[Tool], skills: &[(String, String, String)]) -> String {
-    let env = skill_file(tools, skills);
+///
+/// `hash` and the counts are those of the file as deployed (Memory.context),
+/// so the pointer always names the file Muse will find.
+pub fn introduction(hash: &str, tools: usize, skills: usize) -> String {
     format!(
         "{open}\nWork start. Environment: .agents/skills/{SKILL}/SKILL.md (hash {hash}, {tools} tools, {skills} skills). Fetch only what you need from it; do not expect it in chat. Core: app browser only for websites, note_get section before shared work, note_append after, attention when stuck.\n{close}",
         open = chat::CONTEXT_OPEN,
         close = chat::CONTEXT_CLOSE,
-        hash = fingerprint(&env),
-        tools = tools.len(),
-        skills = skills.len(),
     )
 }
 
@@ -436,10 +438,11 @@ mod tests {
     #[test]
     fn instructions_are_wrapped_so_they_can_be_hidden() {
         let tool = Tool { name: "git-status".into(), title: "Git status".into(), description: "d".into(), params: vec![("repo".into(), "Repository".into())], asks: true };
-        let intro = introduction(std::slice::from_ref(&tool), &[]);
+        let file = skill_file(&[tool], &[("muse-client-x".into(), "X".into(), "does x".into())]);
+        let intro = introduction(&fingerprint(&file), 1, 1);
         assert!(intro.starts_with(chat::CONTEXT_OPEN) && intro.ends_with(chat::CONTEXT_CLOSE));
         assert!(intro.contains("Work start") && intro.contains("SKILL.md") && intro.len() < 400, "intro must stay a pointer, got {} chars", intro.len());
-        let file = skill_file(&[tool], &[("muse-client-x".into(), "X".into(), "does x".into())]);
+        assert!(intro.contains(&format!("hash {}", fingerprint(&file))) && intro.contains("1 tools, 1 skills"));
         assert!(file.starts_with("---\nname: muse-client-app") && file.contains("muse-client-x/SKILL.md") && file.contains("git-status"));
         assert!(file.contains("`run_command`") && file.contains("computer_help") && !file.contains("argv"), "computer tools: names in the file, schema on demand");
         assert!(!file.contains("does x"), "skills: names in the file, the skill itself on demand");

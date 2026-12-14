@@ -117,8 +117,8 @@ field. Every response is wrapped as `{"ok":true,"result":...}`.
 | `/call_muse` | `{"tab_id"?, "account_id"?, "agent"?, "message"?, "deliver"?: true}`: moves `muse_here` to the tab, releases takeover, logs handoff + `tab_called` event, and sends prompt to the Muse chat. | `{"tab_id", "account_id", "handoff_id", "delivered_to_chat", "chat_error"?}` |
 | `/wait` | `{"tab_id"?, "selector"?, "text"?, "gone_selector"?, "gone_text"?, "not_url"?, "idle_ms"?: 0, "timeout_ms"?: 10000}` (max 30000) | `{"tab_id", "url", "title", "ready", "satisfied", "waited_ms"}` |
 | `/attention` | `{"message", "tab_id"?, "account_id"?}` | `{"tab_id", "account_id"}` |
-| `/read_tab` | `{"tab_id"?, "account_id"?, "max_chars"?: 20000, "selector"?, "links"?: false, "controls"?: false, "forms"?: false, "structure"?: false, "html"?: false}` (max 200000) | `{"tab_id", "account_id", "url", "title", "text", "truncated", "links"?, "controls"?, "fields"?, "html"?}` |
-| `/inspect` | `{"tab_id"?, "account_id"?, "selector"?, "max_chars"?: 8000, "html"?: false}` | Same as `/read_tab` with `structure: true` (`links`, `controls` with `selector` + `context`, and `fields` with `name`/`id`/`label`/`selector`/`options`). |
+| `/read_tab` | `{"tab_id"?, "account_id"?, "max_chars"?: 4000, "selector"?, "links"?: false, "controls"?: false, "forms"?: false, "structure"?: false, "html"?: false}` (max 200000) | `{"tab_id", "account_id", "url", "title", "text", "truncated", "links"?, "controls"?, "fields"?, "html"?}` |
+| `/inspect` | `{"tab_id"?, "account_id"?, "selector"?, "max_chars"?: 3000, "html"?: false}` | Same as `/read_tab` with `structure: true` (`links`, `controls` with `selector` + `context`, and `fields` with `name`/`id`/`label`/`selector`/`options`). |
 | `/get_active_tab` | `{}` | `{"account_id", "shown_tab_id", "url", "title", "visible_ids": [...], "account_ids": [...], "takeover_ids": [...]}` (`url`/`title` are the chat's) |
 | `/click` | `{"selector"?: "css", "text"?: "Add to Cart", "within"?, "near_text"?, "index"?: 0, "tab_id"?, "account_id"?}` | `{"tab_id", "account_id", "clicked": {"tag", "text"}, "selector", "matches"}`; in a chat tab, a link to another page returns `/navigate` |
 | `/type` | `{"text": "...", "selector"?, "label"?, "placeholder"?, "name"?, "within"?, "near_text"?, "index"?: 0, "append"?: false, "submit"?: false, "tab_id"?, "account_id"?}` | `{"tab_id", "account_id", "typed": {"tag", "text"}, "selector", "submitted"}` |
@@ -224,6 +224,29 @@ A `: ping` comment every 15 seconds keeps the connection alive. At most 8
 streams are open at once. A stream that falls 256 events behind is closed;
 reconnect and read `hello` again.
 
+## Size of results
+
+`/read_tab` returns 4000 characters by default and `/inspect` 3000; pass a
+larger `max_chars` (up to 200000) when you need more. Over the bridge that is
+the only limit.
+
+Requests Muse writes in its chat (` ```muse-app ` blocks, see
+[LIGHT-CHAT.md](LIGHT-CHAT.md#how-muse-uses-the-app)) are answered in a chat
+message, so they are capped harder: one result is 4000 characters, or the
+request's `max_chars` up to 12000, and one answer holds at most 12000. A cut
+result ends with "… (cut at N chars; …)" saying what gets more: a narrower
+request (`selector`, note `section`) or, below 12000, a larger `max_chars`.
+
+## Computer tools are not on the bridge
+
+`read_file`, `list_dir`, `write_file`, `edit_file`, `run_command`,
+`git_status` and `git_diff` exist only for Muse's own chat requests, in Work
+chats, inside the folders allowed in **Settings → Computer access**
+(LIGHT-CHAT.md). The bridge still has no free-form shell or file endpoint;
+programs run over the bridge only through plugins. Computer tool results are
+at most about 3500 characters and end with the `offset` that fetches the next
+part.
+
 ## Two agents
 
 Each Muse account can run its own agent. They share this bridge, so these
@@ -236,8 +259,9 @@ endpoints help them cooperate instead of colliding. Identify yourself with
 | `/handoff` | `{"to_account_id", "message", "agent"?, "deliver"?: "inbox"\|"chat"}` | `{"id", "to_account_id", "delivered_to_chat"}` |
 | `/inbox` | `{"agent"}` or `{"account_id"}`, `"take"?: false` | `{"account_id", "messages": [{"id", "from", "to", "message", "at"}]}` |
 | `/notes` | `{}` | `{"notes": {"<key>": {"value", "by", "at"}}}` |
-| `/note_get` | `{"key"}` | `{"key", "value", "by", "at"}` |
-| `/note_set` | `{"key", "value", "agent"?}` (key up to 100 chars, value up to 64 KiB, 500 notes) | `{"key", "saved": true}` |
+| `/note_get` | `{"key", "section"?}` | `{"key", "value", "by", "at"}`; with `section`, `value` is only the Markdown heading whose text contains it (case-insensitive) down to the next heading of the same or higher level, plus `"section"`; 404 if no heading matches |
+| `/note_append` | `{"key", "text", "agent"?}` | `{"key", "saved": true}`: adds to the end, never erases the other agent's part |
+| `/note_set` | `{"key", "value", "agent"?, "if_at"?}` (key up to 100 chars, value up to 64 KiB, 500 notes) | `{"key", "saved": true}`; with `if_at` (the `at` from your last read), 409 if the note changed since |
 | `/note_delete` | `{"key"}` | `{"key", "deleted"}` |
 | `/claim` | `{"tab_id", "agent"}` | `{"tab_id", "agent", "claimed": true}`; 409 if the other agent holds it |
 | `/release_claim` | `{"tab_id", "agent"}` | `{"tab_id", "agent", "claimed": false}` |
