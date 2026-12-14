@@ -175,7 +175,9 @@ pub(crate) fn report(app: &AppHandle) -> String {
     );
     let _ = writeln!(r, "OS: {} {} ({})", std::env::consts::OS, std::env::consts::ARCH, os_name());
     let _ = writeln!(r, "Bridge: {}", crate::bridge::bridge_status());
-    let _ = writeln!(r, "SSH access: {} (setting; Work chats only)", if crate::agents::settings(app).ssh_access { "on" } else { "off" });
+    let settings = crate::agents::settings(app);
+    let _ = writeln!(r, "SSH access: {} (setting; Work chats only)", if settings.ssh_access { "on" } else { "off" });
+    let _ = writeln!(r, "Computer access: {} allowed folder(s)", settings.allowed_folders.len());
 
     let state = app.state::<crate::AppState>();
     let active = state.active_id.lock().ok().and_then(|a| a.clone());

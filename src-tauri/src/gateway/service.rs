@@ -773,8 +773,9 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
             Outcome { ok: false, text, image: None }
         } else {
             let (app, account, session) = (app.clone(), account.clone(), session.clone());
+            let work = account.change(|t| apptools::work_mode(&t.memory, &apptools::key(session.as_deref()))).unwrap_or(false);
             tauri::async_runtime::spawn_blocking(move || {
-                apptools::run(&app, &account.id, &request, account.approval_mode(&session))
+                apptools::run(&app, &account.id, &request, account.approval_mode(&session), work)
             })
                 .await
                 .unwrap_or_else(|e| Outcome { ok: false, text: e.to_string(), image: None })

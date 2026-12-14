@@ -39,6 +39,7 @@
 mod agents;
 mod approvals;
 mod bridge;
+mod computer;
 mod debug;
 mod gateway;
 mod library;
@@ -731,8 +732,51 @@ pub(crate) async fn run_program_codes(
     timeout_secs: Option<u64>,
     ok_codes: &[i32],
 ) -> Result<String, String> {
+    spawn_program(program, args, timeout_secs, ok_codes, None).await
+}
+
+/// Environment variables a program run for Muse must not see.
+fn secret_env(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.starts_with("MUSE_CLIENT_")
+        || ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "CREDENTIAL", "PRIVATE_KEY", "COOKIE"]
+            .iter()
+            .any(|word| name.contains(word))
+}
+
+/// Like `run_program_codes`, in `cwd` and without secret-looking
+/// environment variables: for Muse's computer tools (computer.rs).
+pub(crate) async fn run_program_in(
+    program: String,
+    args: Vec<String>,
+    timeout_secs: Option<u64>,
+    ok_codes: &[i32],
+    cwd: Option<PathBuf>,
+) -> Result<String, String> {
+    spawn_program(program, args, timeout_secs, ok_codes, Some(cwd)).await
+}
+
+/// `scrubbed`: Some(cwd) runs there without secret environment variables.
+async fn spawn_program(
+    program: String,
+    args: Vec<String>,
+    timeout_secs: Option<u64>,
+    ok_codes: &[i32],
+    scrubbed: Option<Option<PathBuf>>,
+) -> Result<String, String> {
     let timeout = Duration::from_secs(timeout_secs.unwrap_or(COMMAND_TIMEOUT_SECS).clamp(1, 600));
-    let child = tokio::process::Command::new(&program)
+    let mut command = tokio::process::Command::new(&program);
+    if let Some(cwd) = scrubbed {
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_none_or(secret_env) {
+                command.env_remove(name);
+            }
+        }
+    }
+    let child = command
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
