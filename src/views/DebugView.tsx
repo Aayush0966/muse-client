@@ -24,7 +24,7 @@ export function DebugView() {
   return (
     <Page
       title="Debugger"
-      intro="What the app knows about itself, for when something goes wrong. Secrets are removed before anything is shown or copied."
+      intro="What the app knows about itself, for when something goes wrong. Secrets are removed before anything is shown or copied. The error and action lists live in memory only: they start empty each time the app starts."
       actions={
         <>
           <button className="button small" onClick={load}>

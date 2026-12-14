@@ -145,7 +145,7 @@ Mix formats in one reply when that helps: a short plain answer, then a table, th
 const PAGE_TOOLS: &str = r#"| tool | arguments |
 |---|---|
 | open | url. Opens a new tab in the user's app |
-| read_tab | max_chars? (small by default; raise only when needed), links?, selector? |
+| read_tab | max_chars? (4000 by default, up to 12000; raise only when needed), links?, selector? |
 | inspect | selector? (links, buttons and form fields with selectors) |
 | click | text or selector; near_text?, within?, index? |
 | type | text; label, placeholder, name or selector; submit? |
@@ -333,11 +333,24 @@ pub struct Outcome {
     pub image: Option<String>,
 }
 
+/// Cut `text` at `most` characters, saying what really gets more: a larger
+/// max_chars only helps below the hard cap.
 fn clip(text: &str, most: usize) -> String {
+    let more = if most < MOST_RESULTS {
+        format!("ask again narrower (selector or section), or with max_chars up to {MOST_RESULTS}")
+    } else {
+        "ask again narrower (selector, section, or fewer requests at once); this is the most one result can hold".to_string()
+    };
     match text.char_indices().nth(most) {
-        Some((at, _)) => format!("{}\n… (cut at {most} chars; ask again narrower — selector, section, or larger max_chars — if you need more)", &text[..at]),
+        Some((at, _)) => format!("{}\n… (cut at {most} chars; {more})", &text[..at]),
         None => text.to_string(),
     }
+}
+
+/// How much of one result goes back: the request's max_chars, between the
+/// default and the hard cap.
+fn result_cap(request: &Value) -> usize {
+    request["max_chars"].as_u64().map_or(MOST_RESULT, |m| (m as usize).clamp(MOST_RESULT, MOST_RESULTS))
 }
 
 /// Do one request for `account`. Blocks (a question may wait for the user):
@@ -358,7 +371,7 @@ pub fn run(app: &AppHandle, account: &str, request: &Value, mode: crate::approva
         return fail("the user has paused Muse in the app".into());
     }
     if crate::computer::is_tool(name) {
-        return match crate::computer::run(app, account, request, work) {
+        return match crate::computer::run(app, account, request, work, mode) {
             Ok(text) => Outcome { ok: true, text: clip(&text, MOST_RESULT), image: None },
             Err(error) => fail(error),
         };
@@ -383,7 +396,7 @@ pub fn run(app: &AppHandle, account: &str, request: &Value, mode: crate::approva
             }
             // Command output reads better as it is.
             let text = value["output"].as_str().map(String::from).unwrap_or_else(|| value.to_string());
-            Outcome { ok: true, text: clip(&text, MOST_RESULT), image }
+            Outcome { ok: true, text: clip(&text, result_cap(request)), image }
         }
     }
 }
@@ -430,5 +443,17 @@ mod tests {
         assert!(file.starts_with("---\nname: muse-client-app") && file.contains("muse-client-x/SKILL.md") && file.contains("git-status"));
         assert!(file.contains("`run_command`") && file.contains("computer_help") && !file.contains("argv"), "computer tools: names in the file, schema on demand");
         assert!(answer(&[("Open site".into(), true, "ok".into())]).starts_with(chat::RESULT_MARK));
+    }
+
+    #[test]
+    fn the_cut_says_what_really_gets_more() {
+        let long = "x".repeat(20_000);
+        let default = clip(&long, result_cap(&json!({"tool": "read_tab"})));
+        assert!(default.contains("cut at 4000") && default.contains("max_chars up to 12000"));
+        // Asking for more works up to the hard cap, and past it says so.
+        assert_eq!(result_cap(&json!({"max_chars": 9000})), 9000);
+        let most = clip(&long, result_cap(&json!({"max_chars": 50_000})));
+        assert!(most.contains("cut at 12000") && !most.contains("max_chars up to"));
+        assert_eq!(result_cap(&json!({"max_chars": 10})), MOST_RESULT);
     }
 }

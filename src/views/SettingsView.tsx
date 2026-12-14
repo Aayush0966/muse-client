@@ -113,8 +113,9 @@ function ComputerAccess({ folders, save }: { folders: string[]; save: (folders: 
             <strong>Folders Muse may use</strong>
             <span>
               In Work chats only. Muse reads files and runs read-only commands (ls, cat, grep, git status and diff…) in these
-              folders without asking. Writing, editing and any other command ask you first, showing exactly what will run;
-              destructive ones (rm, mv, chmod, kill, git push…) are marked. sudo never runs. Keys, .env and credential files
+              folders without asking. Writing, editing and any other command ask you first, showing exactly what will run,
+              unless that chat is set to Approve all; destructive ones (rm, mv, chmod, kill, git push…) are marked and always
+              ask. sudo never runs. Keys, .env and credential files
               stay off limits. Every action is listed under Debug.
             </span>
             {error && <em className="error">{error}</em>}

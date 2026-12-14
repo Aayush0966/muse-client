@@ -12,6 +12,8 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::Value;
 use tauri::{AppHandle, Manager};
 
+use crate::approvals::ApprovalMode;
+
 /// Tool names, as the skill file lists them. `computer_help` gives the rest.
 pub(crate) const TOOLS: &[(&str, &str)] = &[
     ("computer_help", "arguments of these tools, and the folders the user allowed"),
@@ -36,7 +38,7 @@ const HELP: &str = r#"Computer tools (Work mode only). Paths may be absolute, ~/
 | git_status | repo |
 | git_diff | repo; path?; staged?; offset? |
 
-Read-only commands (ls, cat, head, tail, wc, grep, rg, find, tree, du, stat, diff, git status/diff/log/show/blame/ls-files) run at once. Any other command asks the user, who sees it exactly. Destructive ones (rm, mv, cp, chmod, kill, git push/reset/clean/checkout…) always ask. sudo is never run. Results are cut at about 3500 characters: ask again with the offset the result gives."#;
+Read-only commands (ls, cat, head, tail, wc, grep, rg, find, tree, du, stat, diff, git status/diff/log/show/blame/ls-files) run at once. Any other command, and every write or edit, asks the user, who sees it exactly (unless the user set this chat to "Approve all in chat"). Destructive ones (rm, mv, cp, chmod, kill, git push/reset/clean/checkout…) always ask. sudo is never run. Results are cut at about 3500 characters: ask again with the offset the result gives."#;
 
 /// Characters of one result. Below apptools' cap, so its cut never hides
 /// the "ask again with offset" line.
@@ -128,13 +130,14 @@ fn classify(argv: &[String]) -> Class {
         return Class::Ask;
     }
     // rg --pre runs a program; --output and tree -o write files. Following
-    // links (grep -R, find -L, rg --follow, tree -l) could read outside the
-    // allowed folders through a link inside them.
+    // links (grep -R, find -L, ls -L, rg --follow, tree -l) could read
+    // outside the allowed folders through a link inside them; ls -R does not
+    // follow links.
     let follows = |a: &str| {
         a == "-follow"
             || a.starts_with("--follow")
             || a.starts_with("--dereference")
-            || (a.starts_with('-') && !a.starts_with("--") && a.contains(['L', 'R']))
+            || (a.starts_with('-') && !a.starts_with("--") && (a.contains('L') || (program == "grep" && a.contains('R'))))
             || (program == "tree" && a == "-l")
     };
     if args.iter().any(|a| a.starts_with("--pre") || a.starts_with("--output") || (program == "tree" && a == "-o") || follows(a)) {
@@ -202,14 +205,17 @@ fn split(command: &str) -> Result<Vec<String>, String> {
 fn secret_file(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
     let ends = [".pem", ".key", ".p12", ".pfx", ".keystore", ".kdbx", ".gpg", ".asc"];
-    let starts = [".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
+    let starts = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
+    // .env and .env.local hold secrets; .env.example and its kind are templates.
+    let template = [".example", ".sample", ".template", ".dist"].iter().any(|t| name.ends_with(t));
+    let env = name == ".env" || (name.starts_with(".env.") && !template);
     let named = [
         ".netrc", ".git-credentials", ".npmrc", ".pypirc", "cookies.txt", ".htpasswd", "known_hosts", "authorized_keys",
         "credentials", "credentials.json", "credentials.yaml", "credentials.yml", "credentials.toml", "secrets.json",
         "secrets.yaml", "secrets.yml", "secrets.toml",
     ];
     let folders = [".ssh", ".gnupg", ".aws", ".kube", ".docker", ".password-store"];
-    ends.iter().any(|e| name.ends_with(e))
+    env || ends.iter().any(|e| name.ends_with(e))
         || starts.iter().any(|s| name.starts_with(s))
         || named.contains(&name.as_str())
         || path.components().any(|c| c.as_os_str().to_str().is_some_and(|c| folders.contains(&c)))
@@ -343,13 +349,24 @@ fn offset(request: &Value) -> usize {
     request["offset"].as_u64().unwrap_or(0) as usize
 }
 
-fn confirm(app: &AppHandle, account: &str, title: &str, detail: &str) -> Result<(), String> {
-    // No "Always allow" (no tool name), and no chat preset skips it.
-    match crate::approvals::ask(app, Some(account), title, detail, None, false) {
+/// Ask the user. `preset`: the chat is set to "Approve all in chat", which
+/// answers yes for writes and non-destructive commands. Destructive
+/// commands pass `preset: false`, so they always ask. Never "Always allow".
+fn confirm(app: &AppHandle, account: &str, title: &str, detail: &str, preset: bool) -> Result<(), String> {
+    if preset {
+        crate::debug::action(&format!("computer {}: approved by the chat's Approve all preset: {title}", crate::account_label(app, account)));
+    }
+    match crate::approvals::ask(app, Some(account), title, detail, None, preset) {
         Ok(true) => Ok(()),
         Ok(false) => Err("the user said no, or did not answer within two minutes".into()),
         Err(e) => Err(e),
     }
+}
+
+/// Only "Approve all in chat" skips the question, and never for
+/// destructive commands.
+fn preset_approves(mode: ApprovalMode, class: Class) -> bool {
+    mode == ApprovalMode::All && class != Class::Destructive && class != Class::Never
 }
 
 fn short(text: &str, most: usize) -> String {
@@ -373,12 +390,12 @@ fn git(sub: &[&str], extra: &[String], repo: &Path) -> Result<String, String> {
 }
 
 /// Do one computer tool request. Blocks (questions wait for the user).
-pub(crate) fn run(app: &AppHandle, account: &str, request: &Value, work: bool) -> Result<String, String> {
+pub(crate) fn run(app: &AppHandle, account: &str, request: &Value, work: bool, mode: ApprovalMode) -> Result<String, String> {
     let name = request["tool"].as_str().unwrap_or_default();
     let (what, result) = if !work {
         (String::new(), Err("computer tools work in Work mode only; the user can switch this chat to Work".to_string()))
     } else {
-        act(app, account, name, request)
+        act(app, account, name, request, mode)
     };
     let outcome = match &result {
         Ok(_) => "done".to_string(),
@@ -388,7 +405,9 @@ pub(crate) fn run(app: &AppHandle, account: &str, request: &Value, work: bool) -
     result
 }
 
-fn act(app: &AppHandle, account: &str, name: &str, request: &Value) -> (String, Result<String, String>) {
+fn act(app: &AppHandle, account: &str, name: &str, request: &Value, mode: ApprovalMode) -> (String, Result<String, String>) {
+    // Writes and edits are not destructive commands: the preset may cover them.
+    let write_preset = preset_approves(mode, Class::Ask);
     let place = Place::of(app);
     let raw = request["path"].as_str().or(request["repo"].as_str()).unwrap_or_default().to_string();
     let result = (|| -> Result<String, String> {
@@ -452,7 +471,7 @@ fn act(app: &AppHandle, account: &str, name: &str, request: &Value) -> (String, 
                 let exists = path.exists();
                 let title = if exists { "Muse wants to replace a file" } else { "Muse wants to create a file" };
                 let detail = format!("{}\n{} characters, {} lines\n\n{}", path.display(), content.chars().count(), content.lines().count(), short(content, 400));
-                confirm(app, account, title, &detail)?;
+                confirm(app, account, title, &detail, write_preset)?;
                 std::fs::write(&path, content).map_err(|e| format!("{}: {e}", path.display()))?;
                 Ok(format!("{} {} ({} characters)", if exists { "replaced" } else { "created" }, path.display(), content.chars().count()))
             }
@@ -472,7 +491,7 @@ fn act(app: &AppHandle, account: &str, name: &str, request: &Value) -> (String, 
                     return Err(format!("\"old\" occurs {found} times in {}; it must occur once (or pass \"all\": true)", path.display()));
                 }
                 let detail = format!("{}\n{found} place(s)\n\nReplace:\n{}\n\nWith:\n{}", path.display(), short(old, 300), short(new, 300));
-                confirm(app, account, "Muse wants to edit a file", &detail)?;
+                confirm(app, account, "Muse wants to edit a file", &detail, write_preset)?;
                 std::fs::write(&path, text.replace(old, new)).map_err(|e| format!("{}: {e}", path.display()))?;
                 Ok(format!("edited {} ({found} place(s))", path.display()))
             }
@@ -499,8 +518,8 @@ fn act(app: &AppHandle, account: &str, name: &str, request: &Value) -> (String, 
                 let line = format!("In {}:\n$ {}", cwd.display(), shown(&argv));
                 match class {
                     Class::Never => return Err(format!("{} is never run by this app", base(&argv[0]))),
-                    Class::Destructive => confirm(app, account, "Muse wants to run a destructive command", &format!("{line}\n\nThis can delete or change things. It never runs without your yes."))?,
-                    Class::Ask => confirm(app, account, "Muse wants to run a command", &line)?,
+                    Class::Destructive => confirm(app, account, "Muse wants to run a destructive command", &format!("{line}\n\nThis can delete or change things. It never runs without your yes."), false)?,
+                    Class::Ask => confirm(app, account, "Muse wants to run a command", &line, preset_approves(mode, class))?,
                     Class::Auto => {}
                 }
                 let mut argv = argv;
@@ -562,10 +581,10 @@ mod tests {
 
     #[test]
     fn commands_are_classed_safely() {
-        for auto in ["ls -la", "cat README.md", "git status", "git log -5", "git diff --stat", "grep -rn kill src", "rg todo", "find . -name x", "git branch -a"] {
+        for auto in ["ls -la", "ls -R src", "ls -laR", "cat README.md", "git status", "git log -5", "git diff --stat", "grep -rn kill src", "rg todo", "find . -name x", "git branch -a"] {
             assert_eq!(classify(&argv(auto)), Class::Auto, "{auto}");
         }
-        for ask in ["npm test", "cargo build", "git commit -m x", "git -c core.pager=x log", "rg --pre=cat x", "git diff --output=x", "tree -o out", "make", "grep -rnR x .", "find -L . -name x", "rg --follow x", "tree -l"] {
+        for ask in ["npm test", "cargo build", "git commit -m x", "git -c core.pager=x log", "rg --pre=cat x", "git diff --output=x", "tree -o out", "make", "grep -rnR x .", "find -L . -name x", "rg --follow x", "tree -l", "ls -RL"] {
             assert_eq!(classify(&argv(ask)), Class::Ask, "{ask}");
         }
         for bad in ["rm -rf x", "mv a b", "cp a b", "chmod 777 x", "kill 1", "git push", "git reset --hard", "git clean -fdx", "git branch -D x", "find . -delete", "find . -exec rm {} +", "/bin/rm x", "bash -c 'rm -rf x'", "xargs rm", "mkfs.ext4 /dev/x"] {
@@ -573,6 +592,19 @@ mod tests {
         }
         for never in ["sudo ls", "/usr/bin/sudo ls", "doas rm x", "bash -c 'sudo rm -rf /'", "env sudo id", "pkexec x"] {
             assert_eq!(classify(&argv(never)), Class::Never, "{never}");
+        }
+    }
+
+    #[test]
+    fn only_approve_all_skips_and_never_for_destructive() {
+        for class in [Class::Ask, Class::Auto] {
+            assert!(preset_approves(ApprovalMode::All, class));
+            assert!(!preset_approves(ApprovalMode::Routine, class));
+            assert!(!preset_approves(ApprovalMode::Ask, class));
+        }
+        for mode in [ApprovalMode::All, ApprovalMode::Routine, ApprovalMode::Ask] {
+            assert!(!preset_approves(mode, Class::Destructive));
+            assert!(!preset_approves(mode, Class::Never));
         }
     }
 
@@ -608,6 +640,9 @@ mod tests {
         #[cfg(unix)]
         assert!(resolve_in("link/secret.txt", &base, &folders, &[]).is_err(), "a symlink must not lead out");
         assert!(resolve_in(".env", &base, &folders, &[]).is_err(), ".env is secret");
+        std::fs::write(allowed.join(".env.example"), "TOKEN=").unwrap();
+        assert!(resolve_in(".env.example", &base, &folders, &[]).is_ok(), "a template is not");
+        assert!(resolve_in(".env.local", &base, &folders, &[]).is_err());
         assert!(resolve_in("src", &base, &folders, &blocked).is_err(), "the app's own data is off limits");
         assert!(resolve_in("x", &base, &[], &[]).is_err(), "no folders, nothing allowed");
         assert!(resolve_in("/", &base, &folders, &[]).is_err());
