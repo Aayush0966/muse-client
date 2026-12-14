@@ -72,7 +72,7 @@ pub(crate) fn start(app: AppHandle) {
     let listener = match TcpListener::bind(&addr) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("Muse bridge: could not listen on {addr}: {e} (bridge disabled)");
+            crate::debug::error(&format!("Muse bridge: could not listen on {addr}: {e} (bridge disabled)"));
             let _ = STATUS.set(format!("off ({addr} unavailable)"));
             return;
         }
@@ -109,7 +109,7 @@ pub(crate) fn start(app: AppHandle) {
             let _ = STATUS.set(format!("listening on {addr}"));
         }
         Err(e) => {
-            eprintln!("Muse bridge: could not start thread: {e}");
+            crate::debug::error(&format!("Muse bridge: could not start thread: {e}"));
             let _ = STATUS.set("off (thread failed)".into());
         }
     }
@@ -370,10 +370,12 @@ fn serve(app: &AppHandle, mut stream: TcpStream, token: &str, port: u16) -> std:
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(35)))?;
     let fail = |code: u16, msg: String| (code, json!({"ok": false, "error": msg}));
+    let mut path = String::new();
 
     let (code, body) = match read_request(&mut stream) {
         Err((code, msg)) => fail(code, msg),
         Ok(req) => {
+            path = req.path.chars().take(80).collect();
             if let Err(msg) = reject_browser(&req, port) {
                 fail(403, msg)
             } else if !req.header("authorization")
@@ -405,6 +407,11 @@ fn serve(app: &AppHandle, mut stream: TcpStream, token: &str, port: u16) -> std:
             }
         }
     };
+    if code != 200 {
+        crate::debug::error(&format!("Muse bridge: {path} {code}: {}", body["error"].as_str().unwrap_or_default()));
+    } else {
+        crate::debug::action(&format!("bridge {path}"));
+    }
     respond(&mut stream, code, &body)
 }
 

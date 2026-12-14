@@ -12,6 +12,7 @@ const PATHS = {
   shared: "M4 5h16v11H9l-5 4z",
   usage: "M5 20v-7M12 20V4M19 20v-10",
   settings: "M4 7h10M18 7h2M4 17h2M10 17h10M16 5v4M8 15v4",
+  debug: "M9 7a3 3 0 0 1 6 0M7 10h10v5a5 5 0 0 1-10 0zM4 13h3M17 13h3M5 19l2.500-2M19 19l-2.500-2M12 10v10",
   search: "M11 5a6 6 0 1 0 0 12 6 6 0 0 0 0-12zM20 20l-4.5-4.5",
 } as const;
 

@@ -110,6 +110,13 @@ app's cache folder, under `opened/`.
 
 ## When something breaks
 
+**Debug** in the sidebar shows the app version, OS, accounts (names only),
+the bridge, every tab, each chat's mode and usage, and the last 50 errors and
+actions. **Copy diagnostics** copies the same text. Tokens, passwords,
+cookies, auth headers and URL query strings are removed first
+(`src-tauri/src/debug.rs`, tested in `secrets_never_survive_redaction`).
+Errors are kept in memory only.
+
 Errors name the gateway method and what the server said, for example
 `chat.history failed (HTTP 400): …`. Compare that method in `routes.json` with
 a fresh muse.ai web bundle (muse-cli's `scripts/extract_routes.py`). Any method

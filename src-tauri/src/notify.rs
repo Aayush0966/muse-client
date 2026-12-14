@@ -117,7 +117,7 @@ fn show(app: &AppHandle, title: &str, body: &str, target: Target) {
     tauri::async_runtime::spawn(async move {
         let handle = match note.show_async().await {
             Ok(handle) => handle,
-            Err(e) => return eprintln!("Muse notification: {e}"),
+            Err(e) => return crate::debug::error(&format!("Muse notification: {e}")),
         };
         let mut response = None;
         let action = handle.wait_for_action_async(|action| response = Some(action.clone()));

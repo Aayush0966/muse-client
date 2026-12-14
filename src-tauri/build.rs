@@ -4,6 +4,7 @@
 const COMMANDS: &[&str] = &[
     "gadget_session",
     "bridge_status",
+    "debug_report",
     "call_muse_to_tab",
     "get_tabs_status",
     "take_over_tab",
