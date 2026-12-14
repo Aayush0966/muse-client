@@ -39,6 +39,7 @@
 mod agents;
 mod approvals;
 mod bridge;
+mod debug;
 mod gateway;
 mod library;
 mod notify;
@@ -192,7 +193,7 @@ fn track_content_size(window: &Window) {
             // this allocation is complete and ignore duplicate dimensions.
             gtk::glib::idle_add_local_once(move || {
                 if let Err(error) = layout_visible(&handle) {
-                    eprintln!("Muse pane layout: {error}");
+                    crate::debug::error(&format!("Muse pane layout: {error}"));
                 }
             });
         }
@@ -266,7 +267,7 @@ fn install_shortcuts(window: &Window) {
                 tauri::async_runtime::spawn(async move {
                     match pages::open_blank(&handle, &account) {
                         Ok(tab) => notify::select(&handle, &tab),
-                        Err(e) => eprintln!("Muse: could not open new tab: {e}"),
+                        Err(e) => crate::debug::error(&format!("Muse: could not open new tab: {e}")),
                     }
                 });
             }
@@ -432,7 +433,7 @@ pub(crate) fn tab_builder(
                     .is_ok_and(|v| v.contains(&owner))
                 && pages::shown_tab(&app, &owner) == source;
             if let Err(e) = pages::open(&app, &owner, url, actor.as_deref(), on_screen, None) {
-                eprintln!("Muse: could not open tab: {e}");
+                crate::debug::error(&format!("Muse: could not open tab: {e}"));
             }
         });
         tauri::webview::NewWindowResponse::Deny
@@ -854,7 +855,7 @@ pub fn run() {
             tabs::start_monitor(app.handle().clone());
             #[cfg(target_os = "linux")]
             if let Err(e) = gadget::start(app.handle().clone()) {
-                eprintln!("Muse Gadget unavailable: {e}");
+                crate::debug::error(&format!("Muse Gadget unavailable: {e}"));
             }
             let handle = app.handle().clone();
             if let Some(window) = app.get_window("main") {
@@ -892,11 +893,11 @@ pub fn run() {
                 .map_err(|e| e.to_string())?;
             // System tray and the global hotkey: best effort, never fatal.
             if let Err(e) = tray::build(app) {
-                eprintln!("tray unavailable: {e}");
+                crate::debug::error(&format!("tray unavailable: {e}"));
             }
             #[cfg(desktop)]
             if let Err(e) = register_hotkey(app) {
-                eprintln!("global hotkey unavailable: {e}");
+                crate::debug::error(&format!("global hotkey unavailable: {e}"));
             }
             Ok(())
         })
@@ -904,6 +905,7 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             tab_session::gadget_session,
             bridge::bridge_status,
+            debug::debug_report,
             bridge::call_muse_to_tab,
             tabs::get_tabs_status,
             tabs::take_over_tab,

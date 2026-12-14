@@ -221,6 +221,8 @@ select.field {
 @keyframes wait { from { opacity: 0.35; } }
 
 .changes { margin: 4px 0; padding-left: 18px; color: var(--soft); }
+.debug-report { margin: 0; padding: 14px 16px; border-radius: var(--r-l); background: var(--panel); box-shadow: inset 0 0 0 1px var(--line); color: var(--soft); font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.debug-note { color: var(--good); font-size: 13px; }
 .build-line { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 11px/1.6 var(--mono); color: var(--faint); }
 .task-who { display: inline-flex; align-items: center; gap: 10px; }
 .new-task { display: flex; gap: 8px; }

@@ -30,6 +30,7 @@ import { SettingsView } from "./views/SettingsView";
 import { SharedView } from "./views/SharedView";
 import { SkillsView } from "./views/SkillsView";
 import { UsageView } from "./views/UsageView";
+import { DebugView } from "./views/DebugView";
 
 type ShellState = { accounts: Account[]; activeId: string };
 
@@ -260,7 +261,7 @@ export default function App() {
       hint: "Action",
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
-    ...(["skills", "shared", "usage", "settings"] as View[]).map((v) => ({
+    ...(["skills", "shared", "usage", "settings", "debug"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
@@ -303,6 +304,7 @@ export default function App() {
           />
         )}
         {view === "usage" && <UsageView accounts={accounts} museNameOf={museNameOf} />}
+        {view === "debug" && <DebugView />}
         {view === "settings" && (
           <SettingsView
             accounts={accounts}

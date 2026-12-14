@@ -12,6 +12,7 @@
     "global-shortcut:default",
     "allow-gadget-session",
     "allow-bridge-status",
+    "allow-debug-report",
     "allow-call-muse-to-tab",
     "allow-get-tabs-status",
     "allow-take-over-tab",

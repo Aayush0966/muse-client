@@ -188,10 +188,10 @@ fn keep<T: Serialize>(id: &str, name: &str, value: &T) {
     match serde_json::to_string(value) {
         Ok(text) => {
             if let Err(e) = login::write_private(&dir(id).join(name), text) {
-                eprintln!("Muse light chat: could not save {name}: {e}");
+                crate::debug::error(&format!("Muse light chat: could not save {name}: {e}"));
             }
         }
-        Err(e) => eprintln!("Muse light chat: could not save {name}: {e}"),
+        Err(e) => crate::debug::error(&format!("Muse light chat: could not save {name}: {e}")),
     }
 }
 
@@ -442,6 +442,29 @@ pub(crate) fn publish_all(app: &AppHandle) {
     }
 }
 
+/// Each loaded account's chat state for the Debugger (debug.rs). No
+/// message text, no login: connection, open chat, modes, usage.
+pub(crate) fn debug_state(app: &AppHandle) -> Vec<Value> {
+    let accounts: Vec<Arc<Account>> =
+        app.state::<Light>().0.lock().map(|a| a.values().cloned().collect()).unwrap_or_default();
+    accounts
+        .iter()
+        .filter_map(|account| {
+            account.change(|t| {
+                json!({
+                    "account": account.id,
+                    "connection": t.view.connection,
+                    "error": t.view.error,
+                    "session": t.view.session,
+                    "work_mode": t.view.work_mode,
+                    "modes": t.memory.modes,
+                    "usage": t.memory.usage,
+                })
+            })
+        })
+        .collect()
+}
+
 /// Settings or skills changed: write the instructions on each Muse again.
 pub(crate) fn context_changed(app: &AppHandle) {
     let accounts: Vec<Arc<Account>> =
@@ -611,7 +634,7 @@ async fn refresh_approvals(app: &AppHandle, account: &Account, gateway: &Gateway
             account.change(|t| t.approval_attempts.insert(approval.id.clone(), result.is_ok()));
             match result {
                 Ok(()) => continue,
-                Err(error) => eprintln!("Muse automatic approval: {error}"),
+                Err(error) => crate::debug::error(&format!("Muse automatic approval: {error}")),
             }
         }
         manual.push(approval);
@@ -715,6 +738,9 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
                 .await
                 .unwrap_or_else(|e| Outcome { ok: false, text: e.to_string(), image: None })
         };
+        if !outcome.ok {
+            crate::debug::error(&format!("Muse app tool {}: {}", entry.name, progress::short(&outcome.text)));
+        }
         entry.done_ms = Some(ops::now_ms());
         entry.state = if outcome.ok { "done" } else { "failed" }.into();
         entry.output = progress::short(&outcome.text);
@@ -746,7 +772,7 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
                 });
             }
             Err(error) => {
-                eprintln!("Muse app tools: could not answer: {error}");
+                crate::debug::error(&format!("Muse app tools: could not answer: {error}"));
                 account.log(&app, Activity {
                     id: format!("app-{}", &super::conn::request_id()[..12]),
                     session,
@@ -800,7 +826,7 @@ async fn sync_context(app: &AppHandle, account: &Account) {
             account.change(|t| t.memory.context = mark);
             account.persist();
         }
-        Err(error) => eprintln!("Muse app instructions: {error}"),
+        Err(error) => crate::debug::error(&format!("Muse app instructions: {error}")),
     }
 }
 
@@ -894,7 +920,7 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
                     })
                     .unwrap_or(false);
                 if changed {
-                    eprintln!("Muse light chat: {error}");
+                    crate::debug::error(&format!("Muse light chat: {error}"));
                     account.publish(&app);
                 }
                 // A login that stopped working needs the user, not retries.

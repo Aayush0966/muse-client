@@ -103,6 +103,7 @@ export function Sidebar({
     { view: "shared", label: "Shared" },
     { view: "usage", label: "Usage" },
     { view: "settings", label: "Settings" },
+    { view: "debug", label: "Debug" },
   ];
   return (
     <aside className="sidebar">

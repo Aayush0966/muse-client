@@ -188,7 +188,7 @@ fn answer_muse(
         if let Err(e) = crate::gateway::service::decide(
             &app, &account, &approval.id, &option.kind, option.scope.as_deref(), Some(&approval),
         ).await {
-            eprintln!("Muse approval: {e}");
+            crate::debug::error(&format!("Muse approval: {e}"));
         }
         changed(&app);
     });
