@@ -215,7 +215,7 @@ fn is_old_example(path: &std::path::Path) -> bool {
                 && v["steps"] == json!([
                     {"call": "navigate", "args": {"url": "{{url}}"}},
                     {"call": "wait", "args": {"timeout_ms": 15000}},
-                    {"call": "read_tab", "args": {"max_chars": 12000, "links": true}}
+                    {"call": "read_tab", "args": {"max_chars": 4000, "links": true}}
                 ])
         }),
         "pair-work.md" => text.starts_with("# Working as a pair\n\nYou are one of two Muse agents"),
@@ -257,6 +257,37 @@ fn resolve_note_key(notes: &BTreeMap<String, Note>, key: &str) -> String {
         }
     }
     key.to_string()
+}
+
+/// One markdown section of a note: from the heading containing `section`
+/// (case-insensitive) up to the next heading of the same or higher level.
+/// Lets an agent pull just the part it needs instead of the whole note.
+pub(crate) fn note_section(value: &str, section: &str) -> Option<String> {
+    let want = section.trim().to_lowercase();
+    if want.is_empty() {
+        return None;
+    }
+    let mut out: Vec<&str> = Vec::new();
+    let mut level: Option<usize> = None;
+    for line in value.lines() {
+        let hashes = line.chars().take_while(|c| *c == '#').count();
+        let heading = hashes > 0 && line[hashes..].starts_with(' ');
+        match level {
+            None => {
+                if heading && line[hashes..].to_lowercase().contains(&want) {
+                    level = Some(hashes);
+                    out.push(line);
+                }
+            }
+            Some(start) => {
+                if heading && hashes <= start {
+                    break;
+                }
+                out.push(line);
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(out.join("\n")) }
 }
 
 pub(crate) fn note_get(app: &AppHandle, key: &str) -> Result<Option<(String, Note)>, String> {
@@ -1034,6 +1065,14 @@ pub(crate) fn open_agent_folder(app: AppHandle, kind: String) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn note_section_pulls_one_heading_only() {
+        let note = "# Shared\nintro\n## Wave\nwave stuff\n### Detail\ndeep\n## CafeOS\ncafe stuff\n";
+        assert_eq!(super::note_section(note, "wave").unwrap(), "## Wave\nwave stuff\n### Detail\ndeep");
+        assert_eq!(super::note_section(note, "CafeOS").unwrap(), "## CafeOS\ncafe stuff");
+        assert!(super::note_section(note, "missing").is_none());
+    }
+
     #[test]
     fn bundled_agent_skills_are_complete() {
         use crate::library::{AGENT_SKILLS, SOURCES};

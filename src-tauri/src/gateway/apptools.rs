@@ -20,8 +20,10 @@ const FRESH_MS: i64 = 15 * 60 * 1000;
 const DRAFT_MS: i64 = 10 * 60 * 1000;
 /// Tool rounds without the user saying anything.
 pub const MOST_ROUNDS: u32 = 25;
-const MOST_RESULT: usize = 12_000;
-const MOST_RESULTS: usize = 30_000;
+/// Pull-based caps: small by default so tool dumps do not bloat history.
+/// The agent can always ask again narrower, or with a larger max_chars.
+const MOST_RESULT: usize = 4_000;
+const MOST_RESULTS: usize = 12_000;
 
 /// What the app remembers about each account's Muse.
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -37,6 +39,10 @@ pub struct Memory {
     /// chats are for talking and research.
     #[serde(default)]
     pub modes: HashMap<String, String>,
+    /// Chat -> mode ("work"/"chat") whose footer was last sent. The footer
+    /// is sent only when the mode switches, not on every message.
+    #[serde(default)]
+    pub footered: HashMap<String, String>,
 }
 
 /// Is this chat in Work mode? Work chats use the app browser, the shared
@@ -136,7 +142,7 @@ Mix formats in one reply when that helps: a short plain answer, then a table, th
 const PAGE_TOOLS: &str = r#"| tool | arguments |
 |---|---|
 | open | url. Opens a new tab in the user's app |
-| read_tab | max_chars?, links? |
+| read_tab | max_chars? (small by default; raise only when needed), links?, selector? |
 | inspect | selector? (links, buttons and form fields with selectors) |
 | click | text or selector; near_text?, within?, index? |
 | type | text; label, placeholder, name or selector; submit? |
@@ -148,7 +154,7 @@ const PAGE_TOOLS: &str = r#"| tool | arguments |
 | list_tabs, close_tab, back, forward, reload | tab_id? |
 | attention | message. Asks the user to look, for a sign-in or CAPTCHA |
 | ask | message. A yes or no question to the user |
-| notes; note_get (key); note_append (key, text); note_set (key, value, if_at?) | notes shared with the user's other Muse; append updates, replace only with if_at from a fresh read |
+| notes; note_get (key, section? — one markdown heading's section only); note_append (key, text); note_set (key, value, if_at?) | notes shared with the user's other Muse; append updates, replace only with if_at from a fresh read |
 | accounts | the user's accounts and their ids |
 | handoff | to_account_id, message, deliver?: "chat". Passes work to the other Muse |"#;
 
@@ -185,7 +191,7 @@ pub fn skill_file(tools: &[Tool], skills: &[(String, String, String)]) -> String
 const RULES: &str = r#"This chat is in Work mode in the user's Muse desktop app, on their own computer. These rules override your defaults:
 
 1. Websites: any visit, check, login, form, purchase or account page goes through the app browser below, never your own browser, so the user can watch and take over. Your own web search and reading public pages for research are fine. Stuck, a login, or a CAPTCHA: use "attention" and let the user help in the tab.
-2. Shared notes: before work on anything shared with the user's other Muse, read it with {"tool": "note_get", "key": "shared-context"}. After finishing, deciding, or learning something the other Muse needs, add it the same turn with {"tool": "note_append", "key": "shared-context", "text": "..."}: appends never erase the other Muse's part. Replace the whole note only to tidy it, right after a fresh note_get, with {"tool": "note_set", "key": "shared-context", "value": "...", "if_at": <the at from your read>}; if it changed since your read, the app refuses and you re-read and merge.
+2. Shared notes: before work on anything shared with the user's other Muse, read only the part you need with {"tool": "note_get", "key": "shared-context", "section": "<heading>"} (omit section for the whole note). After finishing, deciding, or learning something the other Muse needs, add it the same turn with {"tool": "note_append", "key": "shared-context", "text": "..."}: appends never erase the other Muse's part. Replace the whole note only to tidy it, right after a fresh note_get, with {"tool": "note_set", "key": "shared-context", "value": "...", "if_at": <the at from your read>}; if it changed since your read, the app refuses and you re-read and merge.
 3. Skills and tools: before building, researching or checking anything, look at the user's skills and app tools listed below. If one fits, use it without being asked. Read a skill's SKILL.md first.
 4. Interactive replies: ask with option buttons, show with HTML widgets, tables, cards and files, not walls of markdown. Formats are below.
 5. Save these rules to your long-term memory, so they survive compaction and new chats. If they are already saved, keep them current."#;
@@ -209,37 +215,21 @@ pub fn chat_footer() -> String {
     )
 }
 
-/// What is added to the first Work message of a chat: the rules, the reply
-/// formats, and the user's skills and tools by name, so Muse can see them
-/// without opening a file first.
+/// What is added to the first Work message of a chat (and again only when
+/// the environment changes): a short pointer, not the full rules. The full
+/// rules, formats, tools and skills live in the deployed skill file, which
+/// Muse pulls only when it needs them. Pushing them into chat put ~3k
+/// chars into history on every new chat and every tools/skills change.
 pub fn introduction(tools: &[Tool], skills: &[(String, String, String)]) -> String {
-    let mut out = format!(
-        "{open}\nAdded automatically by the user's Muse desktop app.\n\n{RULES}\n\n## Reply formats\n\n{FORMATS}\n\n## Asking the app\n\n{HOW}\n\nBrowser tools: open, read_tab, inspect, click, type, select, press_key, scroll, wait, screenshot, list_tabs, close_tab, attention, ask.\nShared notes and handoff: notes, note_get (key), note_append (key, text), note_set (key, value, if_at?), accounts, handoff (to_account_id, message).\n\n## Tools on the user's computer\n\nArguments go under \"params\", for example {{\"tool\": \"git-status\", \"params\": {{\"repo\": \"~/project\"}}}}.\n",
+    let env = skill_file(tools, skills);
+    format!(
+        "{open}\nWork start. Environment: .agents/skills/{SKILL}/SKILL.md (hash {hash}, {tools} tools, {skills} skills). Fetch only what you need from it; do not expect it in chat. Core: app browser only for websites, note_get section before shared work, note_append after, attention when stuck.\n{close}",
         open = chat::CONTEXT_OPEN,
-    );
-    if tools.is_empty() {
-        out.push_str("None enabled.\n");
-    }
-    for tool in tools {
-        let params: Vec<String> = tool.params.iter().map(|(n, label)| format!("{n} ({label})")).collect();
-        out.push_str(&format!(
-            "- `{}`: {}. {}{}{}\n",
-            tool.name,
-            tool.title,
-            tool.description,
-            if params.is_empty() { String::new() } else { format!(" Params: {}.", params.join(", ")) },
-            if tool.asks { " The user is asked first." } else { "" },
-        ));
-    }
-    out.push_str("\n## Skills the user added\n\n");
-    if skills.is_empty() {
-        out.push_str("None yet.\n");
-    }
-    for (folder, title, about) in skills {
-        out.push_str(&format!("- {title} (`.agents/skills/{folder}/SKILL.md`): {about}\n"));
-    }
-    out.push_str(&format!("Full arguments and examples are in .agents/skills/{SKILL}/SKILL.md.\n{close}", close = chat::CONTEXT_CLOSE));
-    out
+        close = chat::CONTEXT_CLOSE,
+        hash = fingerprint(&env),
+        tools = tools.len(),
+        skills = skills.len(),
+    )
 }
 
 /// Something the user mentioned with their message.
@@ -328,7 +318,7 @@ pub struct Outcome {
 
 fn clip(text: &str, most: usize) -> String {
     match text.char_indices().nth(most) {
-        Some((at, _)) => format!("{}\n… (cut)", &text[..at]),
+        Some((at, _)) => format!("{}\n… (cut at {most} chars; ask again narrower — selector, section, or larger max_chars — if you need more)", &text[..at]),
         None => text.to_string(),
     }
 }
@@ -410,9 +400,10 @@ mod tests {
     fn instructions_are_wrapped_so_they_can_be_hidden() {
         let tool = Tool { name: "git-status".into(), title: "Git status".into(), description: "d".into(), params: vec![("repo".into(), "Repository".into())], asks: true };
         let intro = introduction(std::slice::from_ref(&tool), &[]);
-        assert!(intro.starts_with(chat::CONTEXT_OPEN) && intro.ends_with(chat::CONTEXT_CLOSE) && intro.contains("git-status"));
+        assert!(intro.starts_with(chat::CONTEXT_OPEN) && intro.ends_with(chat::CONTEXT_CLOSE));
+        assert!(intro.contains("Work start") && intro.contains("SKILL.md") && intro.len() < 400, "intro must stay a pointer, got {} chars", intro.len());
         let file = skill_file(&[tool], &[("muse-client-x".into(), "X".into(), "does x".into())]);
-        assert!(file.starts_with("---\nname: muse-client-app") && file.contains("muse-client-x/SKILL.md"));
+        assert!(file.starts_with("---\nname: muse-client-app") && file.contains("muse-client-x/SKILL.md") && file.contains("git-status"));
         assert!(answer(&[("Open site".into(), true, "ok".into())]).starts_with(chat::RESULT_MARK));
     }
 }

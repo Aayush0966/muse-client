@@ -1039,7 +1039,15 @@ fn agent_action(app: &AppHandle, action: &str, args: &Value, mode: ApprovalMode)
             let key = str_arg(args, "key")?;
             let (key, note) = super::agents::note_get(app, key)?
                 .ok_or_else(|| Error::NotFound(format!("no note {key}")))?;
-            Ok(json!({"key": key, "value": note.value, "by": note.by, "at": note.at}))
+            // Pull-based: one markdown section instead of the whole note.
+            match opt_str(args, "section") {
+                Some(section) => {
+                    let value = super::agents::note_section(&note.value, section)
+                        .ok_or_else(|| Error::NotFound(format!("no section {section} in note {key}")))?;
+                    Ok(json!({"key": key, "section": section, "value": value, "by": note.by, "at": note.at}))
+                }
+                None => Ok(json!({"key": key, "value": note.value, "by": note.by, "at": note.at})),
+            }
         }
         "note_set" => {
             let key = str_arg(args, "key")?;
@@ -1380,7 +1388,7 @@ fn act_on_tab(
             let max = args
                 .get("max_chars")
                 .and_then(Value::as_u64)
-                .unwrap_or(if is_inspect { 8_000 } else { 20_000 })
+                .unwrap_or(if is_inspect { 3_000 } else { 4_000 })
                 .clamp(1, 200_000);
             let structure = args
                 .get("structure")
