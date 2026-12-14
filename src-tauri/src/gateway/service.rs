@@ -960,6 +960,10 @@ async fn send_with(
     let key = apptools::key(session.as_deref());
     let work = account.change(|t| apptools::work_mode(&t.memory, &key)).unwrap_or(false);
     let mut introduced = None;
+    // Footer only when the mode switches (or first message): repeating it
+    // on every message grew history by ~300 chars a turn for no new info.
+    let mode_name = if work { "work" } else { "chat" };
+    let footer_due = account.change(|t| t.memory.footered.get(&key).map(String::as_str) != Some(mode_name)) == Some(true);
     if work && crate::agents::settings(app).app_tools {
         let skills: Vec<(String, String, String)> = crate::agents::skill_list(app)
             .into_iter()
@@ -971,15 +975,20 @@ async fn send_with(
             add(&mut full, &note);
             introduced = Some(mark);
         }
-        add(&mut full, &apptools::work_footer());
-    } else if !work {
+        if footer_due {
+            add(&mut full, &apptools::work_footer());
+        }
+    } else if !work && footer_due {
         add(&mut full, &apptools::chat_footer());
     }
     let items = ops::items(&gateway, &full, uploads).await?;
     let baseline = ops::send(&gateway, &saved(id).node_id, session.as_deref(), items, in_reply_to).await?;
     account.change(|t| {
         if let Some(mark) = introduced {
-            t.memory.introduced.insert(key, mark);
+            t.memory.introduced.insert(key.clone(), mark);
+        }
+        if footer_due {
+            t.memory.footered.insert(key, mode_name.to_string());
         }
         t.rounds = 0;
         t.baseline = Some(baseline);
