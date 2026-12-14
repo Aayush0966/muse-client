@@ -3,12 +3,10 @@
 // for that account. This file holds the relay's messages, the tool list, and
 // the per-account desk that admits or refuses each call. Tools themselves run
 // through apptools::run, like every other path.
-// shortcut: the socket client and the wiring come in slices 2 and 3; drop this allow then.
-#![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
@@ -35,6 +33,9 @@ pub const MOST_PER_MINUTE: usize = 60;
 const REMEMBERED: usize = 256;
 /// How long one call may take. The approval prompt alone may wait 120 s.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(130);
+/// A larger screenshot is left out, to stay under Cloudflare's 1 MiB
+/// WebSocket message limit.
+const MOST_IMAGE: usize = 900 * 1024;
 
 /// A message from the relay.
 #[derive(Deserialize, Debug, PartialEq)]
@@ -119,6 +120,9 @@ pub fn result(id: &str, outcome: Result<Value, Refusal>) -> String {
 /// What a finished tool run sends back.
 pub fn payload(text: String, image: Option<String>) -> Value {
     match image {
+        Some(image) if image.len() > MOST_IMAGE => {
+            json!({"text": format!("{text}\n(screenshot left out: {} KiB is over the relay's {} KiB limit; read_tab instead)", image.len() / 1024, MOST_IMAGE / 1024)})
+        }
         Some(image) => json!({"text": text, "image": image}),
         None => json!({"text": text}),
     }
@@ -137,7 +141,7 @@ pub fn request(method: &str, params: &Value) -> Result<Value, Refusal> {
         Value::Object(o) => o.clone(),
         _ => return Err(Refusal::BadRequest("params must be a JSON object".into())),
     };
-    for key in ["tool", "account_id", "agent", "pages_only"] {
+    for key in ["tool", "account_id", "agent", "pages_only", "error"] {
         params.remove(key);
     }
     params.insert("tool".into(), json!(method));
@@ -209,7 +213,8 @@ impl Desk {
         }
     }
 
-    pub fn open_calls(&self) -> usize {
+    #[cfg(test)]
+    fn open_calls(&self) -> usize {
         self.open.len()
     }
 }
@@ -426,13 +431,13 @@ async fn run(app: AppHandle, id: String, mut control: mpsc::UnboundedReceiver<Co
         set_state(&app, &id, "off", Some("could not start a web client".into()));
         return;
     };
-    let mut desk = Desk::default();
+    // Survives reconnects, so ids stay single use and running calls finish.
+    let shared = Arc::new(Shared { desk: Mutex::new(Desk::default()), running: Arc::new(tokio::sync::Semaphore::new(MOST_RUNNING)) });
     let mut attempt = 0;
-    loop {
-        let Some(pairing) = load(&id).filter(|p| p.enabled) else { break };
+    while let Some(pairing) = load(&id).filter(|p| p.enabled) {
         set_state(&app, &id, "connecting", None);
         let opened = Instant::now();
-        match session(&app, &id, &client, &pairing, &mut desk, &mut control).await {
+        match session(&app, &id, &client, &pairing, &shared, &mut control).await {
             Ended::Stop => break,
             Ended::Again => {
                 attempt = 0;
@@ -482,7 +487,7 @@ async fn session(
     id: &str,
     client: &wreq::Client,
     pairing: &Pairing,
-    desk: &mut Desk,
+    shared: &Arc<Shared>,
     control: &mut mpsc::UnboundedReceiver<Control>,
 ) -> Ended {
     let version = app.package_info().version.to_string();
@@ -494,6 +499,8 @@ async fn session(
     deploy_headers(app, id, pairing.clone());
 
     let mut rotating: Option<Pairing> = None;
+    // Answers of tools that ran off this task.
+    let (done, mut answers) = mpsc::unbounded_channel::<String>();
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
     let mut heard = Instant::now();
@@ -509,8 +516,9 @@ async fn session(
                 heard = Instant::now();
                 match incoming(text.as_str()) {
                     Some(Incoming::Call { id: call, tool, params }) => {
-                        let answer = answer_call(app, id, desk, pairing, &call, &tool, &params);
-                        if socket.send(Message::text(answer)).await.is_err() {
+                        if let Some(answer) = take_call(app, id, shared, pairing, call, tool, params, done.clone())
+                            && socket.send(Message::text(answer)).await.is_err()
+                        {
                             return Ended::Lost("the relay closed the socket".into());
                         }
                     }
@@ -519,6 +527,7 @@ async fn session(
                         if let Err(error) = store(id, &next) {
                             return Ended::Lost(error);
                         }
+                        crate::gateway::service::context_changed(app);
                         let _ = socket.close(1000u16, "bye").await;
                         return Ended::Again;
                     }
@@ -529,6 +538,7 @@ async fn session(
                             return Ended::Lost(error);
                         }
                         remove_headers(app, id);
+                        crate::gateway::service::context_changed(app);
                         let _ = app.emit(CHANGED_EVENT, ());
                     }
                     _ => {}
@@ -553,6 +563,11 @@ async fn session(
                     }
                 }
             },
+            Some(answer) = answers.recv() => {
+                if socket.send(Message::text(answer)).await.is_err() {
+                    return Ended::Lost("the relay closed the socket".into());
+                }
+            }
             _ = ping.tick() => {
                 // A suspended laptop: the wall clock jumped, the link is gone.
                 let slept = SystemTime::now().duration_since(wall).unwrap_or_default().saturating_sub(mono.elapsed());
@@ -571,26 +586,63 @@ async fn session(
     }
 }
 
-/// The answer to one call: the desk's checks, then the tool.
-fn answer_call(app: &AppHandle, id: &str, desk: &mut Desk, pairing: &Pairing, call: &str, tool: &str, params: &Value) -> String {
+/// The account's calls, shared by its sockets over time.
+struct Shared {
+    desk: Mutex<Desk>,
+    running: Arc<tokio::sync::Semaphore>,
+}
+
+/// Take one call: the desk's checks, then the tool. A refusal or ping is
+/// answered at once; a tool runs off the socket task and its answer arrives
+/// through `done`.
+#[allow(clippy::too_many_arguments)]
+fn take_call(app: &AppHandle, id: &str, shared: &Arc<Shared>, pairing: &Pairing, call: String, tool: String, params: Value, done: mpsc::UnboundedSender<String>) -> Option<String> {
     let started = Instant::now();
     let gates = Gates {
         enabled: pairing.enabled,
         work: crate::gateway::service::work_mode_now(app, id),
         ssh: crate::agents::settings(app).ssh_access,
     };
-    let outcome = match desk.admit(call, tool, params, gates, Instant::now()) {
-        Err(refusal) => Err(refusal),
-        Ok((method, _request)) => {
-            let outcome = match method {
-                "ping" => Ok(payload("pong".into(), None)),
-                // shortcut: tools other than ping are wired in slice 3.
-                _ => Err(Refusal::Refused("this tool is not wired to the relay yet".into())),
-            };
-            desk.finish(call);
-            outcome
-        }
+    let admitted = match shared.desk.lock() {
+        Ok(mut desk) => desk.admit(&call, &tool, &params, gates, Instant::now()),
+        Err(_) => Err(Refusal::Failed("the app's call desk is broken; restart the app".into())),
     };
+    let request = match admitted {
+        Err(refusal) => return Some(finish(id, shared, &call, &tool, &params, Err(refusal), started)),
+        Ok(("ping", _)) => return Some(finish(id, shared, &call, &tool, &params, Ok(payload("pong".into(), None)), started)),
+        Ok((_, request)) => request,
+    };
+    let (app, account, shared) = (app.clone(), id.to_string(), shared.clone());
+    tauri::async_runtime::spawn(async move {
+        let running = shared.running.clone();
+        let work = async {
+            // The permit moves into the blocking run, so a timed-out call
+            // still holds its place until the tool really stops.
+            let permit = running.acquire_owned().await.map_err(|_| Refusal::Failed("the app is shutting down".into()))?;
+            let (app, account) = (app.clone(), account.clone());
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                crate::gateway::apptools::run(&app, &account, &request, crate::approvals::ApprovalMode::Ask, true)
+            })
+            .await
+            .map_err(|_| Refusal::Failed("the tool stopped unexpectedly".into()))
+        };
+        let outcome = match tokio::time::timeout(CALL_TIMEOUT, work).await {
+            Err(_) => Err(Refusal::Timeout),
+            Ok(Err(refusal)) => Err(refusal),
+            Ok(Ok(outcome)) if outcome.ok => Ok(payload(outcome.text, outcome.image)),
+            Ok(Ok(outcome)) => Err(Refusal::Failed(outcome.text)),
+        };
+        let _ = done.send(finish(&account, &shared, &call, &tool, &params, outcome, started));
+    });
+    None
+}
+
+/// Close the call on the desk, log it (sizes and time only) and make the answer.
+fn finish(id: &str, shared: &Shared, call: &str, tool: &str, params: &Value, outcome: Result<Value, Refusal>, started: Instant) -> String {
+    if let Ok(mut desk) = shared.desk.lock() {
+        desk.finish(call);
+    }
     let code = outcome.as_ref().map_or_else(|r| r.code(), |_| "ok");
     let answer = result(call, outcome);
     count_call(id);
@@ -626,6 +678,37 @@ fn remove_headers(app: &AppHandle, id: &str) {
             let _ = gateway.call("fs.delete", json!({"path": HEADERS_FILE})).await;
         }
     });
+}
+
+// -------------------------------------------------------------- skill ----
+
+/// The relay URL to tell this account's Muse about: paired, on, and with a
+/// live caller secret.
+pub(crate) fn skill_url(id: &str) -> Option<String> {
+    load(id).filter(|p| p.enabled && !p.caller_secret.is_empty()).map(|p| p.url)
+}
+
+/// How Muse calls the app through the relay. Never the secret: Muse reads
+/// it from the headers file through curl, not into the chat.
+pub(crate) fn skill_section(url: &str) -> String {
+    format!(
+        r#"
+## Calling the app through the relay
+
+When "Asking the app" above does not reach the app, call it over HTTPS instead. Same tools (browser, notes, computer), same Work mode rules:
+
+```
+curl -sS -H @"$HOME/{HEADERS_FILE}" -H 'Content-Type: application/json'   -d '{{"id":"<new id>","tool":"read_tab","params":{{}}}}' {url}/v1/call
+```
+
+- id: 8 to 64 letters, digits, - or _, new for every call. A used id is refused.
+- Answer: {{"id","ok":true,"result":{{"text","image"?}}}} or {{"id","ok":false,"error":{{"code","message"}}}}. Codes: refused (with the reason, e.g. SSH access off or Chat mode), busy, timeout, failed, bad_request, unknown_method, duplicate.
+- HTTP 503: the app is offline; tell the user. 401 or 429: stop and tell the user, do not retry.
+- Is the app there: curl -sS -H @"$HOME/{HEADERS_FILE}" {url}/v1/status
+- Start with {{"tool":"ping"}} once per chat. Calls can take up to two minutes when the user is asked to approve.
+- `$HOME/{HEADERS_FILE}` holds the user's secret. Use it only through curl -H @file as above: never read, print, copy or send it anywhere else.
+"#
+    )
 }
 
 // ----------------------------------------------------------- commands ----
@@ -672,6 +755,7 @@ pub(crate) fn relay_enable(app: AppHandle, account: String, on: bool) -> Result<
     pairing.enabled = on;
     store(&id, &pairing)?;
     if on { start(&app, &id) } else { stop(&id) }
+    crate::gateway::service::context_changed(&app);
     let _ = app.emit(CHANGED_EVENT, ());
     Ok(())
 }
@@ -699,6 +783,7 @@ pub(crate) fn relay_unpair(app: AppHandle, account: String) -> Result<(), String
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("could not remove the pairing: {e}")),
         _ => {}
     }
+    crate::gateway::service::context_changed(&app);
     let _ = app.emit(CHANGED_EVENT, ());
     Ok(())
 }
@@ -896,6 +981,34 @@ mod tests {
         let _ = socket.close(1000u16, "done").await;
         let removed = client.delete(format!("{}/v1/admin/slots/{}", pairing.url, pairing.slot)).header("Authorization", format!("Bearer {admin}")).send().await.unwrap();
         assert_eq!(removed.status().as_u16(), 200);
+    }
+
+    #[test]
+    fn every_method_reaches_a_real_tool() {
+        for method in METHODS.iter().filter(|m| **m != "ping") {
+            let action = if *method == "open" { "open_tab" } else { method };
+            assert!(crate::computer::is_tool(method) || crate::bridge::is_app_action(action), "{method}");
+            assert_eq!(crate::computer::is_tool(method), COMPUTER.contains(method), "{method}: COMPUTER and computer::TOOLS agree");
+        }
+    }
+
+    #[test]
+    fn big_screenshots_are_left_out() {
+        let small = payload("ok".into(), Some("A".repeat(1000)));
+        assert_eq!(small["image"].as_str().map(str::len), Some(1000));
+        let big = payload("ok".into(), Some("A".repeat(MOST_IMAGE + 1)));
+        assert!(big.get("image").is_none());
+        assert!(big["text"].as_str().unwrap().contains("screenshot left out"));
+        let error = request("read_tab", &json!({"error": "made up"})).unwrap();
+        assert!(error.get("error").is_none(), "a caller cannot fake a tool error");
+    }
+
+    #[test]
+    fn the_skill_never_holds_the_secret() {
+        let section = skill_section("https://relay.example.workers.dev");
+        assert!(section.contains("-H @\"$HOME/.muse-client/relay.headers\""));
+        assert!(section.contains("https://relay.example.workers.dev/v1/call") && section.contains("/v1/status"));
+        assert!(!section.contains("Bearer"), "the secret only ever comes from the file");
     }
 
 }
