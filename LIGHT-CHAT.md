@@ -42,6 +42,11 @@ Settings has the same choices, and **Sign out**.
   the website, the audio goes to Meta's speech service. It stops after five
   minutes, or when the chat leaves the screen. Escape cancels it.
 - **Avatar:** your Muse's picture, where the website has one.
+- **Usage meter:** the pill beside the mode buttons shows what the chat has
+  sent and received, the last message, and the next message (the loaded
+  history plus any intro or footer due). Muse reports no token counts, so
+  these are estimates (characters ÷ 4, marked "est."). It is kept per chat in
+  `app.json` and has a Reset.
 
 Other screens: **Skills** (one list; each Muse's picture shows whether it has the
 skill), **Tasks** (what each Muse does on a schedule: run, pause, delete) and

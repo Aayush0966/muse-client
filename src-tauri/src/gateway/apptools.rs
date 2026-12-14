@@ -43,6 +43,9 @@ pub struct Memory {
     /// is sent only when the mode switches, not on every message.
     #[serde(default)]
     pub footered: HashMap<String, String>,
+    /// Chat -> how much text it moved (gateway/tally.rs).
+    #[serde(default)]
+    pub usage: HashMap<String, super::tally::Tally>,
 }
 
 /// Is this chat in Work mode? Work chats use the app browser, the shared

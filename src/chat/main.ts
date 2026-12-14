@@ -43,6 +43,18 @@ type Source = { id: string; label: string };
 type Decision = { kind: string; label: string; scope: string | null };
 type Approval = { id: string; title: string; summary: string; details: [string, string][]; options: Decision[] };
 type ApprovalMode = "ask" | "routine" | "all";
+/** Mirrors Turn and Shown in src-tauri/src/gateway/tally.rs. Characters only. */
+type Turn = { input_chars: number; output_chars: number; tool_result_chars: number; tool_rounds: number; overhead_chars: number };
+type ChatUsage = {
+  total: Turn;
+  last: Turn;
+  messages: number;
+  since_ms: number;
+  context_chars: number;
+  loaded: number;
+  next_overhead_chars: number;
+  estimated: boolean;
+};
 type View = {
   session: string | null;
   messages: Message[];
@@ -58,6 +70,7 @@ type View = {
   status?: { text: string; emoji: string | null } | null;
   activity?: Step[];
   local?: LocalQuestion[];
+  usage?: ChatUsage | null;
 };
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -879,6 +892,44 @@ for (const option of modeMenu.querySelectorAll<HTMLButtonElement>("[data-mode]")
   });
 }
 
+/** No real token counts exist: chars / 4, always shown with "est.". */
+const tokens = (chars: number) => Math.ceil(chars / 4);
+const count = (n: number) => (n < 1000 ? String(n) : `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`);
+const usagePicker = createPicker($("usage"), $<HTMLButtonElement>("usage-button"), $("usage-menu"));
+function drawUsage(usage: ChatUsage | null | undefined) {
+  $("usage").hidden = !usage;
+  if (!usage) return;
+  const est = usage.estimated ? " est." : "";
+  const spent = (t: Turn) => tokens(t.input_chars + t.output_chars);
+  const next = tokens(usage.context_chars + usage.next_overhead_chars);
+  $("usage-label").textContent = `${count(spent(usage.total))} tok · last ${count(spent(usage.last))} · next ~${count(next)}${est}`;
+  const rows: [string, string][] = [];
+  const turn = (title: string, t: Turn) => {
+    rows.push([title, ""]);
+    rows.push(["Sent (tokens" + est + ")", `${count(tokens(t.input_chars))} · ${count(t.input_chars)} chars`]);
+    rows.push(["Received (tokens" + est + ")", `${count(tokens(t.output_chars))} · ${count(t.output_chars)} chars`]);
+    rows.push(["Tool results", `${count(t.tool_result_chars)} chars`]);
+    rows.push(["Tool rounds", String(t.tool_rounds)]);
+    rows.push(["Intro and footer", `${count(t.overhead_chars)} chars`]);
+  };
+  turn(`This chat (${usage.messages} sent${usage.since_ms ? `, since ${new Date(usage.since_ms).toLocaleString()}` : ""})`, usage.total);
+  turn("Last message", usage.last);
+  rows.push(["Next message", ""]);
+  rows.push([`Context (${usage.loaded} loaded messages)`, `${count(usage.context_chars)} chars`]);
+  rows.push(["Intro and footer due", `${count(usage.next_overhead_chars)} chars`]);
+  rows.push([`Next message (tokens${est})`, `~${count(next)}`]);
+  $("usage-list").replaceChildren(
+    ...rows.flatMap(([title, value]) =>
+      value ? [el("dt", "", title), el("dd", "", value)] : [el("dt", "head", title)],
+    ),
+  );
+}
+$("usage-reset").addEventListener("click", (event) => {
+  if (!event.isTrusted || !view) return;
+  usagePicker.setOpen(false);
+  invoke("chat_usage_reset", { session: view.session }).catch(problem);
+});
+
 function show(next: View) {
   const switched = view !== null && view.session !== next.session;
   const opened = view === null || switched;
@@ -894,6 +945,7 @@ function show(next: View) {
   if (opened || view?.approval_mode !== next.approval_mode) setModeUI(next.approval_mode);
   if (opened || view?.work_mode !== next.work_mode) setWorkUI(next.work_mode);
   setModeDisabled(changingApproval !== null || next.connection !== "online");
+  drawUsage(next.usage);
   view = next;
   if (opened) {
     box.value = localStorage.getItem(draftKey(next.session)) ?? "";

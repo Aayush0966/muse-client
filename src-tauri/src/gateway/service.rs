@@ -20,6 +20,7 @@ use super::chat::{self, Approval, Message};
 use super::conn::{Call, Gateway};
 use super::error::{Error, Kind, Result};
 use super::progress::{self, Activity, Effect};
+use super::tally;
 use super::{login, ops, routes};
 
 const PAGE_SIZE: u32 = 40;
@@ -70,6 +71,8 @@ pub(crate) struct View {
     activity: Vec<Activity>,
     /// Questions from tools on this computer.
     local: Vec<crate::approvals::Request>,
+    /// How much text this chat moved, estimated.
+    usage: Option<tally::Shown>,
 }
 
 #[derive(Default)]
@@ -102,6 +105,8 @@ struct Track {
     halts: u64,
     /// The instructions on the Muse computer are up to date.
     context_checked: bool,
+    /// `memory` changed and is not saved yet.
+    memory_dirty: bool,
 }
 
 pub(crate) struct Account {
@@ -330,10 +335,16 @@ impl Account {
 
     /// The view with the live extras.
     fn snapshot(&self, app: &AppHandle) -> View {
+        let app_tools = crate::agents::settings(app).app_tools;
         let mut view = self
             .change(|t| {
                 let mut view = t.view.clone();
                 let key = apptools::key(view.session.as_deref());
+                view.usage = Some(tally::shown(
+                    &t.memory.usage.get(&key).cloned().unwrap_or_default(),
+                    &t.view.messages,
+                    next_overhead(&t.memory, &key, app_tools),
+                ));
                 view.status = t.statuses.get(&key).filter(|s| s.busy && ops::now_ms() - s.at_ms < STATUS_MS).cloned();
                 let mine: Vec<&Activity> = t.log.iter().filter(|a| a.session == view.session).collect();
                 view.activity = mine[mine.len().saturating_sub(SHOWN_ACTIVITY)..].iter().map(|a| (*a).clone()).collect();
@@ -400,6 +411,26 @@ impl Account {
         }
         effect
     }
+}
+
+/// The intro and footer the next message of this chat will carry, as
+/// `send_with` decides it. The intro is also re-sent when tools or skills
+/// change; that is not foreseen here.
+fn next_overhead(memory: &Memory, key: &str, app_tools: bool) -> usize {
+    let work = apptools::work_mode(memory, key);
+    let footer_due = memory.footered.get(key).map(String::as_str) != Some(if work { "work" } else { "chat" });
+    let mut chars = 0;
+    if work && app_tools {
+        if !memory.introduced.contains_key(key) {
+            chars += apptools::introduction(&[], &[]).chars().count();
+        }
+        if footer_due {
+            chars += apptools::work_footer().chars().count();
+        }
+    } else if !work && footer_due {
+        chars += apptools::chat_footer().chars().count();
+    }
+    chars
 }
 
 /// Something shown beside the messages changed.
@@ -524,6 +555,11 @@ async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
             }
             let before = t.view.clone();
             let fresh = absorb(t, messages, newest, Instant::now());
+            let key = apptools::key(session.as_deref());
+            let tally = t.memory.usage.entry(key).or_default();
+            let counted = tally.clone();
+            tally.replies(&t.view.messages);
+            t.memory_dirty |= *tally != counted;
             if let Some(name) = name {
                 t.view.name = Some(name);
                 t.view.avatar = avatar_revision(&account.id);
@@ -532,6 +568,9 @@ async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
             if before == t.view { Vec::new() } else { fresh_or_marker(fresh) }
         })
         .unwrap_or_default();
+    if account.change(|t| std::mem::take(&mut t.memory_dirty)) == Some(true) {
+        account.persist();
+    }
     announce(app, account, &fresh);
     if fresh.iter().any(|m| m.role == "user" && m.tool_result.is_none()) {
         account.change(|t| t.rounds = 0);
@@ -688,15 +727,17 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
         results.push((title, outcome.ok, outcome.text));
     }
     if !results.is_empty() && !stopped(&account) {
+        let answer = apptools::answer(&results);
         let sent = async {
             let gateway = account.gateway(&app).await?;
-            let items = ops::items(&gateway, &apptools::answer(&results), &images).await?;
+            let items = ops::items(&gateway, &answer, &images).await?;
             ops::send(&gateway, &saved(&account.id).node_id, session.as_deref(), items, None).await
         }
         .await;
         match sent {
             Ok(baseline) => {
                 account.change(|t| {
+                    t.memory.usage.entry(apptools::key(session.as_deref())).or_default().tool_round(answer.chars().count());
                     if t.view.session == session {
                         t.baseline = Some(baseline);
                         t.sent = Some(Instant::now());
@@ -960,6 +1001,7 @@ async fn send_with(
     let key = apptools::key(session.as_deref());
     let work = account.change(|t| apptools::work_mode(&t.memory, &key)).unwrap_or(false);
     let mut introduced = None;
+    let mut overhead = 0;
     // Footer only when the mode switches (or first message): repeating it
     // on every message grew history by ~300 chars a turn for no new info.
     let mode_name = if work { "work" } else { "chat" };
@@ -972,18 +1014,24 @@ async fn send_with(
         let note = apptools::introduction(&apptools::tools(app, id), &skills);
         let mark = apptools::fingerprint(&note);
         if account.change(|t| t.memory.introduced.get(&key) != Some(&mark)) == Some(true) {
+            overhead += note.chars().count();
             add(&mut full, &note);
             introduced = Some(mark);
         }
         if footer_due {
-            add(&mut full, &apptools::work_footer());
+            let footer = apptools::work_footer();
+            overhead += footer.chars().count();
+            add(&mut full, &footer);
         }
     } else if !work && footer_due {
-        add(&mut full, &apptools::chat_footer());
+        let footer = apptools::chat_footer();
+        overhead += footer.chars().count();
+        add(&mut full, &footer);
     }
     let items = ops::items(&gateway, &full, uploads).await?;
     let baseline = ops::send(&gateway, &saved(id).node_id, session.as_deref(), items, in_reply_to).await?;
     account.change(|t| {
+        t.memory.usage.entry(key.clone()).or_default().sent(full.chars().count(), overhead, ops::now_ms());
         if let Some(mark) = introduced {
             t.memory.introduced.insert(key.clone(), mark);
         }
@@ -1089,6 +1137,16 @@ pub(crate) fn chat_work_mode(
     if saved != Some(true) {
         return Err("The active chat changed. Switch mode in the current chat.".into());
     }
+    account.persist();
+    account.publish(&app);
+    Ok(())
+}
+
+/// Zero this chat's usage meter. Replies already counted stay counted.
+#[tauri::command]
+pub(crate) fn chat_usage_reset(app: AppHandle, webview: tauri::Webview, session: Option<String>) -> std::result::Result<(), String> {
+    let account = account(&app, &own(&webview)?).map_err(text)?;
+    account.change(|t| t.memory.usage.entry(apptools::key(session.as_deref())).or_default().reset(ops::now_ms()));
     account.persist();
     account.publish(&app);
     Ok(())
