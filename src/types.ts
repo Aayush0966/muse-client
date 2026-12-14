@@ -71,6 +71,7 @@ export type Settings = {
   keep_running: boolean;
   app_tools: boolean;
   ssh_access: boolean;
+  allowed_folders: string[];
 };
 export type View = "skills" | "shared" | "usage" | "settings" | "debug";
 // Mirrors State in src-tauri/src/update.rs.

@@ -97,11 +97,13 @@ pub(crate) struct Settings {
     /// Off by default, and only ever for accounts whose open chat is in
     /// Work mode.
     pub(crate) ssh_access: bool,
+    /// Folders Muse's computer tools may use (computer.rs). None by default.
+    pub(crate) allowed_folders: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { notify_approvals: true, notify_finished: true, keep_running: false, app_tools: true, ssh_access: false }
+        Settings { notify_approvals: true, notify_finished: true, keep_running: false, app_tools: true, ssh_access: false, allowed_folders: Vec::new() }
     }
 }
 
@@ -237,7 +239,17 @@ pub(crate) fn get_settings(app: AppHandle) -> Settings {
 }
 
 #[tauri::command]
-pub(crate) fn set_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+pub(crate) fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
+    // A folder added now must be a real folder; saved ones stay as they are.
+    let saved = self::settings(&app).allowed_folders;
+    let mut folders: Vec<String> = Vec::new();
+    for folder in &settings.allowed_folders {
+        let folder = if saved.contains(folder) { folder.clone() } else { crate::computer::check_folder(folder)? };
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    settings.allowed_folders = folders;
     with(&app, |s| s.settings = settings)?;
     persist(&app);
     crate::gateway::service::context_changed(&app);
@@ -966,7 +978,7 @@ pub(crate) fn check_params(plugin: &Plugin, params: &serde_json::Map<String, Val
     Ok(())
 }
 
-fn expand_home(value: &str) -> String {
+pub(crate) fn expand_home(value: &str) -> String {
     match (value.strip_prefix("~"), std::env::var("HOME")) {
         (Some(rest), Ok(home)) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
         _ => value.to_string(),

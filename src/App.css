@@ -224,9 +224,9 @@ select.field {
 .debug-report { margin: 0; padding: 14px 16px; border-radius: var(--r-l); background: var(--panel); box-shadow: inset 0 0 0 1px var(--line); color: var(--soft); font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .debug-note { color: var(--good); font-size: 13px; }
 .build-line { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 11px/1.6 var(--mono); color: var(--faint); }
-.task-who { display: inline-flex; align-items: center; gap: 10px; }
-.new-task { display: flex; gap: 8px; }
-.new-task .field { flex: 1; }
+.folder-add { display: flex; gap: 8px; }
+.folder-add .field { flex: 1; }
+.folder-path { font: 12.5px/1.5 var(--mono); overflow-wrap: anywhere; }
 
 /* One card per account: who it is, then how its chat is shown. */
 .account { display: flex; flex-direction: column; background: var(--panel); border-radius: var(--r-l); box-shadow: inset 0 0 0 1px var(--line); overflow: hidden; }

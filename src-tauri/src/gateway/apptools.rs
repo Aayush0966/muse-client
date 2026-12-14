@@ -178,6 +178,10 @@ pub fn skill_file(tools: &[Tool], skills: &[(String, String, String)]) -> String
             if tool.asks { " The user is asked first." } else { "" },
         ));
     }
+    out.push_str("\n## Computer tools (Work mode)\n\nFiles and commands on the user's computer, inside folders they allowed. Names only here: send {\"tool\": \"computer_help\"} for arguments and the allowed folders before first use.\n\n");
+    for (name, about) in crate::computer::TOOLS {
+        out.push_str(&format!("- `{name}`: {about}\n"));
+    }
     out.push_str("\n## Skills the user added\n\nUse one whenever it fits the task, without being asked. Read its SKILL.md first.\n\n");
     if skills.is_empty() {
         out.push_str("None yet.\n");
@@ -291,12 +295,22 @@ pub fn describe(app: Option<&AppHandle>, request: &Value) -> (String, String) {
         "note_set" => "Save a note",
         "handoff" => "Hand off to the other Muse",
         "accounts" => "List accounts",
+        "computer_help" => "Computer tools help",
+        "read_file" => "Read file",
+        "list_dir" => "List folder",
+        "write_file" => "Write file",
+        "edit_file" => "Edit file",
+        "run_command" => "Run command",
+        "git_status" => "Git status",
+        "git_diff" => "Git diff",
         _ => "",
     };
     if !title.is_empty() {
-        let detail = ["url", "message", "text", "selector", "key", "direction"]
+        let argv = request["argv"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "));
+        let detail = ["url", "message", "text", "selector", "key", "direction", "path", "repo", "command"]
             .iter()
             .map(|k| text(k))
+            .chain(argv)
             .find(|v| !v.is_empty())
             .unwrap_or_default();
         return (title.into(), super::progress::short(&detail));
@@ -327,8 +341,9 @@ fn clip(text: &str, most: usize) -> String {
 }
 
 /// Do one request for `account`. Blocks (a question may wait for the user):
-/// never call it on an async worker or the main thread.
-pub fn run(app: &AppHandle, account: &str, request: &Value, mode: crate::approvals::ApprovalMode) -> Outcome {
+/// never call it on an async worker or the main thread. `work`: the chat is
+/// in Work mode (computer tools need it).
+pub fn run(app: &AppHandle, account: &str, request: &Value, mode: crate::approvals::ApprovalMode, work: bool) -> Outcome {
     let fail = |text: String| Outcome { ok: false, text, image: None };
     if let Some(error) = request["error"].as_str() {
         return fail(error.to_string());
@@ -341,6 +356,12 @@ pub fn run(app: &AppHandle, account: &str, request: &Value, mode: crate::approva
     }
     if crate::tabs::may_open(app).is_err() {
         return fail("the user has paused Muse in the app".into());
+    }
+    if crate::computer::is_tool(name) {
+        return match crate::computer::run(app, account, request, work) {
+            Ok(text) => Outcome { ok: true, text: clip(&text, MOST_RESULT), image: None },
+            Err(error) => fail(error),
+        };
     }
     let mut args = request.clone();
     if let Some(args) = args.as_object_mut() {
@@ -407,6 +428,7 @@ mod tests {
         assert!(intro.contains("Work start") && intro.contains("SKILL.md") && intro.len() < 400, "intro must stay a pointer, got {} chars", intro.len());
         let file = skill_file(&[tool], &[("muse-client-x".into(), "X".into(), "does x".into())]);
         assert!(file.starts_with("---\nname: muse-client-app") && file.contains("muse-client-x/SKILL.md") && file.contains("git-status"));
+        assert!(file.contains("`run_command`") && file.contains("computer_help") && !file.contains("argv"), "computer tools: names in the file, schema on demand");
         assert!(answer(&[("Open site".into(), true, "ok".into())]).starts_with(chat::RESULT_MARK));
     }
 }

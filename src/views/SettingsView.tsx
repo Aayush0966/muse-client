@@ -94,6 +94,73 @@ function Updates() {
   );
 }
 
+/** Folders Muse's computer tools may use. The Rust side checks each new one
+ * is a real folder (not /) and stores its full path. */
+function ComputerAccess({ folders, save }: { folders: string[]; save: (folders: string[]) => Promise<void> }) {
+  const [path, setPath] = useState("");
+  const [error, setError] = useState("");
+  const apply = (next: string[]) =>
+    save(next).then(
+      () => setError(""),
+      (e) => setError(String(e)),
+    );
+  return (
+    <section className="group">
+      <h2>Computer access</h2>
+      <div className="list">
+        <article className="item">
+          <div className="item-text">
+            <strong>Folders Muse may use</strong>
+            <span>
+              In Work chats only. Muse reads files and runs read-only commands (ls, cat, grep, git status and diff…) in these
+              folders without asking. Writing, editing and any other command ask you first, showing exactly what will run;
+              destructive ones (rm, mv, chmod, kill, git push…) are marked. sudo never runs. Keys, .env and credential files
+              stay off limits. Every action is listed under Debug.
+            </span>
+            {error && <em className="error">{error}</em>}
+          </div>
+        </article>
+        {folders.length === 0 && (
+          <article className="item">
+            <div className="item-text">
+              <span>None yet, so Muse cannot touch files or run commands here.</span>
+            </div>
+          </article>
+        )}
+        {folders.map((folder) => (
+          <article className="item" key={folder}>
+            <div className="item-text">
+              <span className="folder-path">{folder}</span>
+            </div>
+            <button className="button small" onClick={() => void apply(folders.filter((f) => f !== folder))}>
+              Remove
+            </button>
+          </article>
+        ))}
+        <form
+          className="item folder-add"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!path.trim()) return;
+            void apply([...folders, path.trim()]).then(() => setPath(""));
+          }}
+        >
+          <input
+            className="field"
+            value={path}
+            onChange={(event) => setPath(event.target.value)}
+            placeholder="~/work/project"
+            aria-label="Folder to allow"
+          />
+          <button className="button small" type="submit" disabled={!path.trim()}>
+            Allow folder
+          </button>
+        </form>
+      </div>
+    </section>
+  );
+}
+
 export function SettingsView({
   accounts,
   museNameOf,
@@ -110,8 +177,9 @@ export function SettingsView({
   const [settings, refresh] = useCommand<Settings>("get_settings", {}, "settings://changed");
   const [bridge] = useCommand<string>("bridge_status");
   const [reset, setReset] = useState("");
-  const change = (patch: Partial<Settings>) =>
-    settings && void invoke("set_settings", { settings: { ...settings, ...patch } }).then(refresh).catch(console.error);
+  const save = (patch: Partial<Settings>) =>
+    settings ? invoke("set_settings", { settings: { ...settings, ...patch } }).then(refresh) : Promise.resolve();
+  const change = (patch: Partial<Settings>) => void save(patch).catch(console.error);
 
   return (
     <Page title="Settings" intro="Your accounts, and how Muse reaches you.">
@@ -182,6 +250,7 @@ export function SettingsView({
           </div>
         </section>
       )}
+      {settings && <ComputerAccess folders={settings.allowed_folders} save={(allowed_folders) => save({ allowed_folders })} />}
       <TabSharing />
       <section className="group">
         <h2>Shortcuts</h2>
