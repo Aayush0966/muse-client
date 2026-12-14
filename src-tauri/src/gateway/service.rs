@@ -73,6 +73,8 @@ pub(crate) struct View {
     local: Vec<crate::approvals::Request>,
     /// How much text this chat moved, estimated.
     usage: Option<tally::Shown>,
+    /// SSH access is on and this chat is in Work mode.
+    ssh: bool,
 }
 
 #[derive(Default)]
@@ -335,7 +337,8 @@ impl Account {
 
     /// The view with the live extras.
     fn snapshot(&self, app: &AppHandle) -> View {
-        let app_tools = crate::agents::settings(app).app_tools;
+        let settings = crate::agents::settings(app);
+        let app_tools = settings.app_tools;
         let mut view = self
             .change(|t| {
                 let mut view = t.view.clone();
@@ -352,6 +355,7 @@ impl Account {
             })
             .unwrap_or_default();
         view.local = crate::approvals::local_for(app, &self.id);
+        view.ssh = settings.ssh_access && view.work_mode;
         view
     }
 
@@ -440,6 +444,43 @@ pub(crate) fn publish_all(app: &AppHandle) {
     for account in accounts {
         account.publish(app);
     }
+}
+
+/// Is this account's open chat in Work mode? An account not loaded yet
+/// opens on its main chat.
+pub(crate) fn work_mode_now(app: &AppHandle, id: &str) -> bool {
+    match existing(app, id) {
+        Some(account) => account.change(|t| t.view.work_mode).unwrap_or(false),
+        None => apptools::work_mode(&kept(id, "app.json"), "main"),
+    }
+}
+
+fn ssh_text(on: bool, work: bool) -> &'static str {
+    match (on, work) {
+        (false, _) => "SSH access is off: agents reaching this computer over SSH are refused. /ssh on turns it on (Work chats only).",
+        (true, true) => "SSH access is on for this Work chat: agents with the bridge token can drive this app over SSH. /ssh off turns it off.",
+        (true, false) => "SSH access is on in Settings, but this chat is in Chat mode, so it is off here. Switch to Work to use it.",
+    }
+}
+
+/// /ssh, /ssh on and /ssh off from the message box. Turning it on needs a
+/// Work chat; turning it off always works.
+#[tauri::command]
+pub(crate) fn chat_ssh(app: AppHandle, webview: tauri::Webview, on: Option<bool>) -> std::result::Result<String, String> {
+    let account = account(&app, &own(&webview)?).map_err(text)?;
+    let work = account.change(|t| t.view.work_mode).unwrap_or(false);
+    let mut settings = crate::agents::settings(&app);
+    match on {
+        Some(true) if !work => {
+            return Err("SSH access works in Work mode only. Switch this chat to Work, then type /ssh on.".into());
+        }
+        Some(on) if on != settings.ssh_access => {
+            settings.ssh_access = on;
+            crate::agents::set_settings(app.clone(), settings.clone())?;
+        }
+        _ => {}
+    }
+    Ok(ssh_text(settings.ssh_access, work).into())
 }
 
 /// Each loaded account's chat state for the Debugger (debug.rs). No

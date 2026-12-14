@@ -93,11 +93,15 @@ pub(crate) struct Settings {
     pub(crate) keep_running: bool,
     /// Muse may ask this app to open sites and run tools from the chat.
     pub(crate) app_tools: bool,
+    /// Agents may drive the app over SSH through the bridge (bridge.rs).
+    /// Off by default, and only ever for accounts whose open chat is in
+    /// Work mode.
+    pub(crate) ssh_access: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { notify_approvals: true, notify_finished: true, keep_running: false, app_tools: true }
+        Settings { notify_approvals: true, notify_finished: true, keep_running: false, app_tools: true, ssh_access: false }
     }
 }
 
@@ -237,6 +241,9 @@ pub(crate) fn set_settings(app: AppHandle, settings: Settings) -> Result<(), Str
     with(&app, |s| s.settings = settings)?;
     persist(&app);
     crate::gateway::service::context_changed(&app);
+    crate::gateway::service::publish_all(&app);
+    use tauri::Emitter;
+    let _ = app.emit("settings://changed", ());
     Ok(())
 }
 

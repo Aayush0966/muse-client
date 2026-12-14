@@ -383,6 +383,8 @@ fn serve(app: &AppHandle, mut stream: TcpStream, token: &str, port: u16) -> std:
                 .is_some_and(|value| token_matches(value, token))
             {
                 fail(403, "bridge authentication required".into())
+            } else if let Some(msg) = ssh_refusal(app, None) {
+                fail(403, msg)
             } else if req.method == "GET" && req.path == "/events" {
                 return stream_events(app, stream);
             } else if req.method != "POST" {
@@ -396,6 +398,7 @@ fn serve(app: &AppHandle, mut stream: TcpStream, token: &str, port: u16) -> std:
                 match args {
                     Err(msg) => fail(400, msg),
                     Ok(args) if !args.is_object() => fail(400, "body must be a JSON object".into()),
+                    Ok(args) if let Some(msg) = ssh_refusal(app, Some(&args)) => fail(403, msg),
                     Ok(args) => match dispatch(app, req.path.trim_start_matches('/'), &args, ApprovalMode::Ask) {
                         Ok(result) => (200, json!({"ok": true, "result": result})),
                         Err(Error::NotFound(m)) => fail(404, m),
@@ -413,6 +416,32 @@ fn serve(app: &AppHandle, mut stream: TcpStream, token: &str, port: u16) -> std:
         crate::debug::action(&format!("bridge {path}"));
     }
     respond(&mut stream, code, &body)
+}
+
+pub(crate) const SSH_OFF: &str = "SSH access is off in the Muse app. The user can turn it on in Settings (SSH access) or by typing /ssh on in a Work chat.";
+
+/// Why the bridge refuses SSH-driven requests, if it does. SSH access is the
+/// user's switch (off by default) and works only for an account whose open
+/// chat is in Work mode: the account named by account_id or tab_id, else the
+/// active one.
+fn ssh_refusal(app: &AppHandle, args: Option<&Value>) -> Option<String> {
+    if !super::agents::settings(app).ssh_access {
+        return Some(SSH_OFF.into());
+    }
+    let args = args?;
+    let account = opt_str(args, "account_id")
+        .map(super::sanitize_id)
+        .or_else(|| {
+            let tab = super::sanitize_id(opt_str(args, "tab_id")?);
+            if super::pages::is_page_id(&tab) { super::pages::account_of(app, &tab) } else { Some(tab) }
+        })
+        .or_else(|| active_id(app))?;
+    (!super::gateway::service::work_mode_now(app, &account)).then(|| {
+        format!(
+            "SSH access works in Work mode only: the open chat of {} is in Chat mode. The user can switch it to Work in the app.",
+            super::account_label(app, &account)
+        )
+    })
 }
 
 // ------------------------------------------------------------ actions ----
