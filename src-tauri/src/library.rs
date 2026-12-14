@@ -37,6 +37,7 @@ pub(crate) const SKILLS: &[(&str, &str)] = &[
     ("ask-first.md", include_str!("../library/skills/ask-first.md")),
     ("code-helper.md", include_str!("../library/skills/code-helper.md")),
     ("compare-options.md", include_str!("../library/skills/compare-options.md")),
+    ("deep-research.md", include_str!("../library/skills/deep-research.md")),
     ("fill-forms.md", include_str!("../library/skills/fill-forms.md")),
     ("muse-client.md", include_str!("../library/skills/muse-client.md")),
     ("pair-work.md", include_str!("../library/skills/pair-work.md")),
