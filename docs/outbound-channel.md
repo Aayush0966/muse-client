@@ -117,8 +117,11 @@ finds the relay URL cannot claim a slot.
 
 1. In Settings, under Relay, the user enters the relay URL and clicks
    **Pair** on an account. The app makes the slot id and both secrets, saves
-   them, and shows an enrollment command holding **hashes only**:
-   `curl -X PUT <relay>/v1/admin/slots/<slot> -H "Authorization: Bearer $ADMIN_SECRET" -d '{"app_hash":"…","caller_hash":"…"}'`
+   them, and shows an enrollment command holding **hashes only**: a
+   `PUT <relay>/v1/admin/slots/<slot>` with `{"app_hash","caller_hash"}`,
+   wrapped in `sh -c` so that it asks for `ADMIN_SECRET` at a hidden prompt
+   and passes it to curl through stdin (`curl -H @-`), never on a command
+   line ([relay-deploy.md](relay-deploy.md#35-enroll-the-slot-stop-s3)).
 2. The user runs it in their own shell. The app never sees `ADMIN_SECRET`.
    The relay refuses to overwrite an existing slot unless the body says
    `"replace": true`.

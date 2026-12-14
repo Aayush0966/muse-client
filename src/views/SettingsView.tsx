@@ -194,7 +194,7 @@ function RelayAccount({ account, url }: { account: Account; url: string }) {
         <span>{detail}</span>
         {view.paired && !connected && (
           <>
-            <span>Enroll this slot once, from your own shell, with your ADMIN_SECRET set (the command holds hashes only):</span>
+            <span>Enroll this slot once: paste this in your own terminal. It asks for your ADMIN_SECRET at a hidden prompt and holds only hashes itself.</span>
             <code className="enroll">{view.enroll}</code>
           </>
         )}

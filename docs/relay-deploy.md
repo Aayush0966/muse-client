@@ -147,24 +147,31 @@ stays off.
 
 ### 3.5 Enroll the slot (stop S3)
 
-Run the enroll in this form, which passes the admin secret through stdin:
+In Settings → Relay, click **Copy command** and paste it into your terminal.
+It works the same in fish, bash and zsh. Its shape:
 
-```fish
-read -s -P 'ADMIN_SECRET: ' ADMIN_SECRET
-printf 'Authorization: Bearer %s\n' "$ADMIN_SECRET" | curl -sS -X PUT -H @- \
-  -H 'Content-Type: application/json' \
-  -d '{"app_hash":"<app-hash>","caller_hash":"<caller-hash>"}' \
-  <relay-url>/v1/admin/slots/<slot>
-set -e ADMIN_SECRET
+```sh
+sh -c 'trap "stty echo" EXIT; trap "exit 130" INT TERM; printf "ADMIN_SECRET: " >&2; stty -echo 2>/dev/null; IFS= read -r s; stty echo 2>/dev/null; printf "\n" >&2; printf "Authorization: Bearer %s\n" "$s" | curl -sS -X PUT -H @- -H "Content-Type: application/json" -d "{\"app_hash\":\"<app-hash>\",\"caller_hash\":\"<caller-hash>\"}" -w "\nHTTP %{http_code}\n" <relay-url>/v1/admin/slots/<slot>'
 ```
 
-Expect `{"enrolled":true}` with HTTP 200. A 409 means the slot already exists. Re-enroll with `"replace": true` only if
-you mean to cut off whatever app holds it now.
+It asks `ADMIN_SECRET:` at a hidden prompt. Paste the secret from the
+password manager there. How the secret travels:
 
-The **Copy command** button in Settings gives the same request with
-`-H "Authorization: Bearer $ADMIN_SECRET"`. That works too, but the shell
-expands the secret into curl's arguments, where anyone on this laptop can see
-it in `ps` while curl runs. Prefer the form above.
+- `read` holds it in a variable of that one `sh`. The variable is not
+  exported, and it is gone when the command ends.
+- `printf` is a shell builtin, so the secret is in no process's arguments.
+- `curl -H @-` reads the Authorization header from stdin, not from its
+  command line.
+
+So the secret never reaches `ps`, the shell history (which keeps only the
+command, with hashes), a file or a chat. Settings only allows URLs made of
+letters, digits and `. : / _ -`, so the URL cannot break the command's
+quoting.
+
+Expect `{"enrolled":true}` and `HTTP 200`. A 409 means the slot already
+exists. Re-enroll with `"replace": true` only if you mean to cut off whatever
+app holds it now. Do that by hand, with the same stdin form as section 5.3,
+step 2.
 
 ### 3.6 Switch the relay on (stop S4)
 
