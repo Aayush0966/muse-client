@@ -1,6 +1,6 @@
 # Outbound tool channel (design)
 
-Status: T2 chosen (2026-12-15). Code follows this note slice by slice.
+Status: T2 chosen (2026-12-15). Relay, app client, pairing UI and all 17 methods are built and tested locally (slices 1 to 3); deploy and the live test are still to come.
 
 ## Goal
 
