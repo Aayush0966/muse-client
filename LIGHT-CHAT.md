@@ -74,11 +74,12 @@ runs it, shows it as a step, and sends the result back as a message. Limits:
   `edit_file`, `run_command`, `git_status`, `git_diff`. They work only inside
   the folders listed in **Settings → Computer access** (none by default).
   Reads and read-only commands (ls, cat, grep, rg, find, git status/diff/log…)
-  run at once; writes, edits and any other command ask you with the exact
-  path or command; destructive ones (rm, mv, cp, chmod, kill, git
-  push/reset/clean…) are marked and always ask, whatever the chat's approval
-  preset; sudo never runs. There is no shell (no pipes or redirects). Keys,
-  `.env` and credential files and this app's own data are refused, and
+  (and `ls -R`) run at once; writes, edits and any other command ask you
+  with the exact path or command, unless the chat is set to **Approve all in
+  chat**; destructive ones (rm, mv, cp, chmod, kill, git push/reset/clean…)
+  are marked and always ask, whatever the preset; sudo never runs. There is no shell (no pipes or redirects). Keys,
+  `.env` (and `.env.local`; templates like `.env.example` are fine) and
+  credential files and this app's own data are refused, and
   commands run without secret-looking environment variables. The skill file
   lists only the names; Muse asks `computer_help` for the arguments. Results
   are about 3500 characters at most, with an offset for the next part. Every
