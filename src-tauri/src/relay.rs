@@ -281,7 +281,12 @@ fn check_url(url: &str) -> Result<String, String> {
     if !fine {
         return Err("the relay URL must be https:// (or http://127.0.0.1 for a local test), with no user, query or #".into());
     }
-    Ok(parsed.as_str().trim_end_matches('/').to_string())
+    let url = parsed.as_str().trim_end_matches('/').to_string();
+    // It goes inside the enroll command's quotes: shell-safe characters only.
+    if !url.chars().all(|c| c.is_ascii_alphanumeric() || ".:/_-".contains(c)) {
+        return Err("the relay URL may hold only letters, digits and . : / _ -".into());
+    }
+    Ok(url)
 }
 
 fn socket_url(base: &str) -> String {
@@ -289,15 +294,24 @@ fn socket_url(base: &str) -> String {
     format!("{}/v1/app", rest.unwrap_or_default())
 }
 
-/// The command the user runs once, with their own ADMIN_SECRET, to enroll
-/// the slot. Hashes only.
+/// The command the user runs once to enroll the slot. It holds hashes only
+/// and asks for ADMIN_SECRET at a hidden prompt; printf is a shell builtin
+/// and curl reads the header from stdin, so the secret is never in any
+/// process's arguments, the shell history or a file. Runs the same pasted
+/// into fish, bash or zsh: the outer shell sees one single-quoted string.
 fn enroll_command(pairing: &Pairing) -> String {
     format!(
-        "curl -X PUT {}/v1/admin/slots/{} -H \"Authorization: Bearer $ADMIN_SECRET\" -d '{{\"app_hash\":\"{}\",\"caller_hash\":\"{}\"}}'",
-        pairing.url,
-        pairing.slot,
-        hash(&pairing.app_secret),
-        hash(&pairing.caller_secret),
+        concat!(
+            "sh -c 'trap \"stty echo\" EXIT; trap \"exit 130\" INT TERM; ",
+            "printf \"ADMIN_SECRET: \" >&2; stty -echo 2>/dev/null; IFS= read -r s; stty echo 2>/dev/null; printf \"\\n\" >&2; ",
+            "printf \"Authorization: Bearer %s\\n\" \"$s\" | curl -sS -X PUT -H @- -H \"Content-Type: application/json\" ",
+            "-d \"{{\\\"app_hash\\\":\\\"{app}\\\",\\\"caller_hash\\\":\\\"{caller}\\\"}}\" ",
+            "-w \"\\nHTTP %{{http_code}}\\n\" {url}/v1/admin/slots/{slot}'"
+        ),
+        app = hash(&pairing.app_secret),
+        caller = hash(&pairing.caller_secret),
+        url = pairing.url,
+        slot = pairing.slot,
     )
 }
 
@@ -917,7 +931,11 @@ mod tests {
         assert_eq!(socket_url("http://127.0.0.1:8787"), "ws://127.0.0.1:8787/v1/app");
         let pairing = Pairing { url: "https://r.example".into(), slot: "0123456789abcdef".into(), app_secret: "a".repeat(64), caller_secret: "c".repeat(64), enabled: false };
         let enroll = enroll_command(&pairing);
-        assert!(enroll.contains(&hash(&pairing.app_secret)) && enroll.contains(&hash(&pairing.caller_secret)) && enroll.contains("$ADMIN_SECRET"));
+        assert!(enroll.contains(&hash(&pairing.app_secret)) && enroll.contains(&hash(&pairing.caller_secret)));
+        assert!(enroll.contains("| curl -sS -X PUT -H @-"), "curl reads the admin header from stdin");
+        assert!(!enroll.contains("ADMIN_SECRET\"") && !enroll.contains("$ADMIN_SECRET") && !enroll.contains("Bearer $"), "no secret variable on curl's command line");
+        assert_eq!(enroll.matches('\'').count(), 2, "one single-quoted script, so fish and bash pass it to sh unchanged");
+        assert!(check_url("https://relay.example.com/a'b").is_err() && check_url("https://relay.example.com/$x").is_err());
         assert!(!enroll.contains(&pairing.app_secret) && !enroll.contains(&pairing.caller_secret), "the enroll command holds hashes only");
         assert_eq!(headers_text(&pairing), format!("Authorization: Bearer {}\nX-Muse-Slot: 0123456789abcdef\n", "c".repeat(64)));
     }
@@ -940,14 +958,20 @@ mod tests {
         let admin = std::env::var("RELAY_E2E_ADMIN").expect("set RELAY_E2E_ADMIN");
         let pairing = Pairing { url: check_url(&url).unwrap(), slot: random_hex(8), app_secret: random_hex(32), caller_secret: random_hex(32), enabled: true };
         let client = wreq::Client::builder().build().unwrap();
-        let enroll = client
-            .put(format!("{}/v1/admin/slots/{}", pairing.url, pairing.slot))
-            .header("Authorization", format!("Bearer {admin}"))
-            .body(json!({"app_hash": hash(&pairing.app_secret), "caller_hash": hash(&pairing.caller_secret)}).to_string())
-            .send()
-            .await
+        // Enroll with the exact command Settings copies, run by the user's
+        // shell (RELAY_E2E_SHELL, default sh), the secret typed on stdin.
+        let shell = std::env::var("RELAY_E2E_SHELL").unwrap_or_else(|_| "sh".into());
+        let mut run = std::process::Command::new(&shell)
+            .arg("-c")
+            .arg(enroll_command(&pairing))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .unwrap();
-        assert_eq!(enroll.status().as_u16(), 200, "enroll");
+        std::io::Write::write_all(run.stdin.as_mut().unwrap(), format!("{admin}\n").as_bytes()).unwrap();
+        let out = String::from_utf8(run.wait_with_output().unwrap().stdout).unwrap();
+        assert!(out.contains("\"enrolled\":true") && out.contains("HTTP 200"), "enroll through {shell}: {out}");
         let wrong = Pairing { app_secret: pairing.caller_secret.clone(), ..pairing.clone() };
         assert!(dial(&client, &wrong, "e2e").await.unwrap_err().contains("refused the app secret"), "the caller secret cannot open the app socket");
         let mut socket = dial(&client, &pairing, "e2e").await.unwrap();
