@@ -601,13 +601,18 @@ async fn set_visible_accounts(app: tauri::AppHandle, ids: Vec<String>) -> Result
         .map(|id| sanitize_id(&id))
         .filter(|id| known.contains(id))
         .collect();
-    {
+    let switched = {
         let state = app.state::<AppState>();
         let mut visible = state
             .visible_ids
             .lock()
             .map_err(|e| e.to_string())?;
+        let switched = *visible != ids;
         *visible = ids.clone();
+        switched
+    };
+    if switched {
+        tabs::clear_idle_presence(&app);
     }
     if let Some(first) = ids.first() {
         let state = app.state::<AppState>();
@@ -912,7 +917,10 @@ pub fn run() {
                     | tauri::WindowEvent::ScaleFactorChanged { .. } => {
                         let _ = layout_visible(&handle);
                     }
-                    tauri::WindowEvent::Focused(true) => tabs::seen_on_screen(&handle),
+                    tauri::WindowEvent::Focused(true) => {
+                        tabs::clear_idle_presence(&handle);
+                        tabs::seen_on_screen(&handle);
+                    }
                     // A sign-in window left open must not keep the app running.
                     tauri::WindowEvent::Destroyed => gateway::signin::close(&handle, None),
                     tauri::WindowEvent::CloseRequested { api, .. }
