@@ -15,6 +15,7 @@
     "allow-chat-decide",
     "allow-chat-approval-mode",
     "allow-chat-work-mode",
+    "allow-chat-usage-reset",
     "allow-chat-file",
     "allow-chat-save",
     "allow-chat-open",

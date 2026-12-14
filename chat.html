@@ -109,6 +109,16 @@
                 </button>
               </div>
             </div>
+            <div id="usage" class="picker" hidden>
+              <button id="usage-button" class="picker-button" type="button" aria-haspopup="true" aria-expanded="false" title="Text this chat moved. Estimated: chars ÷ 4, no real token counts.">
+                <span id="usage-label"></span>
+              </button>
+              <div id="usage-menu" class="picker-menu" role="dialog" aria-label="Usage of this chat" hidden>
+                <dl id="usage-list"></dl>
+                <p class="usage-note">Estimates: chars ÷ 4. Muse reports no token counts.</p>
+                <button id="usage-reset" type="button"><b>Reset this chat's meter</b></button>
+              </div>
+            </div>
             <span class="hint">Enter to send · Shift+Enter for a new line</span>
             <button id="mic" class="icon" type="button" aria-label="Dictate a message" title="Dictate (Escape cancels)" aria-pressed="false">
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" /></svg>
