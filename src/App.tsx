@@ -29,7 +29,6 @@ import type { Account, AgentConfig, Approvals, AttachedFile, TabStatus, View } f
 import { SettingsView } from "./views/SettingsView";
 import { SharedView } from "./views/SharedView";
 import { SkillsView } from "./views/SkillsView";
-import { TasksView } from "./views/TasksView";
 import { UsageView } from "./views/UsageView";
 
 type ShellState = { accounts: Account[]; activeId: string };
@@ -261,7 +260,7 @@ export default function App() {
       hint: "Action",
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
-    ...(["skills", "tasks", "shared", "usage", "settings"] as View[]).map((v) => ({
+    ...(["skills", "shared", "usage", "settings"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
@@ -292,9 +291,6 @@ export default function App() {
 
       <main className="content">
         {view === "skills" && <SkillsView accounts={accounts} activeId={activeId} museNameOf={museNameOf} />}
-        {view === "tasks" && (
-          <TasksView accounts={accounts} activeId={activeId} museNameOf={museNameOf} onWritten={backToChat} />
-        )}
         {view === "shared" && (
           <SharedView
             accounts={accounts}

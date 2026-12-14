@@ -186,25 +186,6 @@ export async function view(file: MuseFile, problem: (e: unknown) => void) {
   }
 }
 
-/** A reply, read big in the scrolling sidebar instead of the chat column. */
-export function viewText(title: string, text: string) {
-  before = $("viewer").hidden ? document.activeElement : before;
-  pdf?.close();
-  pdf = null;
-  pdfTools(false);
-  showing = null;
-  $("view-name").textContent = title;
-  ($("view-save") as HTMLButtonElement).hidden = true;
-  ($("view-open") as HTMLButtonElement).hidden = true;
-  const body = el("div", "body");
-  body.append(markdown(text, (link) => void invoke("chat_open", { url: link }).catch(() => {})));
-  $("view-body").className = "markdown";
-  $("view-body").replaceChildren(body);
-  $("view-body").scrollTop = 0;
-  $("viewer").hidden = false;
-  $("view-body").focus();
-}
-
 $("view-close").addEventListener("click", closeViewer);
 $("view-in").addEventListener("click", () => pdf?.zoom(1.2));
 $("view-out").addEventListener("click", () => pdf?.zoom(1 / 1.2));

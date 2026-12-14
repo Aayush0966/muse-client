@@ -66,7 +66,7 @@ export type Approval = {
 };
 export type Approvals = { pending: Approval[] };
 export type Settings = { notify_approvals: boolean; notify_finished: boolean; keep_running: boolean; app_tools: boolean };
-export type View = "skills" | "tasks" | "shared" | "usage" | "settings";
+export type View = "skills" | "shared" | "usage" | "settings";
 // Mirrors State in src-tauri/src/update.rs.
 export type UpdateState = {
   phase: "idle" | "checking" | "confirm" | "downloading" | "installed" | "current" | "blocked" | "failed";
@@ -75,17 +75,6 @@ export type UpdateState = {
   changes: string[];
   version: string;
 };
-// A scheduled task, as muse.ai lists it.
-export type Schedule = {
-  id: string;
-  title: string | null;
-  mode: string | null;
-  enabled: boolean;
-  next_run_at_utc: string | null;
-  timezone: string | null;
-  is_heartbeat: boolean;
-};
-
 // Mirrors Usage in src-tauri/src/gateway/usage.rs.
 export type Meter = { label: string; value: string; percent: number | null };
 export type Usage = { plan: string; main: Meter; extra: Meter | null; note: string | null };

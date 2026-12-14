@@ -978,9 +978,7 @@ pub fn run() {
             gateway::service::chat_library,
             gateway::service::chat_forward,
             gateway::service::chat_local_decide,
-            gateway::service::chat_clipboard_image,
-            gateway::service::muse_tasks,
-            gateway::service::muse_task
+            gateway::service::chat_clipboard_image
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
