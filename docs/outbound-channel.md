@@ -274,14 +274,8 @@ most 12 000 characters plus one screenshot.
 Off switches: relay switch per account, SSH toggle (computer tools), Pause
 Muse, and revoke.
 
-## Setup the user runs (slice 4, nothing deploys before the user says so)
+## Setup the user runs
 
-```
-cd relay && npm install
-npx wrangler login
-openssl rand -hex 32          # keep it: this is ADMIN_SECRET
-npx wrangler secret put ADMIN_SECRET
-npx wrangler deploy           # prints the relay URL
-```
-
-Then follow [Bootstrap](#bootstrap-the-first-hashes) for each account.
+See [relay-deploy.md](relay-deploy.md): prerequisites, stop points, the admin
+secret, deploy, enroll, pairing, verification gates, rollback and known
+limits. Nothing deploys before the user says so.
