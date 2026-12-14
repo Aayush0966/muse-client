@@ -426,7 +426,7 @@ fn next_overhead(memory: &Memory, key: &str, app_tools: bool) -> usize {
     let mut chars = 0;
     if work && app_tools {
         if !memory.introduced.contains_key(key) {
-            chars += apptools::introduction(&[], &[]).chars().count();
+            chars += apptools::introduction(&memory.context, memory.context_counts.0, memory.context_counts.1).chars().count();
         }
         if footer_due {
             chars += apptools::work_footer().chars().count();
@@ -847,7 +847,7 @@ async fn sync_context(app: &AppHandle, account: &Account) {
         let gateway = account.gateway(app).await?;
         if !wanted {
             ops::remove_skill(&gateway, apptools::SKILL).await?;
-            return Ok(String::new());
+            return Ok((String::new(), (0, 0)));
         }
         let installed = ops::installed_skills(&gateway).await?;
         let skills: Vec<(String, String, String)> = crate::agents::skill_list(app)
@@ -855,17 +855,21 @@ async fn sync_context(app: &AppHandle, account: &Account) {
             .filter(|(folder, ..)| installed.contains(folder))
             .map(|(folder, _, title, about)| (folder, title, about))
             .collect();
-        let file = apptools::skill_file(&apptools::tools(app, &account.id), &skills);
+        let tools = apptools::tools(app, &account.id);
+        let file = apptools::skill_file(&tools, &skills);
         let mark = apptools::fingerprint(&file);
         if had != mark || !installed.iter().any(|n| n == apptools::SKILL) {
             ops::install_skill(&gateway, apptools::SKILL, &[("SKILL.md".to_string(), file)]).await?;
         }
-        Ok::<_, Error>(mark)
+        Ok::<_, Error>((mark, (tools.len(), skills.len())))
     }
     .await;
     match result {
-        Ok(mark) => {
-            account.change(|t| t.memory.context = mark);
+        Ok((mark, counts)) => {
+            account.change(|t| {
+                t.memory.context = mark;
+                t.memory.context_counts = counts;
+            });
             account.persist();
         }
         Err(error) => crate::debug::error(&format!("Muse app instructions: {error}")),
@@ -1075,11 +1079,11 @@ async fn send_with(
     let mode_name = if work { "work" } else { "chat" };
     let footer_due = account.change(|t| t.memory.footered.get(&key).map(String::as_str) != Some(mode_name)) == Some(true);
     if work && crate::agents::settings(app).app_tools {
-        let skills: Vec<(String, String, String)> = crate::agents::skill_list(app)
-            .into_iter()
-            .map(|(folder, _, title, about)| (folder, title, about))
-            .collect();
-        let note = apptools::introduction(&apptools::tools(app, id), &skills);
+        // The pointer names the deployed file, so deploy it first (a no-op
+        // when it is already current).
+        sync_context(app, &account).await;
+        let (hash, (tools, skills)) = account.change(|t| (t.memory.context.clone(), t.memory.context_counts)).unwrap_or_default();
+        let note = apptools::introduction(&hash, tools, skills);
         let mark = apptools::fingerprint(&note);
         if account.change(|t| t.memory.introduced.get(&key) != Some(&mark)) == Some(true) {
             overhead += note.chars().count();
