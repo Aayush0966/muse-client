@@ -52,8 +52,6 @@
     "allow-muse-skills",
     "allow-muse-skill-add",
     "allow-muse-skill-remove",
-    "allow-muse-tasks",
-    "allow-muse-task",
     "allow-reset-permissions",
     "allow-update-state",
     "allow-update-run",

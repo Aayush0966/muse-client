@@ -193,24 +193,6 @@ pub async fn search(gateway: &Gateway, query: &str) -> Result<Vec<Value>> {
         .collect())
 }
 
-/// What Muse is scheduled to do.
-pub async fn tasks(gateway: &Gateway) -> Result<Value> {
-    let mut reply = gateway.call("tasks.list", json!({})).await?;
-    Ok(reply.get_mut("schedules").map(Value::take).unwrap_or_else(|| json!([])))
-}
-
-pub async fn task(gateway: &Gateway, id: &str, action: &str) -> Result<()> {
-    let method = match action {
-        "run" => "tasks.run",
-        "pause" => "tasks.pause",
-        "resume" => "tasks.resume",
-        "delete" => "tasks.delete",
-        _ => return Err(Error::failed("tasks", "unknown action")),
-    };
-    gateway.call(method, json!({"job_id": id})).await?;
-    Ok(())
-}
-
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -49,8 +49,7 @@ Settings has the same choices, and **Sign out**.
   `app.json` and has a Reset.
 
 Other screens: **Skills** (one list; each Muse's picture shows whether it has the
-skill), **Tasks** (what each Muse does on a schedule: run, pause, delete) and
-**Usage** (plan, how much is used, and when the limit resets).
+skill) and **Usage** (plan, how much is used, and when the limit resets).
 
 ## How Muse uses the app
 

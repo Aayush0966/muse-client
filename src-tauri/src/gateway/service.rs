@@ -1830,19 +1830,6 @@ pub(crate) async fn muse_skill_remove(app: AppHandle, account: String, name: Str
     Ok(())
 }
 
-/// What an account's Muse is scheduled to do.
-#[tauri::command]
-pub(crate) async fn muse_tasks(app: AppHandle, account: String) -> std::result::Result<Value, String> {
-    let gateway = connected(&app, &crate::sanitize_id(&account)).await.map_err(text)?;
-    ops::tasks(&gateway).await.map_err(text)
-}
-
-#[tauri::command]
-pub(crate) async fn muse_task(app: AppHandle, account: String, id: String, action: String) -> std::result::Result<(), String> {
-    let gateway = connected(&app, &crate::sanitize_id(&account)).await.map_err(text)?;
-    ops::task(&gateway, &id, &action).await.map_err(text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

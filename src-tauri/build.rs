@@ -75,8 +75,6 @@ const COMMANDS: &[&str] = &[
     "chat_forward",
     "chat_local_decide",
     "chat_clipboard_image",
-    "muse_tasks",
-    "muse_task",
     "reset_permissions",
     "update_state",
     "update_run",

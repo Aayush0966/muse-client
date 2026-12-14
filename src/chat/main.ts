@@ -14,7 +14,7 @@ import { copyButton, el, markdown } from "./markdown";
 import { createMentions, type Mention } from "./mention";
 import { createPicker } from "./picker";
 import { stepsView, type Step } from "./steps";
-import { extension, how, view as viewFile, viewText, type MuseFile } from "./viewer";
+import { extension, how, view as viewFile, type MuseFile } from "./viewer";
 import "./chat.css";
 
 type Card = { id: string | null; kind: string; title: string; subtitle: string | null; url: string | null; status: string | null };
@@ -458,11 +458,6 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
       box.focus();
     });
     meta.append(reply);
-    const big = el("button", "", "View big");
-    big.type = "button";
-    big.title = "Read this reply in the wide sidebar";
-    big.addEventListener("click", () => viewText(`${museName()}'s reply`, message.text));
-    meta.append(big);
   }
   if (message.role === "assistant" && message.text) {
     for (const other of others) {

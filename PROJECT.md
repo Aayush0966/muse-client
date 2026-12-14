@@ -110,7 +110,7 @@ Still open: screenshots on macOS and Windows, auto-update.
 - **Chat:** attachments (pick, paste, drop), in-app PDF viewer, live status and
   tool steps, skill and tool mentions, stop, new/rename/delete/search chats,
   and Muse using the app from the chat (see LIGHT-CHAT.md). Tools screen
-  removed; Skills is one list; new Tasks screen.
+  removed; Skills is one list. (The Tasks screen was removed on 2026-12-14.)
 
 ## Updating
 
