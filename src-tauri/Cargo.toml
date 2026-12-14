@@ -39,6 +39,8 @@ snow = "0.10"
 prost = "0.14"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.3"
+# Relay secret hashes (relay.rs); already in the tree through snow.
+sha2 = "0.11"
 percent-encoding = "2"
 rusqlite = { version = "0.37", features = ["bundled"] }
 cpal = "0.18.2"

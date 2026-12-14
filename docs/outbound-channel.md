@@ -101,9 +101,13 @@ the app cannot enforce it. Any program on the Muse computer can read the
 file, as it can any credential the agent holds. The limits below and the
 app-side gates bound what that is worth. Revoke in Settings kills it at once.
 
-Unverified until slice 2: that `fs.write` paths are relative to `$HOME`
-(SKILL.md lands at `.agents/skills/...`, which suggests it), and whether
-`fs.write` can set the file mode.
+Checked live on 2026-12-15 (Account 1, test file, deleted after):
+`fs.write` to `.muse-client/probe.txt` reports the path
+`/.muse-client/probe.txt`, so the gateway's file view has its own root, the
+same one `.agents/skills` sits in. Whether that root is the agent's `$HOME`
+is still unverified; the live test in slice 5 settles it. `fs.write`
+accepted a `mode` field without error, but `fs.stat` reports no mode, so the
+file's permissions can be neither set nor checked through the gateway.
 
 ### Bootstrap: the first hashes
 

@@ -6,11 +6,18 @@
 // shortcut: the socket client and the wiring come in slices 2 and 3; drop this allow then.
 #![allow(dead_code)]
 
-use std::collections::{HashSet, VecDeque};
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::mpsc;
+use wreq::ws::message::Message;
 
 /// The only tools the relay runs. Anything else is `unknown_method`.
 pub const METHODS: &[&str] = &[
@@ -207,6 +214,495 @@ impl Desk {
     }
 }
 
+// ------------------------------------------------------------ pairing ----
+
+/// Where the agent finds its caller secret on the Muse computer, relative to
+/// the gateway's file root (fs.write lands it at /.muse-client/...).
+pub const HEADERS_FILE: &str = ".muse-client/relay.headers";
+const CHANGED_EVENT: &str = "relay://changed";
+const PING_EVERY: Duration = Duration::from_secs(30);
+const DEAD_AFTER: Duration = Duration::from_secs(75);
+const MOST_BACKOFF: Duration = Duration::from_secs(60);
+
+/// One account's relay pairing, kept in accounts/<id>/relay.json (mode 600).
+/// The secrets never leave this file except as the Authorization header to
+/// the relay, and the caller secret as the headers file on the Muse computer.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+struct Pairing {
+    url: String,
+    slot: String,
+    app_secret: String,
+    /// Empty once revoked.
+    caller_secret: String,
+    enabled: bool,
+}
+
+fn pairing_file(id: &str) -> PathBuf {
+    crate::gateway::login::config_dir().join("accounts").join(crate::sanitize_id(id)).join("relay.json")
+}
+
+fn load(id: &str) -> Option<Pairing> {
+    serde_json::from_str(&std::fs::read_to_string(pairing_file(id)).ok()?).ok()
+}
+
+fn store(id: &str, pairing: &Pairing) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(pairing).map_err(|e| e.to_string())?;
+    crate::gateway::login::write_private(&pairing_file(id), text).map_err(|e| format!("could not save the pairing: {e}"))
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buffer = vec![0u8; bytes];
+    getrandom::fill(&mut buffer).expect("the system random source works");
+    buffer.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What the relay stores instead of a secret.
+pub fn hash(secret: &str) -> String {
+    Sha256::digest(secret.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The relay's base URL: https anywhere, or http on this computer for
+/// `wrangler dev`. No user, query or fragment.
+fn check_url(url: &str) -> Result<String, String> {
+    let parsed = url::Url::parse(url.trim()).map_err(|_| "the relay URL is not a URL".to_string())?;
+    let local = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"));
+    let fine = (parsed.scheme() == "https" || (parsed.scheme() == "http" && local))
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed.host_str().is_some();
+    if !fine {
+        return Err("the relay URL must be https:// (or http://127.0.0.1 for a local test), with no user, query or #".into());
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+fn socket_url(base: &str) -> String {
+    let rest = base.strip_prefix("https://").map(|r| format!("wss://{r}")).or_else(|| base.strip_prefix("http://").map(|r| format!("ws://{r}")));
+    format!("{}/v1/app", rest.unwrap_or_default())
+}
+
+/// The command the user runs once, with their own ADMIN_SECRET, to enroll
+/// the slot. Hashes only.
+fn enroll_command(pairing: &Pairing) -> String {
+    format!(
+        "curl -X PUT {}/v1/admin/slots/{} -H \"Authorization: Bearer $ADMIN_SECRET\" -d '{{\"app_hash\":\"{}\",\"caller_hash\":\"{}\"}}'",
+        pairing.url,
+        pairing.slot,
+        hash(&pairing.app_secret),
+        hash(&pairing.caller_secret),
+    )
+}
+
+fn headers_text(pairing: &Pairing) -> String {
+    format!("Authorization: Bearer {}\nX-Muse-Slot: {}\n", pairing.caller_secret, pairing.slot)
+}
+
+// ------------------------------------------------------------- status ----
+
+#[derive(Serialize, Clone)]
+pub(crate) struct Status {
+    /// off, connecting, connected or disconnected.
+    pub state: &'static str,
+    pub since: u64,
+    pub error: Option<String>,
+    pub calls: u64,
+}
+
+static STATUS: Mutex<Option<HashMap<String, Status>>> = Mutex::new(None);
+static RUNNERS: Mutex<Option<HashMap<String, mpsc::UnboundedSender<Control>>>> = Mutex::new(None);
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn status_of(id: &str) -> Status {
+    STATUS.lock().ok().and_then(|s| s.as_ref()?.get(id).cloned()).unwrap_or(Status { state: "off", since: 0, error: None, calls: 0 })
+}
+
+fn set_state(app: &AppHandle, id: &str, state: &'static str, error: Option<String>) {
+    if let Ok(mut all) = STATUS.lock() {
+        let entry = all.get_or_insert_with(HashMap::new).entry(id.to_string()).or_insert(Status { state: "off", since: 0, error: None, calls: 0 });
+        if entry.state != state {
+            entry.since = now_secs();
+        }
+        entry.state = state;
+        if error.is_some() || state == "connected" {
+            entry.error = error;
+        }
+    }
+    let _ = app.emit(CHANGED_EVENT, ());
+}
+
+fn count_call(id: &str) {
+    if let Ok(mut all) = STATUS.lock()
+        && let Some(entry) = all.as_mut().and_then(|a| a.get_mut(id))
+    {
+        entry.calls += 1;
+    }
+}
+
+/// One line per account for the Debugger report. Never a URL or secret.
+pub(crate) fn debug_line(id: &str) -> Option<String> {
+    let pairing = load(id)?;
+    let s = status_of(id);
+    Some(format!(
+        "relay {}, {} since {}{}, {} calls{}",
+        if pairing.enabled { "on" } else { "off" },
+        s.state,
+        crate::debug::stamp(s.since),
+        s.error.map(|e| format!(", last error: {e}")).unwrap_or_default(),
+        s.calls,
+        if pairing.caller_secret.is_empty() { ", caller revoked" } else { "" },
+    ))
+}
+
+// ------------------------------------------------------------- runner ----
+
+enum Control {
+    Stop,
+    Rotate,
+    Revoke,
+}
+
+enum Ended {
+    Stop,
+    /// Reconnect at once (new secrets).
+    Again,
+    Lost(String),
+}
+
+/// Start the relay for every enabled account in `ids`; stop the others.
+pub(crate) fn sync(app: &AppHandle, ids: &HashSet<String>) {
+    let running: Vec<String> = RUNNERS.lock().ok().and_then(|r| r.as_ref().map(|r| r.keys().cloned().collect())).unwrap_or_default();
+    for id in running.iter().filter(|id| !ids.contains(*id)) {
+        stop(id);
+    }
+    for id in ids {
+        if load(id).is_some_and(|p| p.enabled) {
+            start(app, id);
+        }
+    }
+}
+
+fn start(app: &AppHandle, id: &str) {
+    let Ok(mut runners) = RUNNERS.lock() else { return };
+    let runners = runners.get_or_insert_with(HashMap::new);
+    if runners.get(id).is_some_and(|tx| !tx.is_closed()) {
+        return;
+    }
+    let (tx, rx) = mpsc::unbounded_channel();
+    runners.insert(id.to_string(), tx);
+    tauri::async_runtime::spawn(run(app.clone(), id.to_string(), rx));
+}
+
+fn stop(id: &str) {
+    if let Some(tx) = RUNNERS.lock().ok().and_then(|mut r| r.as_mut()?.remove(id)) {
+        let _ = tx.send(Control::Stop);
+    }
+}
+
+fn control(id: &str, command: Control) -> Result<(), String> {
+    if status_of(id).state != "connected" {
+        return Err("the relay is not connected for this account".into());
+    }
+    let tx = RUNNERS.lock().ok().and_then(|r| r.as_ref()?.get(id).cloned()).ok_or("the relay is not running")?;
+    tx.send(command).map_err(|_| "the relay is not running".to_string())
+}
+
+/// 1, 2, 4 … 60 s, each ±20 %.
+fn backoff(attempt: u32) -> Duration {
+    let base = Duration::from_secs(1u64 << attempt.min(6)).min(MOST_BACKOFF);
+    let mut byte = [0u8; 1];
+    let _ = getrandom::fill(&mut byte);
+    let factor = 0.8 + f64::from(byte[0]) / 255.0 * 0.4;
+    base.mul_f64(factor)
+}
+
+async fn run(app: AppHandle, id: String, mut control: mpsc::UnboundedReceiver<Control>) {
+    let Ok(client) = wreq::Client::builder().build() else {
+        set_state(&app, &id, "off", Some("could not start a web client".into()));
+        return;
+    };
+    let mut desk = Desk::default();
+    let mut attempt = 0;
+    loop {
+        let Some(pairing) = load(&id).filter(|p| p.enabled) else { break };
+        set_state(&app, &id, "connecting", None);
+        let opened = Instant::now();
+        match session(&app, &id, &client, &pairing, &mut desk, &mut control).await {
+            Ended::Stop => break,
+            Ended::Again => {
+                attempt = 0;
+                continue;
+            }
+            Ended::Lost(error) => {
+                crate::debug::error(&format!("relay: {error}"));
+                set_state(&app, &id, "disconnected", Some(error));
+            }
+        }
+        attempt = if opened.elapsed() > Duration::from_secs(60) { 0 } else { attempt + 1 };
+        tokio::select! {
+            _ = tokio::time::sleep(backoff(attempt)) => {}
+            command = control.recv() => if matches!(command, None | Some(Control::Stop)) { break },
+        }
+    }
+    set_state(&app, &id, "off", None);
+}
+
+/// Open the app's socket to the relay and say hello. Errors never carry the
+/// URL or headers: only what happened.
+async fn dial(client: &wreq::Client, pairing: &Pairing, version: &str) -> Result<wreq::ws::WebSocket, String> {
+    let request = client
+        .websocket(socket_url(&pairing.url))
+        .header("Authorization", format!("Bearer {}", pairing.app_secret))
+        .header("X-Muse-Slot", pairing.slot.as_str())
+        .header("X-Muse-App", format!("{version}+{}", tools_hash()));
+    let response = match tokio::time::timeout(Duration::from_secs(20), request.send()).await {
+        Err(_) => return Err("the relay did not answer".into()),
+        Ok(Err(_)) => return Err("could not reach the relay".into()),
+        Ok(Ok(response)) => response,
+    };
+    match response.status().as_u16() {
+        101 => {}
+        401 => return Err("the relay refused the app secret: enroll the slot, or pair again".into()),
+        429 => return Err("the relay is refusing this address for a while (too many failed logins)".into()),
+        status => return Err(format!("the relay answered HTTP {status}")),
+    }
+    let mut socket = response.into_websocket().await.map_err(|_| "the relay closed the socket".to_string())?;
+    socket.send(Message::text(hello(version))).await.map_err(|_| "the relay closed the socket".to_string())?;
+    Ok(socket)
+}
+
+/// One connection, from dial to close.
+async fn session(
+    app: &AppHandle,
+    id: &str,
+    client: &wreq::Client,
+    pairing: &Pairing,
+    desk: &mut Desk,
+    control: &mut mpsc::UnboundedReceiver<Control>,
+) -> Ended {
+    let version = app.package_info().version.to_string();
+    let mut socket = match dial(client, pairing, &version).await {
+        Ok(socket) => socket,
+        Err(error) => return Ended::Lost(error),
+    };
+    set_state(app, id, "connected", None);
+    deploy_headers(app, id, pairing.clone());
+
+    let mut rotating: Option<Pairing> = None;
+    let mut ping = tokio::time::interval(PING_EVERY);
+    ping.tick().await;
+    let mut heard = Instant::now();
+    let (mut wall, mut mono) = (SystemTime::now(), Instant::now());
+    loop {
+        tokio::select! {
+            message = socket.next() => {
+                let text = match message {
+                    Some(Ok(Message::Text(text))) => text,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Ended::Lost("the relay closed the socket".into()),
+                    Some(Ok(_)) => { heard = Instant::now(); continue }
+                };
+                heard = Instant::now();
+                match incoming(text.as_str()) {
+                    Some(Incoming::Call { id: call, tool, params }) => {
+                        let answer = answer_call(app, id, desk, pairing, &call, &tool, &params);
+                        if socket.send(Message::text(answer)).await.is_err() {
+                            return Ended::Lost("the relay closed the socket".into());
+                        }
+                    }
+                    Some(Incoming::Ok { done }) if done == "rotate" => {
+                        let Some(next) = rotating.take() else { continue };
+                        if let Err(error) = store(id, &next) {
+                            return Ended::Lost(error);
+                        }
+                        let _ = socket.close(1000u16, "bye").await;
+                        return Ended::Again;
+                    }
+                    Some(Incoming::Ok { done }) if done == "revoke" => {
+                        let mut revoked = pairing.clone();
+                        revoked.caller_secret.clear();
+                        if let Err(error) = store(id, &revoked) {
+                            return Ended::Lost(error);
+                        }
+                        remove_headers(app, id);
+                        let _ = app.emit(CHANGED_EVENT, ());
+                    }
+                    _ => {}
+                }
+            }
+            command = control.recv() => match command {
+                None | Some(Control::Stop) => {
+                    let _ = socket.close(1000u16, "bye").await;
+                    return Ended::Stop;
+                }
+                Some(Control::Rotate) => {
+                    let next = Pairing { app_secret: random_hex(32), caller_secret: random_hex(32), ..pairing.clone() };
+                    let message = json!({"type": "rotate", "app_hash": hash(&next.app_secret), "caller_hash": hash(&next.caller_secret)});
+                    rotating = Some(next);
+                    if socket.send(Message::text(message.to_string())).await.is_err() {
+                        return Ended::Lost("the relay closed the socket".into());
+                    }
+                }
+                Some(Control::Revoke) => {
+                    if socket.send(Message::text(json!({"type": "revoke"}).to_string())).await.is_err() {
+                        return Ended::Lost("the relay closed the socket".into());
+                    }
+                }
+            },
+            _ = ping.tick() => {
+                // A suspended laptop: the wall clock jumped, the link is gone.
+                let slept = SystemTime::now().duration_since(wall).unwrap_or_default().saturating_sub(mono.elapsed());
+                (wall, mono) = (SystemTime::now(), Instant::now());
+                if slept > PING_EVERY * 2 {
+                    return Ended::Lost("the computer slept".into());
+                }
+                if heard.elapsed() > DEAD_AFTER {
+                    return Ended::Lost("no answer from the relay for 75 s".into());
+                }
+                if socket.send(Message::text("ping")).await.is_err() {
+                    return Ended::Lost("the relay closed the socket".into());
+                }
+            }
+        }
+    }
+}
+
+/// The answer to one call: the desk's checks, then the tool.
+fn answer_call(app: &AppHandle, id: &str, desk: &mut Desk, pairing: &Pairing, call: &str, tool: &str, params: &Value) -> String {
+    let started = Instant::now();
+    let gates = Gates {
+        enabled: pairing.enabled,
+        work: crate::gateway::service::work_mode_now(app, id),
+        ssh: crate::agents::settings(app).ssh_access,
+    };
+    let outcome = match desk.admit(call, tool, params, gates, Instant::now()) {
+        Err(refusal) => Err(refusal),
+        Ok((method, _request)) => {
+            let outcome = match method {
+                "ping" => Ok(payload("pong".into(), None)),
+                // shortcut: tools other than ping are wired in slice 3.
+                _ => Err(Refusal::Refused("this tool is not wired to the relay yet".into())),
+            };
+            desk.finish(call);
+            outcome
+        }
+    };
+    let code = outcome.as_ref().map_or_else(|r| r.code(), |_| "ok");
+    let answer = result(call, outcome);
+    count_call(id);
+    crate::debug::action(&format!("relay {tool} {code} {}B {}B {}ms", params.to_string().len(), answer.len(), started.elapsed().as_millis()));
+    answer
+}
+
+/// Put the caller secret where the agent reads it. Best effort: the relay
+/// works without it, and the next connection tries again.
+fn deploy_headers(app: &AppHandle, id: &str, pairing: Pairing) {
+    if pairing.caller_secret.is_empty() {
+        return;
+    }
+    let (app, id) = (app.clone(), id.to_string());
+    tauri::async_runtime::spawn(async move {
+        let written = async {
+            let gateway = crate::gateway::service::connected(&app, &id).await?;
+            gateway
+                .call("fs.write", json!({"path": HEADERS_FILE, "text": headers_text(&pairing), "overwrite": true, "append": false, "create_parent": true}))
+                .await
+        }
+        .await;
+        if let Err(error) = written {
+            crate::debug::error(&format!("relay: could not write the caller file on the Muse computer: {:?}", error.kind));
+        }
+    });
+}
+
+fn remove_headers(app: &AppHandle, id: &str) {
+    let (app, id) = (app.clone(), id.to_string());
+    tauri::async_runtime::spawn(async move {
+        if let Ok(gateway) = crate::gateway::service::connected(&app, &id).await {
+            let _ = gateway.call("fs.delete", json!({"path": HEADERS_FILE})).await;
+        }
+    });
+}
+
+// ----------------------------------------------------------- commands ----
+
+#[derive(Serialize)]
+pub(crate) struct View {
+    paired: bool,
+    enabled: bool,
+    url: String,
+    slot: String,
+    revoked: bool,
+    /// Hashes only: safe to show and copy.
+    enroll: String,
+    status: Status,
+}
+
+#[tauri::command]
+pub(crate) fn relay_status(account: String) -> View {
+    let id = crate::sanitize_id(&account);
+    let status = status_of(&id);
+    match load(&id) {
+        None => View { paired: false, enabled: false, url: String::new(), slot: String::new(), revoked: false, enroll: String::new(), status },
+        Some(p) => View { paired: true, enabled: p.enabled, revoked: p.caller_secret.is_empty(), enroll: enroll_command(&p), url: p.url, slot: p.slot, status },
+    }
+}
+
+/// Make the slot id and both secrets. The relay stays off until enabled.
+#[tauri::command]
+pub(crate) fn relay_pair(app: AppHandle, account: String, url: String) -> Result<(), String> {
+    let id = crate::sanitize_id(&account);
+    if load(&id).is_some() {
+        return Err("this account is already paired; unpair it first".into());
+    }
+    let pairing = Pairing { url: check_url(&url)?, slot: random_hex(8), app_secret: random_hex(32), caller_secret: random_hex(32), enabled: false };
+    store(&id, &pairing)?;
+    let _ = app.emit(CHANGED_EVENT, ());
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn relay_enable(app: AppHandle, account: String, on: bool) -> Result<(), String> {
+    let id = crate::sanitize_id(&account);
+    let mut pairing = load(&id).ok_or("pair this account first")?;
+    pairing.enabled = on;
+    store(&id, &pairing)?;
+    if on { start(&app, &id) } else { stop(&id) }
+    let _ = app.emit(CHANGED_EVENT, ());
+    Ok(())
+}
+
+/// New app and caller secrets, swapped over the app's own socket.
+#[tauri::command]
+pub(crate) fn relay_rotate(account: String) -> Result<(), String> {
+    control(&crate::sanitize_id(&account), Control::Rotate)
+}
+
+/// The caller secret stops working at once; rotate makes a new one.
+#[tauri::command]
+pub(crate) fn relay_revoke(account: String) -> Result<(), String> {
+    control(&crate::sanitize_id(&account), Control::Revoke)
+}
+
+/// Forget the pairing here. Revoke first, or delete the slot on the relay
+/// with the admin secret, so the old secrets are dead there too.
+#[tauri::command]
+pub(crate) fn relay_unpair(app: AppHandle, account: String) -> Result<(), String> {
+    let id = crate::sanitize_id(&account);
+    stop(&id);
+    remove_headers(&app, &id);
+    match std::fs::remove_file(pairing_file(&id)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("could not remove the pairing: {e}")),
+        _ => {}
+    }
+    let _ = app.emit(CHANGED_EVENT, ());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,4 +818,84 @@ mod tests {
         assert_eq!(admit(&mut desk, &id(REMEMBERED), "read_tab", ON, later).err(), Some(Refusal::Duplicate));
         assert!(admit(&mut desk, &id(0), "read_tab", ON, later).is_ok());
     }
+    #[test]
+    fn pairing_pieces() {
+        assert_eq!(hash("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(random_hex(32).len(), 64);
+        assert_ne!(random_hex(8), random_hex(8));
+        assert_eq!(check_url("https://relay.example.workers.dev/").unwrap(), "https://relay.example.workers.dev");
+        assert_eq!(check_url("http://127.0.0.1:8787").unwrap(), "http://127.0.0.1:8787");
+        for bad in ["http://relay.example.com", "https://u:p@relay.example.com", "https://relay.example.com/?secret=x", "ftp://x", "relay"] {
+            assert!(check_url(bad).is_err(), "{bad}");
+        }
+        assert_eq!(socket_url("https://relay.example.com"), "wss://relay.example.com/v1/app");
+        assert_eq!(socket_url("http://127.0.0.1:8787"), "ws://127.0.0.1:8787/v1/app");
+        let pairing = Pairing { url: "https://r.example".into(), slot: "0123456789abcdef".into(), app_secret: "a".repeat(64), caller_secret: "c".repeat(64), enabled: false };
+        let enroll = enroll_command(&pairing);
+        assert!(enroll.contains(&hash(&pairing.app_secret)) && enroll.contains(&hash(&pairing.caller_secret)) && enroll.contains("$ADMIN_SECRET"));
+        assert!(!enroll.contains(&pairing.app_secret) && !enroll.contains(&pairing.caller_secret), "the enroll command holds hashes only");
+        assert_eq!(headers_text(&pairing), format!("Authorization: Bearer {}\nX-Muse-Slot: 0123456789abcdef\n", "c".repeat(64)));
+    }
+
+    #[test]
+    fn backoff_grows_to_a_minute_with_jitter() {
+        for (attempt, base) in [(0, 1.0), (1, 2.0), (3, 8.0), (6, 60.0), (20, 60.0)] {
+            let wait = backoff(attempt).as_secs_f64();
+            assert!(wait >= base * 0.8 - 1e-9 && wait <= base * 1.2 + 1e-9, "attempt {attempt}: {wait}");
+        }
+    }
+
+    /// The app's socket against `wrangler dev` (relay/README steps):
+    /// RELAY_E2E_URL=http://127.0.0.1:8797 RELAY_E2E_ADMIN=<dev admin secret>
+    /// cargo test --lib relay_local_e2e -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn relay_local_e2e() {
+        let url = std::env::var("RELAY_E2E_URL").expect("set RELAY_E2E_URL");
+        let admin = std::env::var("RELAY_E2E_ADMIN").expect("set RELAY_E2E_ADMIN");
+        let pairing = Pairing { url: check_url(&url).unwrap(), slot: random_hex(8), app_secret: random_hex(32), caller_secret: random_hex(32), enabled: true };
+        let client = wreq::Client::builder().build().unwrap();
+        let enroll = client
+            .put(format!("{}/v1/admin/slots/{}", pairing.url, pairing.slot))
+            .header("Authorization", format!("Bearer {admin}"))
+            .body(json!({"app_hash": hash(&pairing.app_secret), "caller_hash": hash(&pairing.caller_secret)}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(enroll.status().as_u16(), 200, "enroll");
+        let wrong = Pairing { app_secret: pairing.caller_secret.clone(), ..pairing.clone() };
+        assert!(dial(&client, &wrong, "e2e").await.unwrap_err().contains("refused the app secret"), "the caller secret cannot open the app socket");
+        let mut socket = dial(&client, &pairing, "e2e").await.unwrap();
+
+        let caller = client
+            .post(format!("{}/v1/call", pairing.url))
+            .header("Authorization", format!("Bearer {}", pairing.caller_secret))
+            .header("X-Muse-Slot", pairing.slot.as_str())
+            .header("Content-Type", "application/json")
+            .body(json!({"id": "e2e-ping-0001", "tool": "ping", "params": {}}).to_string());
+        let started = Instant::now();
+        let call = tokio::spawn(async move { caller.send().await.unwrap().text().await.unwrap() });
+        let mut desk = Desk::default();
+        loop {
+            let Some(Ok(Message::Text(text))) = socket.next().await else { panic!("socket closed") };
+            if let Some(Incoming::Call { id, tool, params }) = incoming(text.as_str()) {
+                let gates = Gates { enabled: true, work: true, ssh: false };
+                let (method, _) = desk.admit(&id, &tool, &params, gates, Instant::now()).unwrap();
+                assert_eq!(method, "ping");
+                desk.finish(&id);
+                socket.send(Message::text(result(&id, Ok(payload("pong".into(), None))))).await.unwrap();
+                break;
+            }
+        }
+        let body: Value = serde_json::from_str(&call.await.unwrap()).unwrap();
+        assert_eq!(body, json!({"id": "e2e-ping-0001", "ok": true, "result": {"text": "pong"}}));
+        println!("ping through the relay to the Rust client and back: {} ms", started.elapsed().as_millis());
+        socket.send(Message::text("ping")).await.unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(5), socket.next()).await.unwrap();
+        assert!(matches!(pong, Some(Ok(Message::Text(ref t))) if t.as_str() == "pong"), "heartbeat");
+        let _ = socket.close(1000u16, "done").await;
+        let removed = client.delete(format!("{}/v1/admin/slots/{}", pairing.url, pairing.slot)).header("Authorization", format!("Bearer {admin}")).send().await.unwrap();
+        assert_eq!(removed.status().as_u16(), 200);
+    }
+
 }

@@ -225,6 +225,8 @@ select.field {
 .debug-note { color: var(--good); font-size: 13px; }
 .build-line { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 11px/1.6 var(--mono); color: var(--faint); }
 .folder-add { display: flex; gap: 8px; }
+.enroll { white-space: pre-wrap; word-break: break-all; font: 11px/1.6 var(--mono); color: var(--faint); user-select: all; }
+.relay-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .folder-add .field { flex: 1; }
 .folder-path { font: 12.5px/1.5 var(--mono); overflow-wrap: anywhere; }
 
