@@ -17,6 +17,8 @@ use tauri::{AppHandle, Emitter, Manager};
 
 /// A tab shows "Muse is working" this long after the last bridge action.
 const WORKING_FOR: Duration = Duration::from_secs(5);
+/// How long an idle "Last here" mark stays on a tab.
+const LAST_HERE_FOR: Duration = Duration::from_secs(10 * 60);
 const MONITOR_INTERVAL: Duration = Duration::from_millis(1000);
 pub(crate) const TAKEOVER_ERROR: &str = "tab is in user takeover";
 pub(crate) const CLAIMED_ERROR: &str = "tab is claimed by the other Muse";
@@ -51,8 +53,12 @@ struct Tab {
 struct Inner {
     tabs: HashMap<String, Tab>,
     next_action: u64,
-    /// Per-Muse tab the bridge acted on most recently (`muse_account_id -> tab_id`).
-    muse_tabs: HashMap<String, String>,
+    /// Per-Muse tab the bridge acted on most recently, and when
+    /// (`muse_account_id -> (tab_id, at)`). Shown as "Last here".
+    muse_tabs: HashMap<String, (String, Instant)>,
+    /// "Last here" marks from before this moment are hidden: the user
+    /// switched accounts or came back to the window since.
+    idle_cleared: Option<Instant>,
     /// "Take over all": Muse may not open new tabs either.
     all_paused: bool,
 }
@@ -156,7 +162,7 @@ pub(crate) fn begin_action(
         inner.next_action += 1;
         tab.active.insert(inner.next_action, (actor.clone(), action));
         tab.last_used = Some(Instant::now());
-        inner.muse_tabs.insert(actor.clone(), id.to_string());
+        inner.muse_tabs.insert(actor.clone(), (id.to_string(), Instant::now()));
         Ok(inner.next_action)
     })
     .ok_or("could not read tab state")??;
@@ -253,7 +259,7 @@ pub(crate) fn summon(app: &AppHandle, id: &str, agent: &str) {
         tab.takeover = false;
         tab.attention = None;
         tab.last_used = Some(Instant::now());
-        inner.muse_tabs.insert(agent.to_string(), id.to_string());
+        inner.muse_tabs.insert(agent.to_string(), (id.to_string(), Instant::now()));
     });
     super::pages::touch(app, &[id.to_string()]);
     changed(app);
@@ -277,7 +283,7 @@ pub(crate) fn page_opened(app: &AppHandle, id: &str, account: &str, actor: Optio
         tab.unseen = unseen;
         if let Some(actor) = actor {
             tab.recent.insert(actor.to_string(), (Instant::now(), "Opening page"));
-            inner.muse_tabs.insert(actor.to_string(), id.to_string());
+            inner.muse_tabs.insert(actor.to_string(), (id.to_string(), Instant::now()));
         }
     });
     event(
@@ -314,6 +320,14 @@ pub(crate) fn seen(app: &AppHandle, id: &str) {
     changed(app);
 }
 
+/// The user switched accounts or came back to the window: idle "Last here"
+/// marks go, so a tab never shows a Muse from before the switch. Live work
+/// still shows, credited to whoever is doing it.
+pub(crate) fn clear_idle_presence(app: &AppHandle) {
+    with(app, |inner| inner.idle_cleared = Some(Instant::now()));
+    changed(app);
+}
+
 /// The window came to the front: whatever is on screen has been seen.
 pub(crate) fn seen_on_screen(app: &AppHandle) {
     let visible: Vec<String> = app
@@ -331,7 +345,7 @@ pub(crate) fn seen_on_screen(app: &AppHandle) {
 pub(crate) fn forget(app: &AppHandle, id: &str) {
     with(app, |inner| {
         inner.tabs.remove(id);
-        inner.muse_tabs.retain(|_, tab| tab != id);
+        inner.muse_tabs.retain(|_, (tab, _)| tab != id);
     });
     event("tab_closed", serde_json::json!({"tab_id": id}));
     changed(app);
@@ -469,7 +483,11 @@ pub(crate) fn working_actor(app: &AppHandle, id: &str) -> Option<String> {
 
 fn tab_muses(inner: &Inner, id: &str, now: Instant) -> Vec<MuseActivity> {
     let mut actors: HashMap<&str, Option<&'static str>> = inner.muse_tabs.iter()
-        .filter(|(_, tab)| *tab == id)
+        .filter(|(_, (tab, at))| {
+            tab == id
+                && now.saturating_duration_since(*at) < LAST_HERE_FOR
+                && inner.idle_cleared.is_none_or(|cleared| *at > cleared)
+        })
         .map(|(actor, _)| (actor.as_str(), None))
         .collect();
     if let Some(tab) = inner.tabs.get(id) {
@@ -582,7 +600,7 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
         let now = Instant::now();
         // Forget closed tabs and removed accounts.
         inner.tabs.retain(|id, _| list.iter().any(|(t, ..)| t == id));
-        inner.muse_tabs.retain(|actor, tid| accounts.contains(actor) && list.iter().any(|(t, ..)| t == tid));
+        inner.muse_tabs.retain(|actor, (tid, _)| accounts.contains(actor) && list.iter().any(|(t, ..)| t == tid));
         for tab in inner.tabs.values_mut() {
             tab.active.retain(|_, (actor, _)| accounts.contains(actor));
             tab.recent.retain(|actor, (at, _)| accounts.contains(actor) && now.duration_since(*at) < WORKING_FOR);
@@ -654,7 +672,7 @@ fn set_takeover(app: &AppHandle, ids: &[String], on: bool) {
             }
         }
         if on {
-            inner.muse_tabs.retain(|_, tab| !ids.contains(tab));
+            inner.muse_tabs.retain(|_, (tab, _)| !ids.contains(tab));
         }
     });
     for id in ids {
@@ -740,8 +758,8 @@ mod tests {
     fn muse_here_is_tracked_per_account() {
         let mut inner = Inner::default();
         let now = Instant::now();
-        inner.muse_tabs.insert("acct-1".into(), "page-1".into());
-        inner.muse_tabs.insert("acct-2".into(), "page-2".into());
+        inner.muse_tabs.insert("acct-1".into(), ("page-1".into(), now));
+        inner.muse_tabs.insert("acct-2".into(), ("page-2".into(), now));
         apply_web_status(&mut inner, "acct-2", true, Some("Scout".into()));
         let page = inner.tabs.entry("page-1".into()).or_default();
         page.recent.insert("acct-1".into(), (now, "Clicking"));
@@ -758,5 +776,29 @@ mod tests {
         assert_eq!(later[1].account_id, "acct-1");
         assert_eq!(later[1].action, None);
         assert_eq!(tab_muses(&inner, "page-2", now)[0].account_id, "acct-2");
+    }
+
+    #[test]
+    fn last_here_clears_on_switch_and_expires() {
+        let mut inner = Inner::default();
+        let now = Instant::now();
+        // Cosmo was last in its own page tab; Bona is working in it now.
+        inner.muse_tabs.insert("cosmo".into(), ("page-1".into(), now));
+        let label = |inner: &Inner, at: Instant| {
+            tab_muses(inner, "page-1", at).iter().map(|m| (m.account_id.clone(), m.action)).collect::<Vec<_>>()
+        };
+        assert_eq!(label(&inner, now), [("cosmo".to_string(), None)]);
+        // The user switches accounts: the idle mark goes, live work stays.
+        inner.idle_cleared = Some(now + Duration::from_millis(1));
+        inner.tabs.entry("page-1".into()).or_default().active.insert(1, ("bona".into(), "Reading page"));
+        assert_eq!(label(&inner, now + Duration::from_millis(2)), [("bona".to_string(), Some("Reading page"))]);
+        // Nobody working: the tab has no label.
+        inner.tabs.get_mut("page-1").unwrap().active.clear();
+        assert!(label(&inner, now + Duration::from_millis(2)).is_empty());
+        // A mark made after the switch shows, then expires.
+        let later = now + Duration::from_secs(1);
+        inner.muse_tabs.insert("bona".into(), ("page-1".into(), later));
+        assert_eq!(label(&inner, later), [("bona".to_string(), None)]);
+        assert!(label(&inner, later + LAST_HERE_FOR).is_empty());
     }
 }
