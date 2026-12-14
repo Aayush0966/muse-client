@@ -16,6 +16,13 @@ can drive the Muse webviews with `curl`.
   The bridge stops when Muse quits. Check the sidebar for listening status.
   Treat the token as access to your Muse webviews, including signed-in pages.
   Keep it private and do not publish or forward the port.
+- **SSH access switch:** even with a token, the bridge refuses every request
+  (403, "SSH access is off in the Muse app…") until the user turns on
+  **Settings → SSH access** or types `/ssh on` in a Work chat. It is off by
+  default. With it on, a request is still refused (403) when the account it
+  targets (`account_id`, else `tab_id`'s account, else the active one) has its
+  open chat in Chat mode. `/ssh` shows the state; `/ssh off` turns it off. An
+  amber **SSH on** mark shows in Work chats while it is on.
 - **Scope:** there is no free-form shell or file endpoint. Programs run only
   through plugin files, under the permissions below.
 - **Cost:** one thread blocked in `accept()`, so no CPU when idle. Each
@@ -50,7 +57,7 @@ HTTP status codes:
 |------|---------|
 | 200 | Success |
 | 400 | Bad input, or the action failed |
-| 403 | Rejected by the rules above |
+| 403 | Rejected by the rules above, or SSH access is off (or the target chat is in Chat mode) |
 | 404 | Unknown endpoint, unknown account, or no active account |
 | 405 | Method other than POST |
 | 409 | The tab is in user takeover (see [User takeover](#user-takeover)), or claimed by the other agent |

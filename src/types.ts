@@ -65,7 +65,13 @@ export type Approval = {
   at: number;
 };
 export type Approvals = { pending: Approval[] };
-export type Settings = { notify_approvals: boolean; notify_finished: boolean; keep_running: boolean; app_tools: boolean };
+export type Settings = {
+  notify_approvals: boolean;
+  notify_finished: boolean;
+  keep_running: boolean;
+  app_tools: boolean;
+  ssh_access: boolean;
+};
 export type View = "skills" | "shared" | "usage" | "settings" | "debug";
 // Mirrors State in src-tauri/src/update.rs.
 export type UpdateState = {

@@ -107,7 +107,7 @@ export function SettingsView({
   onRename: (id: string, label: string) => void;
   onRemove: (id: string) => void;
 }) {
-  const [settings, refresh] = useCommand<Settings>("get_settings");
+  const [settings, refresh] = useCommand<Settings>("get_settings", {}, "settings://changed");
   const [bridge] = useCommand<string>("bridge_status");
   const [reset, setReset] = useState("");
   const change = (patch: Partial<Settings>) =>
@@ -155,6 +155,12 @@ export function SettingsView({
               about="Muse can open sites in tabs here, read and click in them, and use tools. The chat shows each one."
               on={settings.app_tools}
               onChange={(on) => change({ app_tools: on })}
+            />
+            <Option
+              title="SSH access"
+              about={`Agents reaching this computer over SSH may drive the app through the bridge, only for a Muse whose open chat is in Work mode. Off refuses them with a clear message. Also /ssh on and /ssh off in a chat. Bridge: ${bridge ?? "off"}.`}
+              on={settings.ssh_access}
+              onChange={(on) => change({ ssh_access: on })}
             />
             <article className="item">
               <div className="item-text">

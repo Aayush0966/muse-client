@@ -71,6 +71,8 @@ type View = {
   activity?: Step[];
   local?: LocalQuestion[];
   usage?: ChatUsage | null;
+  /** SSH access is on and this chat is in Work mode. */
+  ssh?: boolean;
 };
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -170,8 +172,27 @@ scroller.addEventListener(
 
 function problem(text: unknown) {
   const node = $("problem");
+  node.classList.remove("info");
   node.textContent = text ? String(text) : "";
   node.hidden = !text;
+}
+/** A plain answer in the same place, not an error. */
+function notice(text: string) {
+  problem(text);
+  $("problem").classList.add("info");
+}
+
+/** /ssh, /ssh on, /ssh off: handled here, never sent to Muse. */
+const SSH_COMMAND = /^\/ssh(?:\s+(on|off))?$/i;
+function sshCommand(text: string): boolean {
+  const found = SSH_COMMAND.exec(text.trim());
+  if (!found) return false;
+  const on = found[1] ? found[1].toLowerCase() === "on" : null;
+  box.value = "";
+  // Saves the empty draft, resizes, and closes the skill menu "/" opened.
+  box.dispatchEvent(new Event("input"));
+  invoke<string>("chat_ssh", { on }).then(notice, problem);
+  return true;
 }
 
 const open = (url: string) => {
@@ -941,6 +962,7 @@ function show(next: View) {
   if (opened || view?.work_mode !== next.work_mode) setWorkUI(next.work_mode);
   setModeDisabled(changingApproval !== null || next.connection !== "online");
   drawUsage(next.usage);
+  $("ssh").hidden = !next.ssh;
   view = next;
   if (opened) {
     box.value = localStorage.getItem(draftKey(next.session)) ?? "";
@@ -1045,6 +1067,7 @@ composer.addEventListener("submit", (event) => {
     dictating = null;
     micState();
   }
+  if (sshCommand(box.value)) return;
   const text = box.value.trim();
   if (!attachments.ready || (!text && !attachments.count && !mentions.count)) return;
   const target = replyTo?.id ?? null;
@@ -1072,6 +1095,11 @@ box.addEventListener("input", () => {
   grow();
 });
 box.addEventListener("keydown", (event) => {
+  // Before the skill menu, which "/ssh" would otherwise open and pick from.
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && sshCommand(box.value)) {
+    event.preventDefault();
+    return;
+  }
   if (mentions.key(event)) return keepDraft();
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();

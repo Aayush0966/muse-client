@@ -49,6 +49,7 @@ const COMMANDS: &[&str] = &[
     "chat_approval_mode",
     "chat_work_mode",
     "chat_usage_reset",
+    "chat_ssh",
     "chat_file",
     "chat_save",
     "chat_open",

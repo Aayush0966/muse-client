@@ -21,6 +21,9 @@ header .thread { position: absolute; inset: auto 0 0; height: 1px; }
 .who h1 { font: 500 22px/1.2 var(--serif); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .who span { color: var(--faint); font-size: 12px; white-space: nowrap; }
 #state { color: var(--wait); font-size: 12px; white-space: nowrap; }
+/* Amber: SSH access is something the user should keep an eye on. */
+#ssh { padding: 2px 8px; border-radius: var(--r-s); color: var(--wait); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--wait) 55%, transparent); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+#problem.info { color: var(--soft); }
 
 main { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; padding: 6px 22px 20px; }
 main > *, #approvals, footer { width: 100%; max-width: 760px; margin-left: auto; margin-right: auto; flex: none; }
