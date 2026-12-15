@@ -403,6 +403,7 @@ fn serve(app: &AppHandle, mut stream: TcpStream, token: &str, port: u16) -> std:
                         Ok(result) => (200, json!({"ok": true, "result": result})),
                         Err(Error::NotFound(m)) => fail(404, m),
                         Err(Error::Bad(m)) => fail(400, m),
+                        Err(Error::Forbidden(m)) => fail(403, m),
                         Err(Error::Takeover) => fail(409, super::tabs::TAKEOVER_ERROR.into()),
                         Err(Error::Conflict(m)) => fail(409, m),
                     },
@@ -423,7 +424,8 @@ pub(crate) const SSH_OFF: &str = "SSH access is off in the Muse app. The user ca
 /// Why the bridge refuses SSH-driven requests, if it does. SSH access is the
 /// user's switch (off by default) and works only for an account whose open
 /// chat is in Work mode: the account named by account_id or tab_id, else the
-/// active one.
+/// calling agent's account (tab actions default to it, never to whichever
+/// account happens to be active), else the active one.
 fn ssh_refusal(app: &AppHandle, args: Option<&Value>) -> Option<String> {
     if !super::agents::settings(app).ssh_access {
         return Some(SSH_OFF.into());
@@ -434,6 +436,10 @@ fn ssh_refusal(app: &AppHandle, args: Option<&Value>) -> Option<String> {
         .or_else(|| {
             let tab = super::sanitize_id(opt_str(args, "tab_id")?);
             if super::pages::is_page_id(&tab) { super::pages::account_of(app, &tab) } else { Some(tab) }
+        })
+        .or_else(|| {
+            let agent = super::sanitize_id(opt_str(args, "agent")?);
+            known_ids(app).contains(&agent).then_some(agent)
         })
         .or_else(|| active_id(app))?;
     (!super::gateway::service::work_mode_now(app, &account)).then(|| {
@@ -449,6 +455,8 @@ fn ssh_refusal(app: &AppHandle, args: Option<&Value>) -> Option<String> {
 enum Error {
     NotFound(String),
     Bad(String),
+    /// The caller may not act in that account (cross-account isolation).
+    Forbidden(String),
     /// The user has taken the tab over in the sidebar (tabs.rs).
     Takeover,
     /// Another agent claimed the tab, or a similar clash.
@@ -458,7 +466,7 @@ enum Error {
 impl Error {
     fn message(self) -> String {
         match self {
-            Error::NotFound(m) | Error::Bad(m) | Error::Conflict(m) => m,
+            Error::NotFound(m) | Error::Bad(m) | Error::Forbidden(m) | Error::Conflict(m) => m,
             Error::Takeover => super::tabs::TAKEOVER_ERROR.to_string(),
         }
     }
@@ -504,8 +512,10 @@ fn visible_ids(app: &AppHandle) -> Vec<String> {
 }
 
 /// The account to act on: `account_id` if given (must have a webview),
-/// otherwise the active account. A page tab id names its account.
-fn target_account(app: &AppHandle, args: &Value) -> Result<String, Error> {
+/// otherwise the calling agent's own account — never the active account,
+/// which may be the other Muse's. `check_caller` has already refused an
+/// `account_id` naming another account for tab actions.
+fn target_account(app: &AppHandle, args: &Value, agent: &str) -> Result<String, Error> {
     match opt_str(args, "account_id") {
         Some(id) => {
             let id = super::sanitize_id(id);
@@ -515,14 +525,14 @@ fn target_account(app: &AppHandle, args: &Value) -> Result<String, Error> {
                 Err(Error::NotFound(format!("account {id} has no webview")))
             }
         }
-        None => active_id(app).ok_or_else(|| Error::NotFound("no active account".into())),
+        None => Ok(agent.to_string()),
     }
 }
 
 /// The tab to act on, and its account: `tab_id` if given; otherwise the
 /// tab of the target account that the bridge used most recently (so after
 /// /navigate opens a page tab, later calls act in it), else its chat.
-fn target_tab(app: &AppHandle, args: &Value) -> Result<(String, String), Error> {
+fn target_tab(app: &AppHandle, args: &Value, agent: &str) -> Result<(String, String), Error> {
     if let Some(tab) = opt_str(args, "tab_id") {
         let tab = super::sanitize_id(tab);
         let account = super::pages::account_of(app, &tab)
@@ -532,7 +542,7 @@ fn target_tab(app: &AppHandle, args: &Value) -> Result<(String, String), Error> 
         }
         return Ok((tab, account));
     }
-    let account = target_account(app, args)?;
+    let account = target_account(app, args, agent)?;
     let mut candidates = vec![account.clone()];
     candidates.extend(
         super::pages::all(app)
@@ -553,25 +563,104 @@ fn takeover_error(e: &'static str) -> Error {
 }
 
 /// The calling agent: the account id of the Muse making the request, so
-/// claims and plugin toggles apply to it. Optional.
+/// claims and plugin toggles apply to it. Required (and checked against the
+/// known accounts) for tab actions; see `check_caller`.
 fn agent_of(args: &Value) -> Option<String> {
     opt_str(args, "agent").map(super::sanitize_id)
+}
+
+/// Actions that are cross-account by design: handing work to the other
+/// Muse, calling it to a tab, claiming a tab, listing accounts, and the
+/// shared notes. `agent` stays optional for these, as before.
+const CROSS_ACCOUNT_ACTIONS: &[&str] = &[
+    "accounts",
+    "handoff",
+    "call_muse",
+    "claim",
+    "release_claim",
+    "notes",
+    "note_get",
+    "note_set",
+    "note_append",
+    "note_delete",
+];
+
+/// Actions that touch no tab and reveal no tab state. (`run_plugin` steps
+/// are bridge calls of their own and go through `check_caller` one by one.)
+const NON_TAB_ACTIONS: &[&str] = &["plugins", "run_plugin", "ask", "skills", "skill"];
+
+/// Everything else is tab-scoped — navigate/open_tab, the TAB_ACTIONS,
+/// close_tab, attention, list_tabs, get_active_tab, set_visible_accounts,
+/// inbox, and any action added later (fail closed) — and may only act in
+/// the calling agent's own account.
+fn is_tab_scoped(action: &str) -> bool {
+    !CROSS_ACCOUNT_ACTIONS.contains(&action) && !NON_TAB_ACTIONS.contains(&action)
+}
+
+/// Cross-account tab isolation, as a pure check. The bridge token is shared
+/// by both Muses, so `agent` is self-asserted; what this enforces is that a
+/// caller must name a known account and then stays inside it: the default
+/// target is that account (never the active one), and an explicit target in
+/// the other account is refused. `target` is the account the request names
+/// (`account_id`, or `tab_id`'s account), if any; a target that is no known
+/// account passes here and gets its usual 404 downstream. Returns the
+/// validated caller for tab-scoped actions, `None` for the cross-account
+/// and non-tab actions where `agent` is optional (an unknown one counts as
+/// none, as before).
+fn check_caller(
+    action: &str,
+    agent: Option<&str>,
+    known: &[String],
+    target: Option<&str>,
+) -> Result<Option<String>, String> {
+    if !is_tab_scoped(action) {
+        return Ok(agent
+            .filter(|a| known.iter().any(|k| k == a))
+            .map(String::from));
+    }
+    let Some(agent) = agent else {
+        return Err(format!(
+            "give \"agent\": your account id (see /accounts); /{action} only works in your own account's tabs"
+        ));
+    };
+    if !known.iter().any(|k| k == agent) {
+        return Err(format!(
+            "unknown agent {agent}: give \"agent\": your account id (see /accounts)"
+        ));
+    }
+    if let Some(target) = target {
+        if target != agent && known.iter().any(|k| k == target) {
+            return Err(format!(
+                "account {target} belongs to the other Muse; /{action} only works in your own account's tabs (use /handoff or /call_muse to involve them)"
+            ));
+        }
+    }
+    Ok(Some(agent.to_string()))
+}
+
+/// The account a request explicitly names: `account_id`, else `tab_id`'s
+/// account. `None` means "my own account" (the caller), never the active one.
+fn explicit_target(app: &AppHandle, args: &Value) -> Option<String> {
+    if let Some(id) = opt_str(args, "account_id") {
+        return Some(super::sanitize_id(id));
+    }
+    let tab = super::sanitize_id(opt_str(args, "tab_id")?);
+    super::pages::account_of(app, &tab)
 }
 
 /// /navigate and /open_tab: open `url` in a NEW page tab of the target
 /// account (`tab_id` only names the account), unless `/navigate` sets
 /// `"in_place": true` on an existing **page** tab (the chat tab is never navigated).
-fn open_new_tab(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Error> {
+fn open_new_tab(app: &AppHandle, action: &str, args: &Value, agent: &str) -> Result<Value, Error> {
     let url = super::pages::web_url(str_arg(args, "url")?)?;
-    let agent = agent_of(args);
     if action == "navigate" && args.get("in_place").and_then(Value::as_bool) == Some(true) {
-        let (tab, account) = target_tab(app, args)?;
+        let (tab, account) = target_tab(app, args, agent)?;
         if !super::pages::is_page_id(&tab) {
             return Err(Error::Bad(
                 "the chat tab is never navigated by Muse; use a page tab".into(),
             ));
         }
-        let _action = super::tabs::begin_action(app, &tab, agent.as_deref(), "Navigating").map_err(takeover_error)?;
+        let _action = super::tabs::begin_action(app, &tab, Some(agent), "Navigating").map_err(takeover_error)?;
         super::ensure_tab(app, &tab).map_err(Error::NotFound)?;
         let prev_url = super::webview_for(app, &tab)
             .ok()
@@ -591,10 +680,10 @@ fn open_new_tab(app: &AppHandle, action: &str, args: &Value) -> Result<Value, Er
         return Ok(out);
     }
     let account = match opt_str(args, "tab_id") {
-        Some(_) => target_tab(app, args)?.1,
-        None => target_account(app, args)?,
+        Some(_) => target_tab(app, args, agent)?.1,
+        None => target_account(app, args, agent)?,
     };
-    open_below(app, &account, url, agent, args)
+    open_below(app, &account, url, Some(agent.to_string()), args)
 }
 
 fn wants_wait(args: &Value) -> bool {
@@ -693,7 +782,7 @@ fn summon_muse(
     if deliver_chat && !super::tabs::in_takeover(app, agent) {
         match page(app, agent, json!({"op": "compose", "text": prompt, "submit": true})) {
             Ok(_) => delivered_to_chat = true,
-            Err(Error::Bad(e)) | Err(Error::NotFound(e)) | Err(Error::Conflict(e)) => {
+            Err(Error::Bad(e)) | Err(Error::NotFound(e)) | Err(Error::Forbidden(e)) | Err(Error::Conflict(e)) => {
                 chat_error = Some(e);
             }
             Err(Error::Takeover) => {}
@@ -905,19 +994,32 @@ pub(crate) fn app_plugin(
 }
 
 fn dispatch(app: &AppHandle, action: &str, args: &Value, mode: ApprovalMode) -> Result<Value, Error> {
+    // Cross-account tab isolation: a tab action must name a known agent and
+    // stays in that account (see check_caller). In-chat and relay calls
+    // arrive with agent already pinned to their own account (app_call).
+    let known = known_ids(app);
+    let caller = check_caller(
+        action,
+        agent_of(args).as_deref(),
+        &known,
+        explicit_target(app, args).as_deref(),
+    )
+    .map_err(Error::Forbidden)?;
+    // Tab-scoped actions always have a validated caller; the rest may not.
+    let own = caller.as_deref().unwrap_or_default();
     // Safeguard: opening a website never replaces the Muse chat.
     // /navigate (without in_place) and /open_tab create a new tab below the one on screen.
     if action == "open_tab" || action == "navigate" {
-        return open_new_tab(app, action, args);
+        return open_new_tab(app, action, args, own);
     }
     if TAB_ACTIONS.contains(&action) {
         // Resolve the tab once and act on exactly that id, so the takeover
         // check cannot pass for one tab while the action lands on another.
-        let (tab, account) = target_tab(app, args)?;
+        let (tab, account) = target_tab(app, args, own)?;
         if args["pages_only"] == true && !super::pages::is_page_id(&tab) {
             return Err(Error::Bad("open a page first".into()));
         }
-        let work = super::tabs::begin_action(app, &tab, agent_of(args).as_deref(), action_label(action))
+        let work = super::tabs::begin_action(app, &tab, Some(own), action_label(action))
             .map_err(takeover_error)?;
         let result = act_on_tab(app, action, args, &tab, &account, &work.actor);
         return result.map(|mut v| {
@@ -928,14 +1030,25 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value, mode: ApprovalMode) -> 
     }
     match action {
         "list_tabs" => {
-            let tabs = block(super::tabs::get_tabs_status(app.clone()))?;
+            // Only the caller's own tabs; the other Muse's stay invisible.
+            let mut tabs = json!(block(super::tabs::get_tabs_status(app.clone()))?);
+            if let Some(tabs) = tabs.as_array_mut() {
+                tabs.retain(|t| t["account_id"] == own);
+            }
             Ok(json!({"tabs": tabs}))
         }
         "close_tab" => {
             let tab = match opt_str(args, "tab_id") {
                 Some(t) => super::sanitize_id(t),
-                None => target_tab(app, args)?.0,
+                None => target_tab(app, args, own)?.0,
             };
+            if let Some(account) = super::pages::account_of(app, &tab) {
+                if account != own {
+                    return Err(Error::Forbidden(format!(
+                        "tab {tab} belongs to the other Muse; /close_tab only works in your own account's tabs"
+                    )));
+                }
+            }
             if super::tabs::in_takeover(app, &tab) {
                 return Err(Error::Takeover);
             }
@@ -943,11 +1056,21 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value, mode: ApprovalMode) -> 
             Ok(json!({"tab_id": tab, "closed": true}))
         }
         "call_muse" => {
-            let (tab, tab_account) = target_tab(app, args)?;
-            let agent = agent_of(args)
-                .or_else(|| opt_str(args, "to_account_id").map(super::sanitize_id))
-                .unwrap_or(tab_account);
-            if !known_ids(app).contains(&agent) {
+            // Cross-account by design (allowlisted in check_caller): any tab
+            // may be named, and the Muse called need not be the caller. With
+            // no tab or account named, the called Muse's own tab is the
+            // target — never whichever account is active.
+            let agent = agent_of(args).or_else(|| opt_str(args, "to_account_id").map(super::sanitize_id));
+            let named = opt_str(args, "tab_id").is_some() || opt_str(args, "account_id").is_some();
+            let known_agent = agent.clone().filter(|a| known.contains(a));
+            if !named && known_agent.is_none() {
+                return Err(Error::Bad(
+                    "give \"tab_id\", \"account_id\" or \"agent\": the Muse to call".into(),
+                ));
+            }
+            let (tab, tab_account) = target_tab(app, args, known_agent.as_deref().unwrap_or_default())?;
+            let agent = agent.unwrap_or(tab_account);
+            if !known.contains(&agent) {
                 return Err(Error::NotFound(format!("account {agent} does not exist")));
             }
             let message = opt_str(args, "message").map(String::from);
@@ -956,14 +1079,17 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value, mode: ApprovalMode) -> 
         }
         "attention" => {
             let message: String = str_arg(args, "message")?.chars().take(300).collect();
-            let (tab, account) = target_tab(app, args)?;
+            let (tab, account) = target_tab(app, args, own)?;
             super::tabs::request_attention(app, &tab, message.clone());
             // Desktop notification, best effort.
             super::notify::tab(app, "Muse needs you", &message, &tab);
             Ok(json!({"tab_id": tab, "account_id": account}))
         }
         "get_active_tab" => {
-            let id = active_id(app).ok_or_else(|| Error::NotFound("no active account".into()))?;
+            // Scoped to the caller: the other Muse's chat url/title and
+            // takeover tabs are not the caller's to see, whichever account
+            // the sidebar has active.
+            let id = own.to_string();
             // An account that was never opened has no page yet; don't load it just to look.
             let wv = super::webview_for(app, &id).ok();
             let url = wv.as_ref().and_then(|wv| wv.url().ok()).map(|u| u.to_string()).unwrap_or_default();
@@ -977,7 +1103,10 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value, mode: ApprovalMode) -> 
                 "title": title,
                 "visible_ids": visible_ids(app),
                 "account_ids": known_ids(app),
-                "takeover_ids": super::tabs::takeover_ids(app),
+                "takeover_ids": super::tabs::takeover_ids(app)
+                    .into_iter()
+                    .filter(|t| super::pages::account_of(app, t).as_deref() == Some(own))
+                    .collect::<Vec<_>>(),
             }))
         }
         "set_visible_accounts" => {
@@ -995,6 +1124,13 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value, mode: ApprovalMode) -> 
             let known = known_ids(app);
             if let Some(missing) = ids.iter().find(|id| !known.contains(id)) {
                 return Err(Error::NotFound(format!("account {missing} has no webview")));
+            }
+            // A caller may arrange its own view (split with the other Muse
+            // included), but may not hide itself and show only the other.
+            if !ids.iter().any(|id| id == own) {
+                return Err(Error::Forbidden(
+                    "your own account must stay visible; /set_visible_accounts cannot show only the other Muse".into(),
+                ));
             }
             // Do not hide a tab the user is working in.
             if visible_ids(app)
@@ -1063,10 +1199,18 @@ fn agent_action(app: &AppHandle, action: &str, args: &Value, mode: ApprovalMode)
             Ok(json!({"id": item.id, "to_account_id": to, "delivered_to_chat": delivered}))
         }
         "inbox" => {
-            let account = match opt_str(args, "account_id") {
-                Some(_) => account_arg("account_id")?,
-                None => agent.clone().ok_or_else(|| Error::Bad("give \"account_id\" or \"agent\"".into()))?,
-            };
+            // Own messages only: check_caller already required a known agent
+            // and refused another account's id; keep the same rule here.
+            let account = agent.clone().ok_or_else(|| {
+                Error::Forbidden("give \"agent\": your account id; /inbox only reads your own messages".into())
+            })?;
+            if let Some(id) = opt_str(args, "account_id") {
+                if super::sanitize_id(id) != account {
+                    return Err(Error::Forbidden(
+                        "that inbox belongs to the other Muse; /inbox only reads your own messages".into(),
+                    ));
+                }
+            }
             let take = args.get("take").and_then(Value::as_bool).unwrap_or(false);
             Ok(json!({"account_id": account, "messages": super::agents::inbox(app, &account, take)?}))
         }
@@ -1216,8 +1360,15 @@ fn run_steps(
                 call_args["tab_id"] = json!(t);
             }
         }
-        if let Some(a) = agent {
-            call_args["agent"] = json!(a);
+        // The plugin caller's identity carries into every step; a step may
+        // not assert a different (or any) agent of its own.
+        match agent {
+            Some(a) => call_args["agent"] = json!(a),
+            None => {
+                if let Some(call_args) = call_args.as_object_mut() {
+                    call_args.remove("agent");
+                }
+            }
         }
         if let Some(account) = pinned {
             call_args["account_id"] = json!(account);
@@ -1313,6 +1464,95 @@ mod tests {
         assert!(super::allowed_host("127.0.0.1", 8899));
         assert!(super::allowed_host("localhost", 8899));
         assert!(!super::allowed_host("evil.example", 8899));
+    }
+
+    fn known() -> Vec<String> {
+        vec!["a".into(), "b".into()]
+    }
+
+    /// Every action that opens, reads, drives, closes or reveals a tab.
+    const TAB_SCOPED: &[&str] = &[
+        "navigate", "open_tab", "back", "forward", "reload", "read_tab", "inspect", "click",
+        "type", "select", "press_key", "key", "scroll", "wait", "screenshot", "close_tab",
+        "attention", "list_tabs", "get_active_tab", "set_visible_accounts", "inbox",
+    ];
+
+    #[test]
+    fn tab_actions_refuse_a_missing_or_unknown_agent() {
+        for action in TAB_SCOPED {
+            assert!(super::check_caller(action, None, &known(), None).is_err(), "{action} with no agent");
+            assert!(
+                super::check_caller(action, Some("mallory"), &known(), None).is_err(),
+                "{action} with an unknown agent"
+            );
+            // Naming a target does not substitute for naming yourself.
+            assert!(
+                super::check_caller(action, None, &known(), Some("a")).is_err(),
+                "{action} with a target but no agent"
+            );
+        }
+    }
+
+    #[test]
+    fn default_target_is_the_agent_never_the_active_account() {
+        // No explicit target: the validated caller is the default account
+        // dispatch acts on. There is no active-account input to fall back
+        // to, and naming the other account (active or not) is refused.
+        for action in TAB_SCOPED {
+            assert_eq!(
+                super::check_caller(action, Some("a"), &known(), None),
+                Ok(Some("a".into())),
+                "{action} defaults to the caller"
+            );
+            assert!(
+                super::check_caller(action, Some("a"), &known(), Some("b")).is_err(),
+                "{action} naming the other account"
+            );
+        }
+    }
+
+    #[test]
+    fn other_accounts_tab_is_rejected_own_tab_is_ok() {
+        // `target` here is tab_id's account, resolved by explicit_target.
+        for action in ["open_tab", "navigate", "read_tab", "click", "type", "screenshot", "close_tab", "attention"] {
+            assert!(
+                super::check_caller(action, Some("a"), &known(), Some("b")).is_err(),
+                "{action} on the other Muse's tab"
+            );
+            assert_eq!(
+                super::check_caller(action, Some("a"), &known(), Some("a")),
+                Ok(Some("a".into())),
+                "{action} on its own tab"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_account_actions_pass_without_an_agent() {
+        for action in super::CROSS_ACCOUNT_ACTIONS {
+            assert_eq!(super::check_caller(action, None, &known(), None), Ok(None), "{action}");
+            // Involving the other account is the point of these.
+            assert_eq!(
+                super::check_caller(action, Some("a"), &known(), Some("b")),
+                Ok(Some("a".into())),
+                "{action} aimed at the other Muse"
+            );
+            // An unknown agent counts as none, as before.
+            assert_eq!(super::check_caller(action, Some("mallory"), &known(), None), Ok(None), "{action}");
+        }
+        for action in super::NON_TAB_ACTIONS {
+            assert_eq!(super::check_caller(action, None, &known(), None), Ok(None), "{action}");
+        }
+    }
+
+    #[test]
+    fn unknown_target_account_passes_to_its_404() {
+        // A target that is no known account is bad input, not the other
+        // Muse: dispatch still answers 404 "has no webview" / "no tab".
+        assert_eq!(
+            super::check_caller("read_tab", Some("a"), &known(), Some("ghost")),
+            Ok(Some("a".into()))
+        );
     }
 }
 
