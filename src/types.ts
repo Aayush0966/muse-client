@@ -72,6 +72,7 @@ export type Settings = {
   app_tools: boolean;
   ssh_access: boolean;
   allowed_folders: string[];
+  desktop_access: boolean;
 };
 // Mirrors View and Status in src-tauri/src/relay.rs.
 export type RelayView = {

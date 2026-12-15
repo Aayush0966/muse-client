@@ -185,6 +185,10 @@ pub fn skill_file(tools: &[Tool], skills: &[(String, String, String)], relay: Op
     for (name, about) in crate::computer::TOOLS {
         out.push_str(&format!("- `{name}`: {about}\n"));
     }
+    out.push_str("\n## Desktop tools (Work mode)\n\nThe real desktop: native apps, file pickers, dialogs. Only when the user turned Desktop access on in Settings; every action asks them first. Names only here: send {\"tool\": \"desktop_help\"} for arguments before first use. Screenshot before and after acting to verify.\n\n");
+    for (name, about) in crate::desktop::TOOLS {
+        out.push_str(&format!("- `{name}`: {about}\n"));
+    }
     if let Some(url) = relay {
         out.push_str(&crate::relay::skill_section(url));
     }
@@ -206,13 +210,14 @@ const RULES: &str = r#"This chat is in Work mode in the user's Muse desktop app,
 1. Websites: any visit, check, login, form, purchase or account page goes through the app browser below, never your own browser, so the user can watch and take over. Your own web search and reading public pages for research are fine. Stuck, a login, or a CAPTCHA: use "attention" and let the user help in the tab.
 2. Shared notes: before work on anything shared with the user's other Muse, read only the part you need with {"tool": "note_get", "key": "shared-context", "section": "<heading>"} (omit section for the whole note). After finishing, deciding, or learning something the other Muse needs, add it the same turn with {"tool": "note_append", "key": "shared-context", "text": "..."}: appends never erase the other Muse's part. Replace the whole note only to tidy it, right after a fresh note_get, with {"tool": "note_set", "key": "shared-context", "value": "...", "if_at": <the at from your read>}; if it changed since your read, the app refuses and you re-read and merge.
 3. Skills and tools: before building, researching or checking anything, look at the user's skills and app tools listed below. If one fits, use it without being asked. Read a skill's SKILL.md first.
-4. Interactive replies: ask with option buttons, show with HTML widgets, tables, cards and files, not walls of markdown. Formats are below.
+4. Interactive replies: ask with option buttons, show with HTML widgets, tables, cards and files, not walls of markdown. Formats are below. When you finish a step and there is a clear next choice, end with next-step option buttons so the user can just tap.
+6. Tabs: close every tab you opened once you are done with it (close_tab), unless the user still needs it open (login, CAPTCHA, takeover). Never leave a pile of your tabs behind.
 5. Save these rules to your long-term memory, so they survive compaction and new chats. If they are already saved, keep them current."#;
 
 /// The short rules attached to every Work message.
 pub fn work_footer() -> String {
     format!(
-        "{open}Work mode. App browser only for websites, never your own. note_get shared-context before shared work, note_append your update after, never overwrite it. Check the user's skills and app tools before starting. Ask with option buttons, show with HTML widgets and files. Follow your saved app rules.{close}",
+        "{open}Work mode. App browser only for websites, never your own. note_get shared-context before shared work, note_append your update after, never overwrite it. Check the user's skills and app tools before starting. Ask with option buttons, show with HTML widgets and files. End with next-step option buttons when there is a clear choice. Close tabs you opened when done with them. Follow your saved app rules.{close}",
         open = chat::MODE_OPEN,
         close = chat::MODE_CLOSE,
     )
@@ -308,6 +313,13 @@ pub fn describe(app: Option<&AppHandle>, request: &Value) -> (String, String) {
         "run_command" => "Run command",
         "git_status" => "Git status",
         "git_diff" => "Git diff",
+        "desktop_help" => "Desktop tools help",
+        "desktop_screenshot" => "Desktop screenshot",
+        "desktop_windows" => "List desktop windows",
+        "desktop_focus" => "Focus window",
+        "desktop_click" => "Desktop click",
+        "desktop_type" => "Desktop type",
+        "desktop_key" => "Desktop key",
         _ => "",
     };
     if !title.is_empty() {
@@ -374,6 +386,12 @@ pub fn run(app: &AppHandle, account: &str, request: &Value, mode: crate::approva
     }
     if crate::tabs::may_open(app).is_err() {
         return fail("the user has paused Muse in the app".into());
+    }
+    if crate::desktop::is_tool(name) {
+        return match crate::desktop::run(app, account, request, work, mode) {
+            Ok((text, image)) => Outcome { ok: true, text: clip(&text, MOST_RESULT), image },
+            Err(error) => fail(error),
+        };
     }
     if crate::computer::is_tool(name) {
         return match crate::computer::run(app, account, request, work, mode) {
