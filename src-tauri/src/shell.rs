@@ -870,6 +870,13 @@ mod tests {
         let out = t.call("shell_run", serde_json::json!({"command": "printf 'b\\na\\nb\\n' | sort | uniq -c; echo done >&2; pwd"})).unwrap();
         assert!(out.contains("exited 0") && out.contains("2 b") && out.contains("1 a") && out.contains("done"), "{out}");
         assert!(out.contains(t.folder.to_str().unwrap()), "starts in the first allowed folder: {out}");
+        // Output and command stay private to the user.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let job = job_dirs(&t.dir(), false).remove(0);
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&job), mode(&job.join("out")), mode(&job.join("meta.json"))), (0o700, 0o600, 0o600));
+        }
         let asked = t.asked.borrow();
         assert_eq!(asked.len(), 1);
         assert!(asked[0].contains("$ printf 'b\\na\\nb\\n' | sort | uniq -c") && asked[0].contains("Shell: bash"), "{}", asked[0]);

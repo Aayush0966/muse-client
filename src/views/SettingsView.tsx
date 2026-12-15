@@ -96,6 +96,73 @@ function Updates() {
 
 /** Folders Muse's computer tools may use. The Rust side checks each new one
  * is a real folder (not /) and stores its full path. */
+/** The full shell (shell.rs): off by default, its own switch, confirmed before it turns on. */
+function FullShell({ settings, change }: { settings: Settings; change: (patch: Partial<Settings>) => void }) {
+  const [confirming, setConfirming] = useState(false);
+  const [note, setNote] = useState("");
+  const stop = () =>
+    void invoke<number>("shell_stop_all").then(
+      (n) => setNote(n ? `Stopped ${n} running command${n === 1 ? "" : "s"}.` : "Nothing was running."),
+      (e) => setNote(String(e)),
+    );
+  return (
+    <section className="group">
+      <h2>Full shell</h2>
+      <div className="list">
+        <article className="item">
+          <div className="item-text">
+            <strong>Let Muse run shell commands, like SSH</strong>
+            <span>
+              Off by default, and separate from SSH access and the folders above. Through the relay only, in Work chats only.
+              Every command asks you first and shows exactly what will run; “this session” covers only that exact command.
+              The folders only choose where a command starts: once it runs it can do anything you can, and what it prints goes
+              to Muse. sudo is never run. Turning this off stops every running command. Each command is listed under Debug,
+              without its output.
+            </span>
+            {note && <em>{note}</em>}
+          </div>
+          {settings.shell_access || !confirming ? (
+            <Switch
+              on={settings.shell_access}
+              onChange={(on) => {
+                if (on) setConfirming(true);
+                else change({ shell_access: false });
+              }}
+              label="Full shell"
+            />
+          ) : (
+            <div className="need-actions">
+              <button
+                className="button small"
+                onClick={() => {
+                  setConfirming(false);
+                  change({ shell_access: true });
+                }}
+              >
+                Yes, allow commands that I approve
+              </button>
+              <button className="button quiet small" onClick={() => setConfirming(false)}>
+                Cancel
+              </button>
+            </div>
+          )}
+        </article>
+        {settings.shell_access && (
+          <article className="item">
+            <div className="item-text">
+              <strong>Stop all shell commands</strong>
+              <span>Ends every command Muse has running, now, and forgets “this session” approvals. The switch stays on.</span>
+            </div>
+            <button className="button small" onClick={stop}>
+              Stop all
+            </button>
+          </article>
+        )}
+      </div>
+    </section>
+  );
+}
+
 function ComputerAccess({ folders, save }: { folders: string[]; save: (folders: string[]) => Promise<void> }) {
   const [path, setPath] = useState("");
   const [error, setError] = useState("");
@@ -362,6 +429,7 @@ export function SettingsView({
         </section>
       )}
       {settings && <ComputerAccess folders={settings.allowed_folders} save={(allowed_folders) => save({ allowed_folders })} />}
+      {settings && <FullShell settings={settings} change={change} />}
       <Relay accounts={accounts} />
       <TabSharing />
       <section className="group">
