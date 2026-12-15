@@ -166,7 +166,7 @@ const PAGE_TOOLS: &str = r#"| tool | arguments |
 
 /// The skill file kept on the Muse computer. `skills` are the ones the user
 /// added: (folder, title, description).
-pub fn skill_file(tools: &[Tool], skills: &[(String, String, String)], relay: Option<&str>) -> String {
+pub fn skill_file(tools: &[Tool], skills: &[(String, String, String)], relay: Option<(&str, bool)>) -> String {
     let mut out = format!(
         "---\nname: {SKILL}\ndescription: Work mode in the user's Muse desktop app: their browser, shared notes, skills, tools and interactive replies. Read this before any website visit, check, login or form, before shared work, and whenever a skill or tool might fit.\n---\n\n# The user's Muse desktop app\n\n{RULES}\n\n## Reply formats\n\n{FORMATS}\n\n## Asking the app\n\n{HOW}\n\n## Browser tools\n\nThese act in tabs of the user's app. They never touch the chat.\n\n{PAGE_TOOLS}\n\n## Tools on the user's computer\n\nPass arguments under \"params\", for example {{\"tool\": \"git-status\", \"params\": {{\"repo\": \"~/project\"}}}}.\n\n"
     );
@@ -185,8 +185,8 @@ pub fn skill_file(tools: &[Tool], skills: &[(String, String, String)], relay: Op
     for (name, about) in crate::computer::TOOLS {
         out.push_str(&format!("- `{name}`: {about}\n"));
     }
-    if let Some(url) = relay {
-        out.push_str(&crate::relay::skill_section(url));
+    if let Some((url, shell)) = relay {
+        out.push_str(&crate::relay::skill_section(url, shell));
     }
     out.push_str("\n## Skills the user added\n\nNames only. When one might fit the task, read its SKILL.md and use it without being asked.\n\n");
     if skills.is_empty() {
