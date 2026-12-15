@@ -1000,6 +1000,9 @@ pub fn run() {
         .manage(gateway::service::Light::default())
         .manage(gateway::service::Mic::default())
         .setup(|app| {
+            // Persistent diagnostics first, so startup/login failures land
+            // in the log even if everything after this misbehaves.
+            debug::init(app.handle());
             // Localhost bridge (BRIDGE.md). Never blocks startup.
             agents::load(app.handle());
             bridge::start(app.handle().clone());
@@ -1066,6 +1069,7 @@ pub fn run() {
             tab_session::gadget_session,
             bridge::bridge_status,
             debug::debug_report,
+            debug::debug_export_logs,
             bridge::call_muse_to_tab,
             tabs::get_tabs_status,
             tabs::take_over_tab,

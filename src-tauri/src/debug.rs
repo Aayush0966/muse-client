@@ -1,9 +1,12 @@
 // The Debugger screen: one plain-text report a friend can paste when the app
-// misbehaves. Errors and actions are kept in memory only (the last 50 of
-// each), and every line goes through `redact` before it is stored or shown,
-// so tokens, passwords, cookies and auth headers never reach the report.
+// misbehaves, plus persistent rotating logs for login/WebView failures that
+// only appear on someone else's compositor/GPU. Every line goes through
+// `redact` before it is stored or shown, so tokens, passwords, cookies and
+// auth headers never reach the report or the log files.
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,6 +14,10 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager};
 
 const KEEP: usize = 50;
+/// Each log file rotates at 1 MiB and keeps two older generations, so the
+/// app log plus a sign-in log per account stay bounded on disk.
+const LOG_CAP: u64 = 1024 * 1024;
+const LOG_KEEP: u32 = 2;
 const REDACTED: &str = "[redacted]";
 
 struct Entry {
@@ -20,6 +27,7 @@ struct Entry {
 
 static ERRORS: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 static ACTIONS: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
+static LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -34,10 +42,197 @@ fn push(list: &Mutex<VecDeque<Entry>>, text: &str) {
     }
 }
 
-/// Something went wrong: printed to stderr as before, and kept for the report.
+/// Something went wrong: printed to stderr as before, kept for the report,
+/// and appended to the persistent log once it is initialised.
 pub(crate) fn error(text: &str) {
     eprintln!("{text}");
     push(&ERRORS, text);
+    append_main("error", text);
+}
+
+/// A diagnostic event worth keeping across restarts (sign-in lifecycle,
+/// WebView navigation/focus, renderer environment). Redacted, timestamped,
+/// appended to the app log; also kept in the in-memory action list.
+pub(crate) fn event(category: &str, text: &str) {
+    push(&ACTIONS, &format!("[{category}] {text}"));
+    append_main(category, text);
+}
+
+/// As `event`, plus the account's own sign-in log under its profile
+/// directory, so a friend can send just that account's login trace.
+pub(crate) fn account_event(app: &AppHandle, account: &str, category: &str, text: &str) {
+    event(category, &format!("account={} {text}", crate::sanitize_id(account)));
+    if let Ok(dir) = crate::profile_dir(app, account) {
+        append_log(&dir.join("logs").join("signin.log"), category, text);
+    }
+}
+
+fn append_main(category: &str, text: &str) {
+    let path = LOG_PATH.lock().ok().and_then(|p| p.clone());
+    if let Some(path) = path {
+        append_log(&path, category, text);
+    }
+}
+
+fn append_log(path: &Path, category: &str, text: &str) {
+    let line = format!("{} [{}] {}\n", stamp(now()), category, redact(text).replace('\n', " | "));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    rotate_if_needed(path, LOG_CAP, LOG_KEEP, line.len() as u64);
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// Shift `path` to `path.1`, `path.1` to `path.2`, … when the next line
+/// would pass `cap`. Best effort: logging must never break the app.
+fn rotate_if_needed(path: &Path, cap: u64, keep: u32, incoming: u64) {
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if size == 0 || size + incoming <= cap {
+        return;
+    }
+    for n in (1..=keep).rev() {
+        let from = if n == 1 { path.to_path_buf() } else { rotated(path, n - 1) };
+        let to = rotated(path, n);
+        let _ = std::fs::remove_file(&to);
+        let _ = std::fs::rename(&from, &to);
+    }
+}
+
+fn rotated(path: &Path, n: u32) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{n}"));
+    path.with_file_name(name)
+}
+
+/// The persistent app log: `<app data>/logs/muse-client.log`.
+pub(crate) fn log_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("logs").join("muse-client.log"))
+}
+
+/// Start persistent logging and record the environment a login/WebView
+/// failure depends on. Presence only for session/compositor variables whose
+/// values can carry socket paths; renderer switches are plain 0/1/x11.
+pub(crate) fn init(app: &AppHandle) {
+    let Some(path) = log_path(app) else { return };
+    if let Ok(mut slot) = LOG_PATH.lock() {
+        *slot = Some(path);
+    }
+    event("startup", &environment());
+}
+
+fn env_presence(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|n| format!("{n}={}", if std::env::var_os(n).is_some() { "set" } else { "unset" }))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn env_values(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|n| match std::env::var(n) {
+            Ok(v) => format!("{n}={}", v.chars().take(32).collect::<String>()),
+            Err(_) => format!("{n}=unset"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn gpu_summary() -> String {
+    let mut parts = Vec::new();
+    if Path::new("/sys/module/nvidia").exists() {
+        parts.push("nvidia-module=yes".to_string());
+        if let Ok(v) = std::fs::read_to_string("/proc/driver/nvidia/version") {
+            if let Some(first) = v.lines().next() {
+                parts.push(first.trim().to_string());
+            }
+        }
+    } else {
+        parts.push("nvidia-module=no".to_string());
+    }
+    // DRM vendor:device ids identify the GPU without probing tools.
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        let mut cards: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.starts_with("card") || name.contains('-') {
+                    return None;
+                }
+                let read = |f: &str| {
+                    std::fs::read_to_string(e.path().join("device").join(f))
+                        .map(|v| v.trim().trim_start_matches("0x").to_string())
+                        .unwrap_or_default()
+                };
+                let (vendor, device) = (read("vendor"), read("device"));
+                (!vendor.is_empty()).then(|| format!("{name}={vendor}:{device}"))
+            })
+            .collect();
+        cards.sort();
+        parts.extend(cards);
+    }
+    parts.join(" ")
+}
+
+#[cfg(target_os = "linux")]
+fn webview_versions() -> String {
+    // SAFETY: plain version getters in the linked WebKitGTK/GTK libraries.
+    let webkit = unsafe {
+        format!(
+            "{}.{}.{}",
+            webkit2gtk::ffi::webkit_get_major_version(),
+            webkit2gtk::ffi::webkit_get_minor_version(),
+            webkit2gtk::ffi::webkit_get_micro_version()
+        )
+    };
+    format!(
+        "webkitgtk={webkit} gtk={}.{}.{}",
+        gtk::major_version(),
+        gtk::minor_version(),
+        gtk::micro_version()
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn webview_versions() -> String {
+    "webkitgtk=n/a gtk=n/a".to_string()
+}
+
+fn environment() -> String {
+    let commit = option_env!("MUSE_BUILD_COMMIT").unwrap_or("unknown");
+    format!(
+        "app={} commit={} tauri={} os={} {} ({}) session={} desktop={} {} gpu[{}] {} renderer[{}]",
+        env!("CARGO_PKG_VERSION"),
+        &commit[..commit.len().min(12)],
+        tauri::VERSION,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        os_name(),
+        std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into()),
+        std::env::var("XDG_CURRENT_DESKTOP")
+            .or_else(|_| std::env::var("DESKTOP_SESSION"))
+            .unwrap_or_else(|_| "unknown".into()),
+        env_presence(&["WAYLAND_DISPLAY", "DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "NIRI_SOCKET", "SWAYSOCK"]),
+        gpu_summary(),
+        webview_versions(),
+        env_values(&[
+            "GDK_BACKEND",
+            "WEBKIT_DISABLE_DMABUF_RENDERER",
+            "WEBKIT_DISABLE_COMPOSITING_MODE",
+            "WEBKIT_DMABUF_RENDERER_FORCE_SHM",
+            "__NV_DISABLE_EXPLICIT_SYNC",
+            "LIBGL_ALWAYS_SOFTWARE",
+        ]),
+    )
+}
+
+/// Scheme, host and path only: query strings and fragments (where OAuth
+/// codes and tokens live) never reach a log line.
+pub(crate) fn safe_url(url: &url::Url) -> String {
+    format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or(""), url.path())
 }
 
 /// Something was done on this computer for Muse (computer tools, bridge).
@@ -174,6 +369,10 @@ pub(crate) fn report(app: &AppHandle) -> String {
         if option_env!("MUSE_BUILD_DIRTY").unwrap_or("").is_empty() { "" } else { ", uncommitted changes" },
     );
     let _ = writeln!(r, "OS: {} {} ({})", std::env::consts::OS, std::env::consts::ARCH, os_name());
+    let _ = writeln!(r, "Environment: {}", environment());
+    if let Some(path) = log_path(app) {
+        let _ = writeln!(r, "Log file: {} (rotates at {} MiB, {} older kept)", path.display(), LOG_CAP / 1024 / 1024, LOG_KEEP);
+    }
     let _ = writeln!(r, "Bridge: {}", crate::bridge::bridge_status());
     let settings = crate::agents::settings(app);
     let _ = writeln!(r, "SSH access: {} (setting; Work chats only)", if settings.ssh_access { "on" } else { "off" });
@@ -264,6 +463,58 @@ pub(crate) async fn debug_report(app: AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || report(&app)).await.map_err(|e| e.to_string())
 }
 
+fn tail(path: &Path, max: usize) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    if text.len() <= max {
+        return text;
+    }
+    let mut start = text.len() - max;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("[earlier lines trimmed]\n{}", &text[start..])
+}
+
+/// One file a friend can send: the diagnostics report plus the tails of the
+/// app log and each account's sign-in log, all redacted again as a whole.
+/// Written under `<app data>/logs/`; returns its path for the Debugger.
+#[tauri::command]
+pub(crate) async fn debug_export_logs(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = report(&app);
+        if let Some(path) = log_path(&app) {
+            for candidate in [rotated(&path, 1), path.clone()] {
+                if candidate.exists() {
+                    let _ = writeln!(out, "\n## Log {} \n{}", candidate.display(), tail(&candidate, 256 * 1024));
+                }
+            }
+        }
+        let ids: Vec<String> = app
+            .state::<crate::AppState>()
+            .known_ids
+            .lock()
+            .map(|k| k.iter().cloned().collect())
+            .unwrap_or_default();
+        for id in ids {
+            if let Ok(dir) = crate::profile_dir(&app, &id) {
+                let path = dir.join("logs").join("signin.log");
+                if path.exists() {
+                    let _ = writeln!(out, "\n## Sign-in log {} ({})\n{}", crate::account_label(&app, &id), path.display(), tail(&path, 128 * 1024));
+                }
+            }
+        }
+        let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("logs");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let name = format!("muse-client-diagnostics-{}.txt", stamp(now()).replace([' ', ':'], "-").trim_end_matches('Z'));
+        let path = dir.join(name);
+        std::fs::write(&path, redact(&out)).map_err(|e| e.to_string())?;
+        event("debugger", &format!("diagnostics exported to {}", path.display()));
+        Ok(path.display().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +569,30 @@ mod tests {
         assert_eq!((list.len(), list[0].text.as_str()), (KEEP, "e10"));
         assert_eq!(stamp(0), "1970-01-01 00:00:00Z");
         assert_eq!(stamp(1_765_700_000), "2025-12-14 08:13:20Z");
+    }
+    #[test]
+    fn log_rotation_caps_and_keeps_generations() {
+        let dir = std::env::temp_dir().join(format!("muse-log-rotate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("muse-client.log");
+        std::fs::write(&path, "x".repeat(100)).unwrap();
+        rotate_if_needed(&path, 100, 2, 10);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(rotated(&path, 1)).unwrap().len(), 100);
+        std::fs::write(&path, "y".repeat(100)).unwrap();
+        rotate_if_needed(&path, 100, 2, 10);
+        assert_eq!(std::fs::read_to_string(rotated(&path, 2)).unwrap().len(), 100);
+        // Under the cap: untouched.
+        std::fs::write(&path, "small").unwrap();
+        rotate_if_needed(&path, 100, 2, 10);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "small");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_url_drops_query_and_fragment() {
+        let url: url::Url = "https://muse.ai/auth/callback?code=secret&state=x#token=abc".parse().unwrap();
+        assert_eq!(safe_url(&url), "https://muse.ai/auth/callback");
     }
 }
