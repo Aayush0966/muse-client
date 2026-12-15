@@ -40,6 +40,7 @@ mod agents;
 mod approvals;
 mod bridge;
 mod computer;
+mod desktop;
 mod debug;
 mod gateway;
 mod library;

@@ -21,9 +21,12 @@ use wreq::ws::message::Message;
 pub const METHODS: &[&str] = &[
     "ping", "open", "read_tab", "click", "type", "inspect", "screenshot", "note_get", "note_append", "attention",
     "read_file", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff",
+    "desktop_help", "desktop_screenshot", "desktop_windows", "desktop_focus", "desktop_click", "desktop_type", "desktop_key",
 ];
 /// Tools that touch files or programs: they also need the SSH access switch.
 const COMPUTER: &[&str] = &["read_file", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff"];
+/// Tools that drive the real desktop: they need Desktop access on.
+const DESKTOP: &[&str] = &["desktop_help", "desktop_screenshot", "desktop_windows", "desktop_focus", "desktop_click", "desktop_type", "desktop_key"];
 
 /// Calls running or waiting per account, and per minute.
 pub const MOST_RUNNING: usize = 2;
@@ -157,6 +160,8 @@ pub struct Gates {
     pub work: bool,
     /// Settings: SSH access, needed for computer tools only.
     pub ssh: bool,
+    /// Settings: Desktop access, needed for desktop tools only.
+    pub desktop: bool,
 }
 
 /// One account's calls: open (running or waiting), and recently answered.
@@ -187,6 +192,9 @@ impl Desk {
         }
         if COMPUTER.contains(&method) && !gates.ssh {
             return Err(Refusal::Refused(crate::bridge::SSH_OFF.into()));
+        }
+        if DESKTOP.contains(&method) && !gates.desktop {
+            return Err(Refusal::Refused("Desktop access is off in the Muse app Settings".into()));
         }
         if self.open.len() >= MOST_RUNNING + MOST_WAITING {
             return Err(Refusal::Busy);
@@ -616,6 +624,7 @@ fn take_call(app: &AppHandle, id: &str, shared: &Arc<Shared>, pairing: &Pairing,
         enabled: pairing.enabled,
         work: crate::gateway::service::work_mode_now(app, id),
         ssh: crate::agents::settings(app).ssh_access,
+        desktop: crate::agents::settings(app).desktop_access,
     };
     let admitted = match shared.desk.lock() {
         Ok(mut desk) => desk.admit(&call, &tool, &params, gates, Instant::now()),
@@ -806,7 +815,7 @@ pub(crate) fn relay_unpair(app: AppHandle, account: String) -> Result<(), String
 mod tests {
     use super::*;
 
-    const ON: Gates = Gates { enabled: true, work: true, ssh: true };
+    const ON: Gates = Gates { enabled: true, work: true, ssh: true, desktop: true };
 
     fn admit(desk: &mut Desk, id: &str, tool: &str, gates: Gates, now: Instant) -> Result<(&'static str, Value), Refusal> {
         desk.admit(id, tool, &json!({}), gates, now)
@@ -988,7 +997,7 @@ mod tests {
         loop {
             let Some(Ok(Message::Text(text))) = socket.next().await else { panic!("socket closed") };
             if let Some(Incoming::Call { id, tool, params }) = incoming(text.as_str()) {
-                let gates = Gates { enabled: true, work: true, ssh: false };
+                let gates = Gates { enabled: true, work: true, ssh: false, desktop: false };
                 let (method, _) = desk.admit(&id, &tool, &params, gates, Instant::now()).unwrap();
                 assert_eq!(method, "ping");
                 desk.finish(&id);
@@ -1011,8 +1020,9 @@ mod tests {
     fn every_method_reaches_a_real_tool() {
         for method in METHODS.iter().filter(|m| **m != "ping") {
             let action = if *method == "open" { "open_tab" } else { method };
-            assert!(crate::computer::is_tool(method) || crate::bridge::is_app_action(action), "{method}");
+            assert!(crate::computer::is_tool(method) || crate::desktop::is_tool(method) || crate::bridge::is_app_action(action), "{method}");
             assert_eq!(crate::computer::is_tool(method), COMPUTER.contains(method), "{method}: COMPUTER and computer::TOOLS agree");
+            assert_eq!(crate::desktop::is_tool(method), DESKTOP.contains(method), "{method}: DESKTOP and desktop::TOOLS agree");
         }
     }
 

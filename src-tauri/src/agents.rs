@@ -99,11 +99,14 @@ pub(crate) struct Settings {
     pub(crate) ssh_access: bool,
     /// Folders Muse's computer tools may use (computer.rs). None by default.
     pub(crate) allowed_folders: Vec<String>,
+    /// Muse may see and drive the real desktop (desktop.rs): screenshot,
+    /// focus windows, click, type. Off by default; every action asks.
+    pub(crate) desktop_access: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { notify_approvals: true, notify_finished: true, keep_running: false, app_tools: true, ssh_access: false, allowed_folders: Vec::new() }
+        Settings { notify_approvals: true, notify_finished: true, keep_running: false, app_tools: true, ssh_access: false, allowed_folders: Vec::new(), desktop_access: false }
     }
 }
 

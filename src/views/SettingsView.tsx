@@ -341,6 +341,12 @@ export function SettingsView({
               on={settings.ssh_access}
               onChange={(on) => change({ ssh_access: on })}
             />
+            <Option
+              title="Desktop access"
+              about="In Work chats, Muse may see and drive your real desktop: screenshot, list and focus windows, click, type, press keys. For native apps (Discord/Vesktop, Signal), file pickers and dialogs the app browser cannot reach. Every action asks you first, showing exactly what will happen; you can Always allow a tool per account. Mouse clicks need ydotool installed with its daemon running. Off by default."
+              on={settings.desktop_access}
+              onChange={(on) => change({ desktop_access: on })}
+            />
             <article className="item">
               <div className="item-text">
                 <strong>Tools you always allow</strong>
