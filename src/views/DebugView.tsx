@@ -16,6 +16,11 @@ export function DebugView() {
     const timer = setInterval(load, 5000);
     return () => clearInterval(timer);
   }, [load]);
+  const exportLogs = () =>
+    invoke<string>("debug_export_logs").then(
+      (path) => setNote(`Saved to ${path}. Send that file to whoever is helping you.`),
+      (e) => setNote(`Could not export logs: ${e}`),
+    );
   const copy = () =>
     navigator.clipboard.writeText(report).then(
       () => setNote("Copied. Paste it to whoever is helping you."),
@@ -24,11 +29,14 @@ export function DebugView() {
   return (
     <Page
       title="Debugger"
-      intro="What the app knows about itself, for when something goes wrong. Secrets are removed before anything is shown or copied. The error and action lists live in memory only: they start empty each time the app starts."
+      intro="What the app knows about itself, for when something goes wrong. Secrets are removed before anything is shown or copied. Errors, sign-in and WebView events are also written to a rotating log file (path in the report); Export logs saves the report plus log tails as one file to send."
       actions={
         <>
           <button className="button small" onClick={load}>
             Refresh
+          </button>
+          <button className="button small" onClick={() => void exportLogs()}>
+            Export logs
           </button>
           <button className="button primary small" onClick={() => void copy()} disabled={!report}>
             Copy diagnostics
