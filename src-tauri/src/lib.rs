@@ -937,16 +937,22 @@ fn graceful_exit(app: tauri::AppHandle, code: Option<i32>) {
 
 /// Whether startup should disable WebKitGTK's DMA-BUF renderer.
 ///
-/// DMA-BUF is the broken path with NVIDIA's driver on Wayland (blank
-/// windows, and Hyprland's explicit-sync protocol error), so it stays off
-/// there; it also saves about 90 MB per web process. On Mesa (AMD/Intel)
-/// forcing it off is itself a known blank-window cause on current
-/// WebKitGTK: the fallback EGL path can abort before first paint, leaving
-/// a black window that takes no input. Leave Mesa on WebKit's own default.
-/// Any renderer variable the user set wins over this decision.
+/// DMA-BUF is the broken path when NVIDIA is the actual renderer on
+/// Wayland (blank windows, and Hyprland's explicit-sync protocol error),
+/// so it stays off there; it also saves about 90 MB per web process.
+/// A loaded NVIDIA kernel module is NOT enough: on hybrid laptops the
+/// AMD/Intel iGPU usually drives the display while NVIDIA sits idle, and
+/// forcing DMA-BUF off on Mesa is itself a known blank-window cause
+/// (friend's niri + AMD-primary + NVIDIA-module machine: auth cycle
+/// completed, muse.ai load started and never finished, black
+/// input-dead window). Only force it off when every DRM card is NVIDIA,
+/// i.e. NVIDIA is the primary/only renderer. Any renderer variable the
+/// user set wins over this decision.
 #[cfg(target_os = "linux")]
-fn disable_dmabuf_renderer(user_set_renderer: bool, nvidia_driver: bool) -> bool {
-    !user_set_renderer && nvidia_driver
+fn disable_dmabuf_renderer(user_set_renderer: bool, drm_vendors: &[&str]) -> bool {
+    !user_set_renderer
+        && !drm_vendors.is_empty()
+        && drm_vendors.iter().all(|v| *v == "10de")
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -961,9 +967,9 @@ pub fn run() {
         ]
         .iter()
         .any(|name| std::env::var_os(name).is_some());
-        // The proprietary and open NVIDIA kernel modules both register here.
-        let nvidia_driver = std::path::Path::new("/sys/module/nvidia").exists();
-        if disable_dmabuf_renderer(user_set_renderer, nvidia_driver) {
+        let vendors = debug::drm_vendors();
+        let vendor_refs: Vec<&str> = vendors.iter().map(String::as_str).collect();
+        if disable_dmabuf_renderer(user_set_renderer, &vendor_refs) {
             // SAFETY: this is the first thing the app does, on its only thread.
             unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
         }
@@ -1198,10 +1204,19 @@ mod dmabuf_tests {
     use super::disable_dmabuf_renderer;
 
     #[test]
-    fn dmabuf_off_only_for_nvidia_without_user_override() {
-        assert!(disable_dmabuf_renderer(false, true));
-        assert!(!disable_dmabuf_renderer(false, false));
-        assert!(!disable_dmabuf_renderer(true, true));
-        assert!(!disable_dmabuf_renderer(true, false));
+    fn dmabuf_off_only_for_nvidia_only_renderer_without_user_override() {
+        // NVIDIA-only machine: broken DMA-BUF path, force off.
+        assert!(disable_dmabuf_renderer(false, &["10de"]));
+        assert!(disable_dmabuf_renderer(false, &["10de", "10de"]));
+        // Hybrid AMD/Intel-primary with NVIDIA module loaded: Mesa renders,
+        // forcing off black-screens the sign-in window. Leave default.
+        assert!(!disable_dmabuf_renderer(false, &["1002"]));
+        assert!(!disable_dmabuf_renderer(false, &["1002", "10de"]));
+        assert!(!disable_dmabuf_renderer(false, &["8086", "10de"]));
+        // No DRM cards found: unknown renderer, do not guess.
+        assert!(!disable_dmabuf_renderer(false, &[]));
+        // User-set renderer variable always wins.
+        assert!(!disable_dmabuf_renderer(true, &["10de"]));
+        assert!(!disable_dmabuf_renderer(true, &["1002", "10de"]));
     }
 }
