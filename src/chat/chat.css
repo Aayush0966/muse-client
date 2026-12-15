@@ -197,6 +197,18 @@ textarea::placeholder { color: var(--faint); }
 #chats-label { overflow: hidden; text-overflow: ellipsis; }
 #chats-menu { top: calc(100% + 8px); right: 0; width: 260px; }
 #chats-menu button b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Open chats: a strip under the header, only while more than one is open.
+   Switching tabs never stops the chat left behind. */
+#chat-tabs { flex: none; display: flex; gap: 6px; padding: 0 18px 10px; overflow-x: auto; scrollbar-width: none; }
+#chat-tabs[hidden] { display: none; }
+.chat-tab { display: flex; align-items: center; gap: 7px; flex: none; max-width: 220px; height: 30px; padding: 0 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--soft); font-size: 12.5px; white-space: nowrap; transition: border-color var(--move), color var(--move), background var(--move); }
+.chat-tab:hover { border-color: var(--edge); color: var(--text); }
+.chat-tab[aria-current="true"] { background: color-mix(in srgb, var(--hue) 14%, var(--raised)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 55%, transparent); color: var(--text); }
+.chat-tab-name { overflow: hidden; text-overflow: ellipsis; }
+.tab-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--hue); }
+.tab-dot.working { animation: tab-pulse 1.2s ease-in-out infinite; }
+@keyframes tab-pulse { 50% { opacity: 0.25; } }
+#chats-menu button { flex-direction: row; align-items: center; gap: 8px; }
 .hint { flex: 1; min-width: 0; padding: 0 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: right; color: var(--faint); font-size: 11.5px; opacity: 0; transition: opacity var(--move); }
 #composer:focus-within .hint { opacity: 0.75; }
 #mic[aria-pressed="true"] { background: color-mix(in srgb, var(--bad) 18%, var(--raised)); color: var(--bad); box-shadow: inset 0 0 0 1px var(--bad); }
@@ -381,3 +393,6 @@ body.viewer-dragging iframe { pointer-events: none; }
   .who span { display: none; }
   header .mark { display: none; }
 }
+
+.chat-tab-close { opacity: .55; padding: 0 2px; border-radius: 4px; }
+.chat-tab-close:hover { opacity: 1; }

@@ -4,7 +4,23 @@ import { invoke } from "@tauri-apps/api/core";
 import { el } from "./markdown";
 import { createPicker } from "./picker";
 
-type Session = { id: string; title: string | null; unread: number | null };
+type Session = {
+  id: string;
+  title: string | null;
+  unread: number | null;
+  working?: boolean;
+  open?: boolean;
+  has_unread?: boolean;
+};
+
+/** One open chat, as the backend's tab strip describes it. */
+export type ChatTab = {
+  session: string | null;
+  title: string;
+  working: boolean;
+  unread: boolean;
+  active: boolean;
+};
 type Hit = {
   snippet: string;
   role: string;
@@ -50,14 +66,77 @@ export function createChats(
   const remove = $<HTMLButtonElement>("chat-delete");
   let sessions: Session[] = [];
 
+  // The tab strip: every chat open in this account, so a chat left working
+  // in the background stays visible and one tap away. Built here because the
+  // page markup is shared; it sits under the header and hides itself while
+  // only one chat is open, leaving the single-chat page exactly as it was.
+  const strip = document.createElement("nav");
+  strip.id = "chat-tabs";
+  strip.setAttribute("aria-label", "Open chats");
+  strip.hidden = true;
+  document.querySelector("header")?.after(strip);
+
+  function dot(working: boolean, unread: boolean): HTMLSpanElement | null {
+    if (!working && !unread) return null;
+    const mark = document.createElement("span");
+    mark.className = working ? "tab-dot working" : "tab-dot unread";
+    mark.title = working ? "Working" : "Unread";
+    return mark;
+  }
+
+  function drawTabs(tabs: ChatTab[]) {
+    strip.hidden = tabs.length < 2;
+    if (strip.hidden) return;
+    const key = JSON.stringify(tabs.map((t) => [t.session, t.title, t.working, t.unread, t.active]));
+    if (strip.dataset.key === key) return;
+    strip.dataset.key = key;
+    strip.replaceChildren(
+      ...tabs.map((tab) => {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "chat-tab";
+        row.setAttribute("aria-current", String(tab.active));
+        const name = document.createElement("span");
+        name.className = "chat-tab-name";
+        name.textContent = tab.title;
+        const mark = dot(tab.working, tab.unread);
+        if (mark) row.append(mark);
+        row.append(name);
+        const shut = document.createElement("span");
+        shut.className = "chat-tab-close";
+        shut.textContent = "×";
+        shut.title = "Close tab (chat is kept)";
+        shut.addEventListener("click", (event) => {
+          event.stopPropagation();
+          if (!event.isTrusted) return;
+          void invoke("chat_close", { session: tab.session }).catch(problem);
+        });
+        row.append(shut);
+        row.addEventListener("click", (event) => {
+          if (!event.isTrusted || tab.active) return;
+          void go(tab.session);
+        });
+        return row;
+      }),
+    );
+  }
+
   /** Rename and delete are for side chats only. */
   function show() {
     const session = current() ?? "";
     if (session && !sessions.some((s) => s.id === session)) {
       sessions.push({ id: session, title: null, unread: null });
     }
-    const items = [{ id: "", title: "Main chat" }, ...sessions.map((s) => ({ id: s.id, title: s.title || "New chat" }))];
-    const key = JSON.stringify(items.map((i) => [i.id, i.title]));
+    const items = [
+      { id: "", title: "Main chat", working: false, unread: false },
+      ...sessions.map((s) => ({
+        id: s.id,
+        title: s.title || "New chat",
+        working: !!s.working,
+        unread: !!s.has_unread,
+      })),
+    ];
+    const key = JSON.stringify(items.map((i) => [i.id, i.title, i.working, i.unread]));
     if (menu.dataset.key !== key) {
       menu.dataset.key = key;
       menu.replaceChildren(
@@ -68,6 +147,8 @@ export function createChats(
           row.dataset.session = item.id;
           const name = document.createElement("b");
           name.textContent = item.title;
+          const mark = dot(item.working, item.unread);
+          if (mark) row.append(mark);
           row.append(name);
           row.addEventListener("click", (event) => {
             if (!event.isTrusted) return;
@@ -173,5 +254,5 @@ export function createChats(
     }
   });
 
-  return { load, show, close };
+  return { load, show, close, drawTabs };
 }

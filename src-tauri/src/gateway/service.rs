@@ -1,7 +1,12 @@
 // The light chat inside the app. Each signed-in account has one connection and
 // one watcher task: it reads history (the source of truth) and approvals,
 // tells the account's chat page what changed, and feeds the same "working",
-// unread and notification signals the website view produced.
+// unread and notification signals the website view produced. Several chats of
+// one account can be open at once: the one on screen lives in `Track`'s own
+// fields (the view the page draws), the others keep their state in
+// `Track::chats` and are refreshed and answered in the background, so a chat
+// the user left keeps working — and its app-tool requests are still run —
+// while another chat is on screen.
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +49,17 @@ struct Saved {
     vm: String,
 }
 
+/// One open chat, for the tab strip over the conversation.
+#[derive(Serialize, Clone, Default, PartialEq)]
+pub(crate) struct ChatTab {
+    /// None is the main chat.
+    session: Option<String>,
+    title: String,
+    working: bool,
+    unread: bool,
+    active: bool,
+}
+
 /// Everything the chat page draws.
 #[derive(Serialize, Clone, Default, PartialEq)]
 pub(crate) struct View {
@@ -75,6 +91,36 @@ pub(crate) struct View {
     usage: Option<tally::Shown>,
     /// SSH access is on and this chat is in Work mode.
     ssh: bool,
+    /// Every chat open in this account, in the order opened.
+    tabs: Vec<ChatTab>,
+}
+
+/// One chat's own state while it is not on screen. The chat on screen keeps
+/// the same fields on `Track` itself; switching stashes and restores them, so
+/// nothing about a chat is lost by looking at another one.
+#[derive(Default, Clone)]
+struct ChatState {
+    messages: Vec<Message>,
+    limit: u32,
+    newest: i64,
+    primed: bool,
+    baseline: Option<i64>,
+    sent: Option<Instant>,
+    replied: Option<Instant>,
+    /// Tool rounds since the user last spoke in this chat.
+    rounds: u32,
+    /// Running what Muse asked for in this chat.
+    acting: bool,
+    /// Raised by Stop in this chat, so a running request is not answered.
+    halts: u64,
+    /// Muse said something here while another chat was on screen.
+    unread: bool,
+}
+
+impl ChatState {
+    fn fresh() -> Self {
+        Self { limit: PAGE_SIZE, ..Self::default() }
+    }
 }
 
 #[derive(Default)]
@@ -109,6 +155,12 @@ struct Track {
     context_checked: bool,
     /// `memory` changed and is not saved yet.
     memory_dirty: bool,
+    /// Open chats that are not on screen, by session (None is the main chat).
+    chats: HashMap<Option<String>, ChatState>,
+    /// Every open chat, in the order opened; the one on screen is in here too.
+    open: Vec<Option<String>>,
+    /// Chat names, as the session list last gave them.
+    titles: HashMap<Option<String>, String>,
 }
 
 pub(crate) struct Account {
@@ -229,6 +281,7 @@ fn account(app: &AppHandle, id: &str) -> Result<Arc<Account>> {
         deciding: Default::default(),
         track: Mutex::new(Track {
             view: View { account: id.to_string(), connection: "connecting", work_mode, ..View::default() },
+            open: vec![None],
             limit: PAGE_SIZE,
             log: saved_activity(id),
             memory,
@@ -351,6 +404,7 @@ impl Account {
                 view.status = t.statuses.get(&key).filter(|s| s.busy && ops::now_ms() - s.at_ms < STATUS_MS).cloned();
                 let mine: Vec<&Activity> = t.log.iter().filter(|a| a.session == view.session).collect();
                 view.activity = mine[mine.len().saturating_sub(SHOWN_ACTIVITY)..].iter().map(|a| (*a).clone()).collect();
+                view.tabs = tabs(t, Instant::now());
                 view
             })
             .unwrap_or_default();
@@ -391,14 +445,18 @@ impl Account {
 
     /// A record from the live subscription.
     fn observe(&self, app: &AppHandle, record: &Value) -> Effect {
-        let effect = self
+        let (effect, show) = self
             .change(|t| {
                 if record["event"].as_str().is_some_and(|e| e.starts_with("approvals.")) {
                     t.approvals_read = None;
                 }
                 let mut status = None;
                 let effect = progress::apply(record, ops::now_ms(), &mut status, &mut t.log);
+                // A background chat starting or stopping moves its tab dot,
+                // even when nothing on screen changed.
+                let mut show = false;
                 if let Some(status) = status {
+                    show = t.open.contains(&status.session);
                     if !status.busy && progress::settle(&mut t.log, &status.session, ops::now_ms()) {
                         t.log_dirty = true;
                     }
@@ -407,10 +465,10 @@ impl Account {
                     t.log_dirty = true;
                 }
                 t.view.working = is_working(t, Instant::now());
-                effect
+                (effect, show)
             })
-            .unwrap_or(Effect::Nothing);
-        if effect == Effect::Show {
+            .unwrap_or((Effect::Nothing, false));
+        if effect == Effect::Show || show {
             self.publish(app);
         }
         effect
@@ -497,6 +555,8 @@ pub(crate) fn debug_state(app: &AppHandle) -> Vec<Value> {
                     "connection": t.view.connection,
                     "error": t.view.error,
                     "session": t.view.session,
+                    "open": t.open,
+                    "tabs": tabs(t, Instant::now()),
                     "work_mode": t.view.work_mode,
                     "modes": t.memory.modes,
                     "usage": t.memory.usage,
@@ -519,7 +579,7 @@ pub(crate) fn context_changed(app: &AppHandle) {
 /// For the tab monitor: is this Muse busy, and what is it called.
 pub(crate) fn status(app: &AppHandle, id: &str) -> (bool, Option<String>) {
     existing(app, id)
-        .and_then(|a| a.change(|t| (t.view.working, t.view.name.clone())))
+        .and_then(|a| a.change(|t| (any_working(t, Instant::now()), t.view.name.clone())))
         .unwrap_or((false, None))
 }
 
@@ -528,19 +588,75 @@ pub(crate) fn avatar(id: &str) -> Option<String> {
 }
 
 fn is_working(track: &Track, now: Instant) -> bool {
+    working_now(track, &track.view.session, &track.view.messages, track.sent, track.replied, track.acting, now)
+}
+
+/// Is this chat working, on screen or not?
+fn chat_working(track: &Track, session: &Option<String>, now: Instant) -> bool {
+    if *session == track.view.session {
+        return is_working(track, now);
+    }
+    match track.chats.get(session) {
+        Some(state) => working_now(track, session, &state.messages, state.sent, state.replied, state.acting, now),
+        // Not opened yet: only a live status can say.
+        None => track
+            .statuses
+            .get(&apptools::key(session.as_deref()))
+            .is_some_and(|s| s.busy && ops::now_ms() - s.at_ms < STATUS_MS),
+    }
+}
+
+/// Any open chat working keeps the watcher on its fast cadence.
+fn any_working(track: &Track, now: Instant) -> bool {
+    is_working(track, now) || track.open.iter().any(|s| chat_working(track, s, now))
+}
+
+/// The tab strip: every open chat with its working and unread flags.
+fn tabs(track: &Track, now: Instant) -> Vec<ChatTab> {
+    let mut sessions = track.open.clone();
+    if !sessions.contains(&track.view.session) {
+        sessions.push(track.view.session.clone());
+    }
+    let reachable = !matches!(track.view.connection, "offline" | "expired" | "signed_out");
+    sessions
+        .into_iter()
+        .map(|session| {
+            let active = session == track.view.session;
+            ChatTab {
+                title: track
+                    .titles
+                    .get(&session)
+                    .cloned()
+                    .unwrap_or_else(|| if session.is_none() { "Main chat".into() } else { "New chat".into() }),
+                working: reachable && chat_working(track, &session, now),
+                unread: !active && track.chats.get(&session).is_some_and(|c| c.unread),
+                active,
+                session,
+            }
+        })
+        .collect()
+}
+
+fn working_now(
+    track: &Track,
+    session: &Option<String>,
+    messages: &[Message],
+    sent: Option<Instant>,
+    replied: Option<Instant>,
+    acting: bool,
+    now: Instant,
+) -> bool {
     let recent = |at: Option<Instant>, span: Duration| at.is_some_and(|at| now.duration_since(at) < span);
-    let drafting = track
-        .view
-        .messages
+    let drafting = messages
         .last()
         .is_some_and(|m| !m.done && ops::now_ms() - m.at_ms < 10 * 60 * 1000);
     // A send with no reply yet is still working, however long the answer
     // takes: the old five-minute cap flipped the status to "Ready" with no
     // reply and no message, so a stalled run looked finished.
-    let awaiting = track.replied.is_none() && track.sent.is_some();
+    let awaiting = replied.is_none() && sent.is_some();
     let busy = track
         .statuses
-        .get(&apptools::key(track.view.session.as_deref()))
+        .get(&apptools::key(session.as_deref()))
         .is_some_and(|s| s.busy && ops::now_ms() - s.at_ms < STATUS_MS);
     // A Muse tool started but not finished yet: the reply may already be
     // done (or old), so this is the only thing saying work is still going.
@@ -548,23 +664,27 @@ fn is_working(track: &Track, now: Instant) -> bool {
     let tool_running = track
         .log
         .iter()
-        .any(|a| a.source == "muse" && a.state == "running" && a.session == track.view.session);
-    drafting || awaiting || busy || tool_running || track.acting || recent(track.replied, SETTLE)
+        .any(|a| a.source == "muse" && a.state == "running" && &a.session == session);
+    drafting || awaiting || busy || tool_running || acting || recent(replied, SETTLE)
+}
+
+/// The messages in a history read that are news.
+fn fresh_messages(old: &[Message], primed: bool, newest: i64, messages: &[Message]) -> Vec<Message> {
+    if !primed {
+        return Vec::new();
+    }
+    // A draft becomes news once it is finished.
+    let unfinished: HashSet<i64> = old.iter().filter(|m| !m.done).map(|m| m.seq).collect();
+    messages
+        .iter()
+        .filter(|m| m.done && (m.seq > newest || unfinished.contains(&m.seq)))
+        .cloned()
+        .collect()
 }
 
 /// Fold a history read into the state; returns the messages that are new.
 fn absorb(track: &mut Track, messages: Vec<Message>, newest: i64, now: Instant) -> Vec<Message> {
-    let fresh: Vec<Message> = if track.primed {
-        // A draft becomes news once it is finished.
-        let unfinished: HashSet<i64> = track.view.messages.iter().filter(|m| !m.done).map(|m| m.seq).collect();
-        messages
-            .iter()
-            .filter(|m| m.done && (m.seq > track.newest || unfinished.contains(&m.seq)))
-            .cloned()
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let fresh = fresh_messages(&track.view.messages, track.primed, track.newest, &messages);
     if let Some(baseline) = track.baseline {
         if track.replied.is_none() && messages.iter().any(|m| chat::is_reply(m, baseline)) {
             track.replied = Some(now);
@@ -577,6 +697,85 @@ fn absorb(track: &mut Track, messages: Vec<Message>, newest: i64, now: Instant) 
     track.view.connection = "online";
     track.view.error = None;
     fresh
+}
+
+/// The same fold for a chat that is not on screen.
+fn absorb_state(state: &mut ChatState, messages: Vec<Message>, newest: i64, now: Instant) -> Vec<Message> {
+    let fresh = fresh_messages(&state.messages, state.primed, state.newest, &messages);
+    if let Some(baseline) = state.baseline {
+        if state.replied.is_none() && messages.iter().any(|m| chat::is_reply(m, baseline)) {
+            state.replied = Some(now);
+        }
+    }
+    state.newest = state.newest.max(newest);
+    state.primed = true;
+    state.messages = messages;
+    fresh
+}
+
+/// Refresh every open chat that is not on screen. The watcher runs this on
+/// its normal cadence — fast while any chat works, and at once when a live
+/// event says something changed — so a background chat's history, unread
+/// flag and app-tool requests never wait for the user to come back to it.
+/// Connection trouble is the on-screen refresh's to report; here it just
+/// leaves the chat as it was.
+async fn refresh_background(app: &AppHandle, account: &Account) {
+    let sessions: Vec<Option<String>> = account
+        .change(|t| t.open.iter().filter(|s| **s != t.view.session).cloned().collect())
+        .unwrap_or_default();
+    if sessions.is_empty() {
+        return;
+    }
+    let Ok(gateway) = account.gateway(app).await else { return };
+    for session in sessions {
+        if account.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        let limit = account
+            .change(|t| t.chats.get(&session).map(|c| c.limit).unwrap_or(PAGE_SIZE))
+            .unwrap_or(PAGE_SIZE);
+        match ops::history(&gateway, session.as_deref(), limit).await {
+            Ok((messages, newest)) => {
+                let fresh = account
+                    .change(|t| {
+                        // The user switched to it while this was loading; the
+                        // on-screen refresh owns it now.
+                        if t.view.session == session {
+                            return Vec::new();
+                        }
+                        let state = t.chats.entry(session.clone()).or_insert_with(ChatState::fresh);
+                        let fresh = absorb_state(state, messages, newest, Instant::now());
+                        if fresh.iter().any(|m| m.role == "assistant" && (m.requests.is_empty() || !m.text.is_empty())) {
+                            state.unread = true;
+                        }
+                        if fresh.iter().any(|m| m.role == "user" && m.tool_result.is_none()) {
+                            state.rounds = 0;
+                        }
+                        let key = apptools::key(session.as_deref());
+                        let counted = t.memory.usage.get(&key).cloned().unwrap_or_default();
+                        let tally = t.memory.usage.entry(key).or_default();
+                        tally.replies(&t.chats[&session].messages);
+                        t.memory_dirty |= *tally != counted;
+                        fresh
+                    })
+                    .unwrap_or_default();
+                if account.change(|t| std::mem::take(&mut t.memory_dirty)) == Some(true) {
+                    account.persist();
+                }
+                announce_background(app, account, &fresh);
+            }
+            // The side chat was deleted somewhere else: close its tab.
+            Err(e) if e.kind == Kind::Status(404) && session.is_some() => {
+                account.change(|t| {
+                    t.open.retain(|s| s != &session);
+                    t.chats.remove(&session);
+                    t.titles.remove(&session);
+                });
+                account.publish(app);
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
@@ -696,7 +895,10 @@ async fn refresh_approvals(app: &AppHandle, account: &Account, gateway: &Gateway
 fn approval_mode_for(track: &Track, approval: &Approval) -> ApprovalMode {
     let session = approval.session.as_ref().or_else(|| {
         let id = approval.message_id.as_deref()?;
-        track.view.messages.iter().any(|m| m.id == id).then_some(&track.view.session)
+        if track.view.messages.iter().any(|m| m.id == id) {
+            return Some(&track.view.session);
+        }
+        track.chats.iter().find(|(_, c)| c.messages.iter().any(|m| m.id == id)).map(|(s, _)| s)
     });
     // A question with no session anywhere is shown in the open chat, so the
     // open chat's preset decides — it is not "Ask" by default.
@@ -710,28 +912,50 @@ fn approval_mode_for(track: &Track, approval: &Approval) -> ApprovalMode {
     .unwrap_or_default()
 }
 
-/// Start whatever Muse newly asked the app to do in the open chat.
+/// Start whatever Muse newly asked the app to do, in every open chat: a
+/// background chat's tool requests run now, not when the user returns to it.
+/// Each chat waits only for its own last lot to be answered.
 fn pick_up(app: &AppHandle, account: &Arc<Account>) {
     let found = account.change(|t| {
-        // Wait until the last lot is answered.
-        if t.acting || !t.primed {
-            return None;
+        let mut moved = false;
+        let mut jobs: Vec<(Option<String>, Vec<Value>, u64)> = Vec::new();
+        if t.primed && !t.acting {
+            let session = t.view.session.clone();
+            let key = apptools::key(session.as_deref());
+            let mark = t.memory.marks.get(&key).copied();
+            let (requests, next) = apptools::due(mark, &t.view.messages, t.newest, ops::now_ms());
+            moved |= mark != Some(next);
+            t.memory.marks.insert(key, next);
+            t.acting = !requests.is_empty();
+            if !requests.is_empty() {
+                jobs.push((session, requests, t.halts));
+            }
         }
-        let session = t.view.session.clone();
-        let key = apptools::key(session.as_deref());
-        let mark = t.memory.marks.get(&key).copied();
-        let (requests, next) = apptools::due(mark, &t.view.messages, t.newest, ops::now_ms());
-        let moved = mark != Some(next);
-        t.memory.marks.insert(key, next);
-        t.acting = !requests.is_empty();
-        Some((moved, session, requests, t.halts))
+        let background: Vec<Option<String>> =
+            t.open.iter().filter(|s| **s != t.view.session).cloned().collect();
+        for session in background {
+            let Some(state) = t.chats.get_mut(&session) else { continue };
+            if state.acting || !state.primed {
+                continue;
+            }
+            let key = apptools::key(session.as_deref());
+            let mark = t.memory.marks.get(&key).copied();
+            let (requests, next) = apptools::due(mark, &state.messages, state.newest, ops::now_ms());
+            moved |= mark != Some(next);
+            t.memory.marks.insert(key, next);
+            state.acting = !requests.is_empty();
+            if !requests.is_empty() {
+                jobs.push((session, requests, state.halts));
+            }
+        }
+        (moved, jobs)
     });
-    let Some(Some((moved, session, requests, halts))) = found else { return };
+    let Some((moved, jobs)) = found else { return };
     // Saved before running, so a request is never run twice.
     if moved {
         account.persist();
     }
-    if !requests.is_empty() {
+    for (session, requests, halts) in jobs {
         tauri::async_runtime::spawn(act(app.clone(), account.clone(), session, requests, halts));
     }
 }
@@ -740,13 +964,31 @@ fn pick_up(app: &AppHandle, account: &Arc<Account>) {
 async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, requests: Vec<Value>, halts: u64) {
     let rounds = account
         .change(|t| {
-            t.rounds += 1;
-            t.view.working = true;
-            t.rounds
+            if t.view.session == session {
+                t.rounds += 1;
+                t.view.working = true;
+                t.rounds
+            } else if let Some(state) = t.chats.get_mut(&session) {
+                state.rounds += 1;
+                state.rounds
+            } else {
+                u32::MAX
+            }
         })
         .unwrap_or(u32::MAX);
+    // Stop is per chat: stopping the chat on screen does not abandon a
+    // background chat's request, and the other way round.
     let stopped = |account: &Account| {
-        account.stopped.load(Ordering::Relaxed) || account.change(|t| t.halts != halts).unwrap_or(true)
+        account.stopped.load(Ordering::Relaxed)
+            || account
+                .change(|t| {
+                    if t.view.session == session {
+                        t.halts != halts
+                    } else {
+                        t.chats.get(&session).is_none_or(|state| state.halts != halts)
+                    }
+                })
+                .unwrap_or(true)
     };
     let mut results = Vec::new();
     let mut images = Vec::new();
@@ -810,6 +1052,10 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
                         t.baseline = Some(baseline);
                         t.sent = Some(Instant::now());
                         t.replied = None;
+                    } else if let Some(state) = t.chats.get_mut(&session) {
+                        state.baseline = Some(baseline);
+                        state.sent = Some(Instant::now());
+                        state.replied = None;
                     }
                 });
             }
@@ -817,7 +1063,7 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
                 crate::debug::error(&format!("Muse app tools: could not answer: {error}"));
                 account.log(&app, Activity {
                     id: format!("app-{}", &super::conn::request_id()[..12]),
-                    session,
+                    session: session.clone(),
                     at_ms: ops::now_ms(),
                     source: "app".into(),
                     title: "Could not tell Muse the result".into(),
@@ -828,7 +1074,14 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
             }
         }
     }
-    account.change(|t| t.acting = false);
+    account.change(|t| {
+        if t.view.session == session {
+            t.acting = false;
+        } else if let Some(state) = t.chats.get_mut(&session) {
+            state.acting = false;
+        }
+    });
+    account.publish(&app);
     account.persist();
     account.wake.notify_one();
 }
@@ -905,6 +1158,28 @@ fn announce(app: &AppHandle, account: &Account, changed: &[Message]) {
     }
 }
 
+/// A background chat said something: light its tab, and tell the user the
+/// same way the on-screen chat would if they were not looking at it.
+fn announce_background(app: &AppHandle, account: &Account, changed: &[Message]) {
+    if changed.is_empty() {
+        return;
+    }
+    account.publish(app);
+    let from_muse: Vec<&Message> =
+        changed.iter().filter(|m| m.role == "assistant" && (m.requests.is_empty() || !m.text.is_empty())).collect();
+    if from_muse.is_empty() {
+        return;
+    }
+    crate::tabs::mark_unread(app, &account.id);
+    if let Some(push) = from_muse.iter().find(|m| m.push) {
+        if crate::agents::settings(app).notify_finished {
+            let who = account.view().name.unwrap_or_else(|| crate::account_label(app, &account.id));
+            let preview: String = push.text.chars().take(200).collect();
+            crate::notify::tab(app, &format!("{who} sent a message"), &preview, &account.id);
+        }
+    }
+}
+
 async fn next_live(live: &mut Option<Call>) -> Result<Option<Value>> {
     match live {
         Some(call) => call.record().await,
@@ -919,6 +1194,7 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
         let delay = match refresh(&app, &account).await {
             Ok(()) => {
                 failures = 0;
+                refresh_background(&app, &account).await;
                 pick_up(&app, &account);
                 sync_context(&app, &account).await;
                 account.persist_log();
@@ -931,7 +1207,7 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
                             .ok();
                     }
                 }
-                let working = account.change(|t| t.view.working).unwrap_or(false);
+                let working = account.change(|t| any_working(t, Instant::now())).unwrap_or(false);
                 if working {
                     Duration::from_millis(1500)
                 } else if crate::tabs::watching(&app, &account.id) {
@@ -1006,17 +1282,82 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
     }
 }
 
+/// Put the chat on screen away, whole, so coming back to it loses nothing
+/// and its work carries on meanwhile.
+fn stash(track: &mut Track) {
+    let session = track.view.session.clone();
+    if !track.open.contains(&session) {
+        track.open.push(session.clone());
+    }
+    track.chats.insert(
+        session,
+        ChatState {
+            messages: std::mem::take(&mut track.view.messages),
+            limit: track.limit,
+            newest: track.newest,
+            primed: track.primed,
+            baseline: track.baseline,
+            sent: track.sent,
+            replied: track.replied,
+            rounds: track.rounds,
+            acting: track.acting,
+            halts: track.halts,
+            unread: false,
+        },
+    );
+}
+
+/// Show a chat, opening it if it was not open. The chat left behind stays
+/// open in the background; switching never stops its stream or its tools.
 fn switch(track: &mut Track, session: Option<String>) {
+    if track.view.session == session {
+        if !track.open.contains(&session) {
+            track.open.push(session);
+        }
+        track.view.approval_mode = track.approval_modes.get(&track.view.session).copied().unwrap_or_default();
+        track.view.work_mode = apptools::work_mode(&track.memory, &apptools::key(track.view.session.as_deref()));
+        return;
+    }
+    stash(track);
+    if !track.open.contains(&session) {
+        track.open.push(session.clone());
+    }
+    // A chat opened before comes back exactly as it was left, messages and
+    // all; a new one starts empty and unprimed, as it always did.
+    let state = track.chats.remove(&session).unwrap_or_else(ChatState::fresh);
+    track.view.messages = state.messages;
+    track.limit = state.limit;
+    track.newest = state.newest;
+    track.primed = state.primed;
+    track.baseline = state.baseline;
+    track.sent = state.sent;
+    track.replied = state.replied;
+    track.rounds = state.rounds;
+    track.acting = state.acting;
+    track.halts = state.halts;
     track.view.approval_mode = track.approval_modes.get(&session).copied().unwrap_or_default();
     track.view.work_mode = apptools::work_mode(&track.memory, &apptools::key(session.as_deref()));
     track.view.session = session;
-    track.view.messages.clear();
-    track.limit = PAGE_SIZE;
-    track.newest = 0;
-    track.primed = false;
-    track.baseline = None;
-    track.sent = None;
-    track.replied = None;
+    track.view.working = is_working(track, Instant::now());
+}
+
+/// Close a chat tab: it leaves the open set (the chat itself is not
+/// deleted). Closing the shown chat shows the next open one; the last
+/// open chat stays.
+fn close(track: &mut Track, session: &Option<String>) {
+    if track.open.len() < 2 || !track.open.contains(session) {
+        return;
+    }
+    track.open.retain(|s| s != session);
+    track.chats.remove(session);
+    if &track.view.session == session {
+        let next = track.open.first().cloned().unwrap_or(None);
+        // Force the restore path: pretend we are leaving a different chat.
+        track.view.session = Some("\u{0}closing".into());
+        switch(track, next);
+        track.open.retain(|s| s.as_deref() != Some("\u{0}closing"));
+        track.chats.remove(&Some("\u{0}closing".to_string()));
+    }
 }
 
 /// Send `text` as the user.
@@ -1364,6 +1705,9 @@ pub(crate) async fn chat_delete(app: AppHandle, webview: tauri::Webview, session
     let account = account(&app, &own(&webview)?).map_err(text)?;
     ops::delete_session(&account.gateway(&app).await.map_err(text)?, &session).await.map_err(text)?;
     account.change(|t| {
+        t.open.retain(|s| s.as_deref() != Some(session.as_str()));
+        t.chats.remove(&Some(session.clone()));
+        t.titles.remove(&Some(session.clone()));
         t.approval_modes.remove(&Some(session.clone()));
         t.memory.marks.remove(&session);
         t.memory.introduced.remove(&session);
@@ -1485,11 +1829,40 @@ pub(crate) async fn chat_sessions(app: AppHandle, webview: tauri::Webview) -> st
     let main = sessions.clone().find_map(|s| {
         (s["is_thread"] == false).then(|| s["session_id"].as_str()).flatten().map(String::from)
     });
-    account.change(|t| t.main_session_id = main);
-    let sessions: Vec<Value> = sessions
+    let listed: Vec<Value> = sessions
         .filter(|s| s["archived"] != Value::Bool(true) && s["is_thread"] == Value::Bool(true))
-        .map(|s| json!({"id": s["session_id"], "title": s["title"], "unread": s["unread_count"]}))
+        .cloned()
         .collect();
+    let sessions: Vec<Value> = account
+        .change(|t| {
+            t.main_session_id = main;
+            for s in &listed {
+                if let (Some(id), Some(title)) = (s["session_id"].as_str(), s["title"].as_str()) {
+                    if !title.is_empty() {
+                        t.titles.insert(Some(id.to_string()), title.to_string());
+                    }
+                }
+            }
+            let now = Instant::now();
+            listed
+                .iter()
+                .map(|s| {
+                    let id = s["session_id"].as_str().map(String::from);
+                    let unread = t.chats.get(&id).is_some_and(|c| c.unread)
+                        || s["unread_count"].as_i64().is_some_and(|n| n > 0);
+                    json!({
+                        "id": s["session_id"],
+                        "title": s["title"],
+                        "unread": s["unread_count"],
+                        "working": chat_working(t, &id, now),
+                        "open": t.open.contains(&id),
+                        "has_unread": unread,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    account.publish(&app);
     Ok(Value::Array(sessions))
 }
 
@@ -1501,6 +1874,19 @@ pub(crate) async fn chat_switch(
 ) -> std::result::Result<(), String> {
     let account = account(&app, &own(&webview)?).map_err(text)?;
     account.change(|t| switch(t, session.filter(|s| !s.is_empty())));
+    account.publish(&app);
+    account.wake.notify_one();
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn chat_close(
+    app: AppHandle,
+    webview: tauri::Webview,
+    session: Option<String>,
+) -> std::result::Result<(), String> {
+    let account = account(&app, &own(&webview)?).map_err(text)?;
+    account.change(|t| close(t, &session.filter(|s| !s.is_empty())));
     account.publish(&app);
     account.wake.notify_one();
     Ok(())
@@ -1975,6 +2361,73 @@ mod tests {
         assert_eq!(fresh.iter().map(|m| m.seq).collect::<Vec<_>>(), [3], "a finished draft is news");
         assert!(is_working(&track, start));
         assert!(!is_working(&track, start + SETTLE));
+    }
+
+    #[test]
+    fn switching_keeps_every_open_chat() {
+        let start = Instant::now();
+        let mut track = Track { limit: PAGE_SIZE, open: vec![None], ..Track::default() };
+        absorb(&mut track, vec![message(1, "assistant", true)], 1, start);
+        track.baseline = Some(1);
+        track.sent = Some(start);
+        // Leave the main chat mid-answer for a side chat, then come back.
+        switch(&mut track, Some("side".into()));
+        assert_eq!(track.open, [None, Some("side".to_string())]);
+        assert!(track.view.messages.is_empty(), "a new chat starts empty");
+        assert!(chat_working(&track, &None, start), "the chat left behind is still working");
+        assert!(any_working(&track, start));
+        absorb(&mut track, vec![message(5, "user", true)], 5, start);
+        switch(&mut track, None);
+        assert_eq!(track.view.messages.len(), 1, "main chat came back as it was left");
+        assert!(track.primed && track.sent.is_some(), "its wait for a reply survived the switch");
+        switch(&mut track, Some("side".into()));
+        assert_eq!(track.view.messages[0].seq, 5, "the side chat kept its messages too");
+        assert_eq!(track.open.len(), 2, "switching back opens nothing twice");
+        switch(&mut track, Some("side".into()));
+        assert_eq!(track.view.messages.len(), 1, "switching to the open chat changes nothing");
+    }
+
+    #[test]
+    fn closing_a_tab_keeps_the_rest_open() {
+        let mut track = Track::default();
+        switch(&mut track, Some("a".into()));
+        switch(&mut track, Some("b".into()));
+        close(&mut track, &Some("a".into()));
+        assert_eq!(track.open, vec![None, Some("b".into())]);
+        assert_eq!(track.view.session.as_deref(), Some("b"), "closing a background tab does not move the view");
+        close(&mut track, &Some("b".into()));
+        assert_eq!(track.open, vec![None]);
+        assert_eq!(track.view.session, None, "closing the shown tab shows the next open chat");
+        close(&mut track, &None);
+        assert_eq!(track.open, vec![None], "the last open chat stays");
+    }
+
+    #[test]
+    fn background_chat_unread_and_tabs() {
+        let start = Instant::now();
+        let mut track = Track { limit: PAGE_SIZE, open: vec![None], ..Track::default() };
+        switch(&mut track, Some("side".into()));
+        switch(&mut track, None);
+        // The side chat answers while the main chat is on screen.
+        let state = track.chats.get_mut(&Some("side".to_string())).unwrap();
+        assert!(absorb_state(state, vec![message(1, "assistant", true)], 1, start).is_empty(), "old is not news");
+        let fresh = absorb_state(state, vec![message(1, "assistant", true), message(2, "assistant", true)], 2, start);
+        assert_eq!(fresh.iter().map(|m| m.seq).collect::<Vec<_>>(), [2]);
+        state.unread = true;
+        track.titles.insert(Some("side".into()), "Research".into());
+        let strip = tabs(&track, start);
+        assert_eq!(strip.len(), 2);
+        assert!(strip[0].active && strip[0].title == "Main chat" && !strip[0].unread);
+        assert!(!strip[1].active && strip[1].title == "Research" && strip[1].unread);
+        // Opening it clears the unread flag; its messages are already there.
+        switch(&mut track, Some("side".into()));
+        assert_eq!(track.view.messages.len(), 2);
+        assert!(!tabs(&track, start)[1].unread);
+        // A background chat waiting on a reply counts as working.
+        track.sent = Some(start);
+        track.replied = None;
+        switch(&mut track, None);
+        assert!(tabs(&track, start)[1].working);
     }
 
     #[test]

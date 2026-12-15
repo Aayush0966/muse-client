@@ -52,6 +52,7 @@ const COMMANDS: &[&str] = &[
     "get_history",
     "chat_sessions",
     "chat_switch",
+    "chat_close",
     "chat_decide",
     "chat_approval_mode",
     "chat_work_mode",

@@ -12,6 +12,7 @@
     "allow-get-history",
     "allow-chat-sessions",
     "allow-chat-switch",
+    "allow-chat-close",
     "allow-chat-decide",
     "allow-chat-approval-mode",
     "allow-chat-work-mode",
