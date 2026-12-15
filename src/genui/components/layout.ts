@@ -228,7 +228,7 @@ export const defs = [
         const item = h("div", "gu-acc-item");
         const head = button("", "gu-acc-head", () => {
           const open = head.getAttribute("aria-expanded") !== "true";
-          if (open && !ctx.p<boolean>("multiple")) heads.forEach((o, j) => j !== i && toggle(j, false));
+          if (open && !ctx.p<boolean>("multiple")) heads.forEach((_o, j) => j !== i && toggle(j, false));
           toggle(i, open);
         }, { "aria-expanded": "false" });
         const body = h("div", "gu-acc-body");
@@ -394,7 +394,7 @@ export const defs = [
           ctx.mount(ctx.node.children, panel);
         }
       };
-      const away = (e: Event) => !ctx.el.contains(e.target as Node) && toggle(false);
+      const away = (e: Event) => !(e.target instanceof Element && ctx.el.contains(e.target)) && toggle(false);
       document.addEventListener("pointerdown", away, true);
       ctx.onCleanup(() => document.removeEventListener("pointerdown", away, true));
       ctx.el.addEventListener("keydown", (e) => e.key === "Escape" && toggle(false));

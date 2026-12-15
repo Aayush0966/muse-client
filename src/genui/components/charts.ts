@@ -208,25 +208,26 @@ export const defs = [
           if (hoverSeries !== null) g.querySelectorAll<SVGElement>("[data-s]").forEach((n2) => n2.classList.toggle("is-dim", n2.dataset.s !== String(hoverSeries)));
           const guide = el(svg, "line", { class: "gu-guide", y1: topM, y2: topM + ih, opacity: 0 });
           const hit = el(svg, "rect", { x: left, y: topM, width: iw, height: ih, fill: "transparent", class: "gu-hit" });
-          const at = (e: PointerEvent) => {
+          const at = (e: { clientX: number }) => {
             const box = svg.getBoundingClientRect();
             const px = ((e.clientX - box.left) / box.width) * w;
             return clamp(v === "line" || v === "area" ? Math.round(n === 1 ? 0 : ((px - left) / iw) * (n - 1)) : Math.floor((px - left) / step), 0, n - 1);
           };
           hit.addEventListener("pointermove", (e) => {
-            const j = at(e);
+            const pe = e as PointerEvent;
+            const j = at(pe);
             guide.setAttribute("x1", String(x(j)));
             guide.setAttribute("x2", String(x(j)));
             guide.setAttribute("opacity", v === "line" || v === "area" ? "1" : "0");
             const box = plot.getBoundingClientRect();
-            tip.show(e.clientX - box.left, e.clientY - box.top, cat.labels[j], vis.map(({ x: sr, i }) => [sr.name, val(sr.values[j]), cat.series.length === 1 ? "var(--gu-1)" : colorOf(i)]));
+            tip.show(pe.clientX - box.left, pe.clientY - box.top, cat.labels[j], vis.map(({ x: sr, i }) => [sr.name, val(sr.values[j]), cat.series.length === 1 ? "var(--gu-1)" : colorOf(i)]));
           });
           hit.addEventListener("pointerleave", () => {
             tip.hide();
             guide.setAttribute("opacity", "0");
           });
           hit.addEventListener("click", (e) => {
-            const j = at(e);
+            const j = at(e as MouseEvent);
             select(cat.labels[j], vis.map(({ x: sr }) => sr.values[j])[0]);
           });
           return;
@@ -717,7 +718,7 @@ export const defs = [
           const top = Math.max(...wins);
           const tr = h("tr", "gu-total");
           tr.append(h("th", "gu-row-head", "Best on", { scope: "row" }));
-          wins.forEach((w, i) => tr.append(h("td", w === top && top > 0 ? "is-best" : "", `${w} of ${rows.filter((r) => r.better).length}`)));
+          wins.forEach((w) => tr.append(h("td", w === top && top > 0 ? "is-best" : "", `${w} of ${rows.filter((r) => r.better).length}`)));
           body.append(tr);
         }
         table.append(thead, body);

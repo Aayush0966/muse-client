@@ -148,7 +148,7 @@ export const defs = [
           if (p.when) col.append(h("span", "gu-hint", text(p.when, 40)));
           const ul = h("ul", "gu-phase-list");
           for (const it of (Array.isArray(p.items) ? p.items : []).slice(0, 12)) {
-            const o = isObj(it) ? it : { text: it };
+            const o: Record<string, unknown> = isObj(it) ? it : { text: it };
             ul.append(h("li", `gu-phase-item${o.done === true ? " is-done" : ""}`, text(o.text ?? o.name, 120)));
           }
           col.append(ul);
