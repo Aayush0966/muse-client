@@ -23,6 +23,7 @@ const COMMANDS: &[&str] = &[
     "relay_rotate",
     "relay_revoke",
     "relay_unpair",
+    "shell_stop_all",
     "set_account_skills",
     "browser_navigate",
     "browser_reload",

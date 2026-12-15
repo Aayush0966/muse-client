@@ -46,6 +46,7 @@ mod library;
 mod notify;
 mod pages;
 mod relay;
+mod shell;
 mod tabs;
 mod tray;
 mod update;
@@ -902,6 +903,8 @@ pub fn run() {
             // Localhost bridge (BRIDGE.md). Never blocks startup.
             agents::load(app.handle());
             bridge::start(app.handle().clone());
+            // Shell jobs that outlived the last run get their timeout watch back.
+            shell::resume();
             // Live chat status & Muse identity monitor (tabs.rs).
             tabs::start_monitor(app.handle().clone());
             #[cfg(target_os = "linux")]
@@ -978,6 +981,7 @@ pub fn run() {
             relay::relay_rotate,
             relay::relay_revoke,
             relay::relay_unpair,
+            shell::shell_stop_all,
             set_account_skills,
             browser_navigate,
             browser_reload,

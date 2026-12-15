@@ -54,9 +54,9 @@ pub(crate) fn is_tool(name: &str) -> bool {
 }
 
 /// Programs the app never runs, whoever asks.
-const NEVER: &[&str] = &["sudo", "sudoedit", "doas", "su", "pkexec", "run0"];
+pub(crate) const NEVER: &[&str] = &["sudo", "sudoedit", "doas", "su", "pkexec", "run0"];
 /// Programs that delete, overwrite, or change permissions or processes.
-const DESTRUCTIVE: &[&str] = &[
+pub(crate) const DESTRUCTIVE: &[&str] = &[
     "rm", "rmdir", "mv", "cp", "dd", "shred", "chmod", "chown", "chgrp", "kill", "killall", "pkill", "truncate", "unlink",
     "ln", "fdisk", "parted", "wipefs", "systemctl", "reboot", "shutdown", "poweroff", "halt", "crontab", "install", "rsync",
 ];
@@ -71,9 +71,9 @@ const WRAPPERS: &[&str] = &[
     "watch", "flock", "setsid", "script", "busybox", "python", "python3", "perl", "ruby", "node",
 ];
 /// find options that write or run something.
-const FIND_ACTS: &[&str] = &["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"];
+pub(crate) const FIND_ACTS: &[&str] = &["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"];
 const GIT_READ: &[&str] = &["status", "diff", "log", "show", "ls-files", "rev-parse", "blame", "shortlog", "describe"];
-const GIT_DESTRUCTIVE: &[&str] = &[
+pub(crate) const GIT_DESTRUCTIVE: &[&str] = &[
     "push", "reset", "clean", "checkout", "restore", "rm", "mv", "rebase", "filter-branch", "filter-repo", "gc", "prune",
     "reflog", "update-ref", "branch", "tag", "stash", "switch",
 ];
@@ -95,7 +95,7 @@ enum Class {
     Never,
 }
 
-fn base(word: &str) -> &str {
+pub(crate) fn base(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
@@ -311,13 +311,13 @@ fn shown(argv: &[String]) -> String {
         .join(" ")
 }
 
-struct Place {
+pub(crate) struct Place {
     folders: Vec<PathBuf>,
     blocked: Vec<PathBuf>,
 }
 
 impl Place {
-    fn of(app: &AppHandle) -> Place {
+    pub(crate) fn of(app: &AppHandle) -> Place {
         let folders = crate::agents::settings(app)
             .allowed_folders
             .iter()
@@ -332,11 +332,11 @@ impl Place {
         Place { folders, blocked }
     }
 
-    fn home(&self) -> Result<&Path, String> {
+    pub(crate) fn home(&self) -> Result<&Path, String> {
         self.folders.first().map(PathBuf::as_path).ok_or_else(|| NO_FOLDERS.to_string())
     }
 
-    fn resolve(&self, raw: &str) -> Result<PathBuf, String> {
+    pub(crate) fn resolve(&self, raw: &str) -> Result<PathBuf, String> {
         resolve_in(raw, self.home()?, &self.folders, &self.blocked)
     }
 }
@@ -369,7 +369,7 @@ fn preset_approves(mode: ApprovalMode, class: Class) -> bool {
     mode == ApprovalMode::All && class != Class::Destructive && class != Class::Never
 }
 
-fn short(text: &str, most: usize) -> String {
+pub(crate) fn short(text: &str, most: usize) -> String {
     match text.char_indices().nth(most) {
         Some((at, _)) => format!("{}…", &text[..at]),
         None => text.to_string(),
