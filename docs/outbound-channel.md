@@ -1,6 +1,59 @@
 # Outbound tool channel (design)
 
-Status: T2 chosen (2026-12-15). Relay, app client, pairing UI and all 17 methods are built and tested locally (slices 1 to 3); deploy and the live test are still to come.
+Status: T2 chosen (2026-12-15). Relay, app client, pairing UI and all 21 methods (the 17 original, and the 4 shell tools) are built and tested locally; deploy and the live test are still to come.
+
+## Full shell: security note (read this first)
+
+Status: built and tested locally, 2026-12-15 (no live relay test; nothing deployed). This note comes first because the full shell is the most dangerous thing the relay can carry.
+
+### What it is
+
+Four more relay tools: `shell_run`, `shell_poll`, `shell_kill` and `shell_list`. `shell_run` runs a command line in a real shell (bash, fish or sh) as the user who runs the app, with pipes, redirects, environment variables and background jobs. That is the same reach as an SSH session into this computer. It is not the `run_command` tool: that one has no shell, only runs programs inside the allowed folders, and checks the path arguments. The shell does none of that.
+
+### What the folder allowlist does not do
+
+The allowed folders (Settings, Computer access) choose where a shell starts. They do not confine it. Once a shell runs, `cd /`, `cat ~/.ssh/id_ed25519`, `curl`, or a script Muse wrote an hour ago all work, and no check in this app can see inside a shell command and stop them. The same goes for the secret-file rule: it guards `read_file`, not `cat`. The only things that hold are the gates below, and above all the approval prompt. If the user approves a command, it runs with the user's full rights.
+
+### Who could ask for a command
+
+Anyone who holds the caller secret for a paired slot, and anyone who can make Muse write to the relay: that includes a web page or file that Muse reads and that carries a prompt injection ("run this command to fix the page"), and the relay's Cloudflare account. The app cannot tell Muse's real intent from an injected one. So no command may run unseen.
+
+### Gates, all of which must hold on every call
+
+1. The relay switch for that account is on (existing).
+2. **Full shell** is on in Settings. It is off by default, it is a separate switch from SSH access and from the allowed folders, and turning it on needs a confirmation that names the risk. It is not set by `/ssh on`, by pairing, or by the Approve all preset.
+3. The account's open chat is in Work mode. Chat mode refuses.
+4. The slot's account is the account that owns the job. `shell_poll`, `shell_kill` and `shell_list` see only that account's jobs.
+5. The app tools switch is on and Muse is not paused (existing).
+6. Every `shell_run` asks the user and shows the exact command, shell, folder and extra environment. Control characters, escape codes and bidirectional marks are shown as visible escapes, and a command too long to show in full is refused, never cut. The Approve all preset does not apply to the shell.
+7. **Session approval** (the "Allow for this session" button) covers only that exact command, shell, folder and environment, only until the app restarts, the shell is turned off, or Stop all is pressed. It is never offered for a destructive command.
+8. **Destructive** commands (`rm`, `mv`, `dd`, `chmod`, `kill`, `git push|reset|clean|checkout…`, `find -delete`, redirects that overwrite, piping into a shell, and the other words in the destructive list of `computer.rs`) are marked in red and always ask. The check over-matches on purpose: a harmless command that is marked costs one extra click, a missed one costs data. It is word matching and cannot see through `eval`, variables or encoded text, so it is a warning for the user, and not a barrier. The barrier is that every command asks.
+9. The approval is checked again after the user answers and before the process starts, so turning the shell off while a question waits cancels it.
+10. Caps: 10 starts a minute and 4 running jobs per account, a lifetime of 1 hour at most (default 2 minutes for a foreground command and 10 minutes for a background one, then killed), output 16 MiB per job (the job is killed past it), 6 000 bytes returned per call (12 000 at most), 8 000 bytes of command, 30 finished jobs kept for 24 hours.
+
+### sudo and passwords
+
+`sudo`, `su`, `doas`, `pkexec` and `run0` are refused by name anywhere in the command line. Jobs run in their own session with no terminal and no stdin, so a password prompt could not be shown to the user anyway, and the app never takes a password from Muse, stores one, or passes one on. Showing a visible prompt to the user is not possible without a terminal, so the answer is refusal. The word match is a convenience: a command that hides the word (`$(printf su)do`), or a sudoers rule with NOPASSWD, still gets past it, which is why the approval prompt is the real gate.
+
+### Secrets
+
+The shell starts with the app's environment minus every variable whose name looks secret (the same `secret_env` rule the other computer tools use). It cannot be prevented from reading files. Command lines the user approves can themselves hold secrets, so the Debugger log keeps a redacted copy (bearer tokens, `key=value` pairs with a secret-looking key, long random strings are replaced with `***`) cut to 200 characters, and never any output. Output is kept on disk for the job's life in a folder only the user can read (mode 700, files 600) and is returned to Muse, which means it goes to Muse's servers. The user should not approve commands that print secrets.
+
+### Kill switch
+
+Turning Full shell off in Settings stops every running shell job at once and cancels waiting questions. A **Stop all shell commands** button does the same without turning the switch off. Revoking the relay, pausing Muse, and quitting the app each stop new calls. Jobs survive an app restart only so Muse can poll them; on the next start the watchdog (timeout and output cap) resumes at once, and the user can still stop them from Settings.
+
+### What this does not protect against
+
+- A command the user approves is run as written, with the user's rights.
+- A malicious or compromised model can ask for something that looks harmless and is not, and the user has to read the prompt. The prompt shows the whole command so that reading is possible; it cannot make the user read it.
+- While the app is not running nothing enforces a job's timeout or output cap; the watchdog resumes when the app starts. A job also keeps running after the call returns, or after the app quits. It was approved, so it runs, but it is visible under shell_list, in Settings, and can be stopped there.
+- Linux only: jobs are tracked through `/proc` and started with `setsid`; killing reaches the job's process group, so a program that starts a new session of its own survives.
+- Output returned to Muse leaves the computer.
+
+### Acceptance
+
+Each has a test in `shell.rs` or `relay.rs`, run with `cargo test --lib`: git status (`git_status_works_in_a_folder`), a pipe (`a_pipe_runs_in_a_real_shell_and_asks_first`), a long job that is polled (`a_long_job_is_polled_to_the_end_and_survives_a_new_host`), a killed job (`a_job_is_killed_and_its_whole_group_dies`), a Chat-mode refusal and a switch-off refusal (`the_shell_needs_its_own_switch_and_work_mode` at the relay desk, `the_gate_refuses_before_any_question_and_again_after_it` in the shell). The tests start real shells in a temporary folder with a stand-in for the app, and never touch the real settings or `~/.config/muse-client`. No live relay test happens before the user deploys.
 
 ## Goal
 
@@ -210,6 +263,8 @@ Only these, each mapped to an `apptools::run` request `{"tool", ...params}`:
 - Notes: `note_get`, `note_append`
 - Computer: `read_file`, `list_dir`, `write_file`, `edit_file`,
   `run_command`, `git_status`, `git_diff`
+- Full shell: `shell_run`, `shell_poll`, `shell_kill`, `shell_list` (see
+  "Full shell: how it works" below)
 - `attention`, and `ping` (answers `pong` and runs nothing)
 
 The relay checks only that the name is well formed. The app owns the list.
@@ -224,7 +279,10 @@ The relay checks only that the name is well formed. The app owns the list.
    `attention` and `ping` do not depend on it. The bridge's all-or-nothing
    SSH gate blocked browser work over SSH; the relay keeps the gates split.
 6. At most 2 running and 16 waiting, and 60 a minute (`busy`).
-7. `apptools::run(app, account, request, ApprovalMode::Ask, true)`: app-tools
+7. **Shell tools only:** the Full shell switch is on (not SSH access). They run
+   in `shell.rs` and never in `apptools::run`, so chat blocks and the
+   localhost bridge cannot reach them.
+8. Other tools: `apptools::run(app, account, request, ApprovalMode::Ask, true)`: app-tools
    switch, pause, folder allowlist, secret files refused, `sudo` never,
    approvals for writes and destructive commands, result caps (4 000 chars
    by default, 12 000 at most).
@@ -282,3 +340,21 @@ Muse, and revoke.
 See [relay-deploy.md](relay-deploy.md): prerequisites, stop points, the admin
 secret, deploy, enroll, pairing, verification gates, rollback and known
 limits. Nothing deploys before the user says so.
+
+## Full shell: how it works
+
+Tools, sent as `{"id", "tool", "params"}` like any relay call:
+
+| tool | params | answer |
+|---|---|---|
+| `shell_run` | `command`; `cwd?` (an allowed folder, default the first); `shell?` (`bash` default, `fish`, `sh`); `env?` (object); `timeout?` (seconds, at most 3600); `background?` | the job's state and the end of its output (or the start, if still running) |
+| `shell_poll` | `job`; `offset?` (byte; omitted: the end); `wait_secs?` (up to 20); `max_bytes?` (up to 12 000) | state and output, with the next offset |
+| `shell_kill` | `job` | the state after TERM, then KILL after 3 s |
+| `shell_list` | none | this account's jobs |
+
+- A command runs as `setsid sh -c <wrapper> muse-job <shell> <command> <exit file>`. The wrapper runs `<shell> -c <command>` (no profile loaded), ignores HUP, and writes the exit code to a file. Output (stdout and stderr, in order) goes to a file. Both files and `meta.json` sit in `~/.config/muse-client/shell/<account>/<job>/` (folder 700, files 600).
+- A job's state comes from those files and `/proc/<pid>` (the pid and start time must match), never from memory, so a restarted app finds its jobs again. States: running, exited N, killed (why), lost (gone without an exit code: the computer restarted, or SIGKILL).
+- A foreground `shell_run` waits up to 45 s (less if the user took long to approve, so it ends before the relay's 120 s). Past that it goes on as a job and the answer says so, with the poll call to use. Muse must not start it again.
+- The environment is the app's, minus secret-looking names, plus `TERM=dumb`, `NO_COLOR=1`, `PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, plus `env`. `LD_*`, `BASH_ENV`, `ENV`, `PROMPT_COMMAND`, `SHELLOPTS`, `BASHOPTS`, `PS4` and `IFS` cannot be set.
+- Settings, Full shell: the switch (asks to confirm when turning on) and "Stop all". Debug report: a "Full shell: on|off" line, and one action line per command, per end and per refusal.
+- The skill file that the app writes for Muse describes the shell tools only while the switch is on.

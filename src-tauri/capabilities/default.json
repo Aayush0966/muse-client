@@ -62,6 +62,7 @@
     "allow-reset-permissions",
     "allow-update-state",
     "allow-update-run",
-    "allow-update-restart"
+    "allow-update-restart",
+    "allow-shell-stop-all"
   ]
 }
