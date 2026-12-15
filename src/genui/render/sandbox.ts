@@ -26,24 +26,39 @@ export const MOST_HTML = 400_000;
 /** Seconds off screen before the frame is unloaded. */
 const IDLE_MS = 45_000;
 
+/** Runs inside the frame: proves it loaded and reports its height. The parent
+    listens for both; a frame that never reports never loaded. */
+const REPORTER = `<script>(function(){function report(){try{var h=document.documentElement?document.documentElement.scrollHeight:0;if(h>0)parent.postMessage({height:h},"*")}catch(e){}}function ready(){try{parent.postMessage({ready:true},"*")}catch(e){}}ready();window.addEventListener("load",function(){ready();report()});if(typeof ResizeObserver!=="undefined"&&document.documentElement){try{new ResizeObserver(report).observe(document.documentElement)}catch(e){}}})();</script>`;
+
 /** The document with its policy first, so no script of Muse's can run before it. */
 export function guarded(html: string): string {
   const meta = `<meta http-equiv="Content-Security-Policy" content="${POLICY}">`;
   const doctype = /^\s*<!doctype[^>]*>/i.exec(html.slice(0, 200));
-  return doctype ? `${doctype[0]}${meta}${html.slice(doctype[0].length)}` : `<!doctype html>${meta}${html}`;
+  return doctype ? `${doctype[0]}${meta}${REPORTER}${html.slice(doctype[0].length)}` : `<!doctype html>${meta}${REPORTER}${html}`;
 }
 
 const frames = new Map<Window, HTMLIFrameElement>();
 let listening = false;
 
-/** One listener for every frame: a number is accepted as a height, nothing else. */
+/** Frames that reported back. A frame that never reports never loaded. */
+const readyFrames = new Set<Window>();
+
+/** One listener for every frame: a height, or a ready signal, nothing else. */
 function listen() {
   if (listening) return;
   listening = true;
   window.addEventListener("message", (event) => {
-    const frame = event.source ? frames.get(event.source as Window) : undefined;
-    const height = (event.data as { height?: unknown } | null)?.height;
-    if (!frame || typeof height !== "number" || !Number.isFinite(height)) return;
+    const source = event.source as Window | null;
+    if (!source) return;
+    const data = (event.data ?? null) as { height?: unknown; ready?: unknown } | null;
+    if (data?.ready === true) {
+      readyFrames.add(source);
+      return;
+    }
+    const frame = frames.get(source);
+    if (!frame) return;
+    const height = data?.height;
+    if (typeof height !== "number" || !Number.isFinite(height)) return;
     frame.style.height = `${Math.min(900, Math.max(120, Math.round(height)))}px`;
     frame.dispatchEvent(new Event("gu-size"));
   });
@@ -61,21 +76,27 @@ export function htmlFrame(html: string, opts: { allowed: boolean; resized?: () =
   let frame: HTMLIFrameElement | null = null;
   let observer: IntersectionObserver | undefined;
   let idle: ReturnType<typeof setTimeout> | undefined;
+  let watchTimer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
 
   const stop = () => {
     clearTimeout(idle);
+    clearTimeout(watchTimer);
     observer?.disconnect();
-    if (frame?.contentWindow) frames.delete(frame.contentWindow);
+    if (frame?.contentWindow) {
+      frames.delete(frame.contentWindow);
+      readyFrames.delete(frame.contentWindow);
+    }
     frame = null;
   };
 
   const start = () => {
     if (closed) return;
     wrap.replaceChildren();
-    const f = h("iframe", "", undefined, { sandbox: "allow-scripts", title: "Interactive reply from Muse", referrerpolicy: "no-referrer", allow: "", loading: "lazy" });
-    f.srcdoc = guarded(html);
+    const f = h("iframe", "", undefined, { sandbox: "allow-scripts", title: "Interactive reply from Muse", referrerpolicy: "no-referrer", allow: "" });
+    let loaded = false;
     f.addEventListener("load", () => {
+      loaded = true;
       if (f.contentWindow) frames.set(f.contentWindow, f);
     });
     f.addEventListener("gu-size", () => opts.resized?.());
@@ -91,6 +112,27 @@ export function htmlFrame(html: string, opts: { allowed: boolean; resized?: () =
     );
     wrap.append(bar, f);
     frame = f;
+    // Set the document after the frame is in the page: some engines will not
+    // load srcdoc set on a detached frame. If the frame never loads, set it
+    // once more; if it still stays silent, say so instead of a blank box.
+    // A frame that loaded but whose reporter stays silent (its own content
+    // policy blocking inline scripts) is left alone: its content is visible.
+    f.srcdoc = guarded(html);
+    let tries = 0;
+    const watch = () => {
+      if (closed || frame !== f) return;
+      if (f.contentWindow && readyFrames.has(f.contentWindow)) return;
+      if (loaded) return;
+      if (tries === 0) {
+        tries = 1;
+        f.srcdoc = guarded(html);
+        watchTimer = setTimeout(watch, 2500);
+      } else {
+        stop();
+        note("Visualisation failed to load.", ["Try again", start]);
+      }
+    };
+    watchTimer = setTimeout(watch, 2500);
     if (typeof IntersectionObserver !== "undefined") {
       observer = new IntersectionObserver((entries) => {
         const on = entries.some((e) => e.isIntersecting);
