@@ -382,12 +382,22 @@ pub(crate) fn tab_builder(
     url: WebviewUrl,
 ) -> Result<WebviewBuilder<tauri::Wry>, String> {
     let dir = profile_dir(app, account)?;
+    // Every tab of the account (chat, page tabs, and sized popups the
+    // engine creates from them) shares this one profile directory, so
+    // cookies and localStorage (e.g. Discord's auth token) are the
+    // account's. Never change this path: it would orphan every login.
+    let (title_app, title_id) = (app.clone(), id.to_string());
     let builder = WebviewBuilder::new(webview_label(id), url)
         .data_directory(dir)
         .general_autofill_enabled(true)
-        // Tabs panel: page titles and loads (tabs.rs).
-        .on_document_title_changed(|wv, title| {
-            tabs::title_changed(wv.app_handle(), wv.label(), title)
+        // Tabs panel: page titles and loads (tabs.rs). A title change
+        // also catches SPA route changes (no page load fires), so it
+        // re-saves the tab list, debounced.
+        .on_document_title_changed(move |wv, title| {
+            tabs::title_changed(wv.app_handle(), wv.label(), title);
+            if pages::is_page_id(&title_id) {
+                pages::save_debounced(&title_app);
+            }
         })
         .on_page_load(|wv, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
@@ -401,6 +411,16 @@ pub(crate) fn tab_builder(
             .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
             .on_download(|_, _| false));
     }
+    // Save the tab list after navigations too (debounced; the delay
+    // lets the reported URL catch up). Full loads already save via
+    // tabs::page_loaded; this covers redirects and history moves.
+    let (nav_app, nav_id) = (app.clone(), id.to_string());
+    let builder = builder.on_navigation(move |_url| {
+        if pages::is_page_id(&nav_id) {
+            pages::save_debounced(&nav_app);
+        }
+        true
+    });
     // Grant microphone & autoplay permissions for https://muse.ai so voice
     // calls and dictation work (Linux WebKitGTK defaults permissions to Deny).
     let builder = builder.on_permission_request(|wv, kind| {
@@ -877,6 +897,44 @@ fn register_hotkey(app: &tauri::App) -> Result<(), String> {
     app.global_shortcut().register(toggle).map_err(|e| e.to_string())
 }
 
+/// Set once the graceful-exit sequence has started, so the exit it
+/// finally requests is let through instead of intercepted again.
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+/// Quit without losing web storage. Page tabs keep logins in the
+/// account profile (cookies + localStorage, e.g. Discord's token),
+/// and WebKit flushes localStorage asynchronously: a bare exit drops
+/// whatever had not reached disk yet. So: save the tab list, close
+/// every tab webview (chat and page) and any sign-in window, give the
+/// engine a bounded moment to flush, then exit with the original code
+/// (preserving app.restart()'s relaunch code). Runs on its own thread
+/// from the ExitRequested handler; the wait is fixed, so quit can
+/// never hang on a stuck webview.
+fn graceful_exit(app: tauri::AppHandle, code: Option<i32>) {
+    pages::save(&app);
+    gateway::signin::close(&app, None);
+    let mut ids: Vec<String> = app
+        .state::<AppState>()
+        .known_ids
+        .lock()
+        .map(|known| known.iter().cloned().collect())
+        .unwrap_or_default();
+    ids.extend(pages::all(&app).into_iter().map(|p| p.id));
+    let mut closed = 0;
+    for id in ids {
+        if let Some(wv) = app.get_webview(&webview_label(&id)) {
+            if wv.close().is_ok() {
+                closed += 1;
+            }
+        }
+    }
+    let _ = closed;
+    // Bounded flush wait: the shell webview's own storage (account
+    // list) flushes asynchronously too, and it stays open until exit.
+    std::thread::sleep(Duration::from_secs(1));
+    app.exit(code.unwrap_or(0));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // WebKit's GPU buffer sharing costs about 90 MB per web process, which a
@@ -890,6 +948,24 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(target_os = "linux")]
     let builder = builder.manage(tab_session::Sessions::default());
+    // One process only: a second launch must not open the same profile
+    // directories (two WebKit contexts on one profile can corrupt or
+    // overwrite each other's storage, and the tray-hidden first copy
+    // made that easy to hit). A second launch just focuses the
+    // running window. Gadget/tab-session runs are exempt: they are
+    // deliberately separate processes.
+    #[cfg(desktop)]
+    let builder = if std::env::var_os("MUSE_CLIENT_GADGET").is_some() {
+        builder
+    } else {
+        builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
+    };
     builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -947,6 +1023,9 @@ pub fn run() {
                 .spawn(move || loop {
                     std::thread::sleep(Duration::from_secs(60));
                     pages::sleep_idle(&sleeper);
+                    // Belt and braces for SPA navigations that fired
+                    // neither a load nor a title change.
+                    pages::save(&sleeper);
                 })
                 .map_err(|e| e.to_string())?;
             // System tray and the global hotkey: best effort, never fatal.
@@ -1015,6 +1094,7 @@ pub fn run() {
             gateway::service::get_history,
             gateway::service::chat_sessions,
             gateway::service::chat_switch,
+            gateway::service::chat_close,
             gateway::service::chat_decide,
             gateway::service::chat_approval_mode,
             gateway::service::chat_work_mode,
@@ -1048,8 +1128,27 @@ pub fn run() {
             gateway::service::chat_local_decide,
             gateway::service::chat_clipboard_image
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| match event {
+            // Every quit path lands here: tray Quit (app.exit), last
+            // window closing, app.restart(). Intercept the first one
+            // and shut the webviews down gracefully (graceful_exit)
+            // so profile storage reaches disk; let the exit that
+            // sequence requests through untouched.
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                if !EXITING.swap(true, Ordering::Relaxed) {
+                    api.prevent_exit();
+                    let app = app.clone();
+                    std::thread::spawn(move || graceful_exit(app, code));
+                }
+            }
+            // Last resort if exit bypassed the handler: the tab list
+            // still saves (last_url/pending make it safe even with
+            // the webviews already gone).
+            tauri::RunEvent::Exit => pages::save(app),
+            _ => {}
+        });
 }
 
 #[cfg(test)]
