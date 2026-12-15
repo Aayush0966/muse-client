@@ -361,8 +361,45 @@ function build(tokens: Token[], parent: Node, open: Open) {
   }
 }
 
-export function markdown(text: string, open: Open): DocumentFragment {
+/** Builds a `muse-ui` block, or returns null to show it as plain code. */
+export type UiHook = (index: number, source: string, complete: boolean) => HTMLElement | null;
+
+/** A fenced block is closed when its last line is a fence of its own. */
+function fenceClosed(raw: string): boolean {
+  const lines = raw.trimEnd().split("\n");
+  return lines.length > 1 && /^ {0,3}(`{3,}|~{3,})\s*$/.test(lines[lines.length - 1]);
+}
+
+export function markdown(text: string, open: Open, ui?: UiHook): DocumentFragment {
   const out = document.createDocumentFragment();
-  build(marked.lexer(text, { gfm: true, breaks: true }), out, open);
+  const tokens = marked.lexer(text, { gfm: true, breaks: true });
+  if (!ui) {
+    build(tokens, out, open);
+    return out;
+  }
+  // Only a block at the top of the message is interactive: one inside a list
+  // or a quote is shown as the code it is.
+  let index = 0;
+  let plain: Token[] = [];
+  const flush = () => {
+    build(plain, out, open);
+    plain = [];
+  };
+  for (const token of tokens) {
+    const lang = token.type === "code" ? ((token as Tokens.Code).lang ?? "").split(/\s/)[0].toLowerCase() : "";
+    if (lang !== "muse-ui") {
+      plain.push(token);
+      continue;
+    }
+    const node = ui(index, (token as Tokens.Code).text, fenceClosed(token.raw));
+    if (!node) {
+      plain.push(token);
+      continue;
+    }
+    index++;
+    flush();
+    out.appendChild(node);
+  }
+  flush();
   return out;
 }

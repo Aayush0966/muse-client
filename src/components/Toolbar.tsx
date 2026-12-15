@@ -77,7 +77,7 @@ export function Toolbar({
       />
       {page && <TabActivity muses={tab.muses} accounts={accounts} compact />}
       <button
-        className={`button drive${tab?.takeover ? " warn" : ""}`}
+        className={`button drive${tab?.takeover ? " warn" : tab?.working && page ? " live" : ""}`}
         disabled={!tab}
         onClick={() => void invoke(tab?.takeover ? "release_tab" : "take_over_tab", { tabId }).catch(console.error)}
         title={tab?.takeover ? "Hand this tab back to Muse" : "Stop Muse acting in this tab"}

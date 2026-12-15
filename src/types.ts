@@ -88,7 +88,7 @@ export type RelayView = {
   enroll: string;
   status: { state: "off" | "connecting" | "connected" | "disconnected"; since: number; error: string | null; calls: number };
 };
-export type View = "skills" | "shared" | "usage" | "settings" | "debug";
+export type View = "skills" | "shared" | "activity" | "workspace" | "playground" | "usage" | "settings" | "debug";
 // Mirrors State in src-tauri/src/update.rs.
 export type UpdateState = {
   phase: "idle" | "checking" | "confirm" | "downloading" | "installed" | "current" | "blocked" | "failed";

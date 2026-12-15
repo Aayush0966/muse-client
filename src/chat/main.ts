@@ -8,6 +8,8 @@ import "@fontsource-variable/newsreader";
 import "@fontsource-variable/newsreader/wght-italic.css";
 import { hueFor, STORAGE_ACCOUNTS } from "../storage";
 import type { Account, Approval as LocalQuestion } from "../types";
+import { htmlFrame, mountBlock, noteSent, onPrefs, prefsFor, prefsRevision, release, styleNote, sweep, type Host } from "../genui";
+import { mountPrefsPanel } from "../genui/preferences/panel";
 import { createAttachments, size, type Attachment } from "./attach";
 import { createChats, type ChatTab } from "./chats";
 import { copyButton, el, linksIn, markdown } from "./markdown";
@@ -75,6 +77,8 @@ type View = {
   ssh?: boolean;
   /** Every chat open in this account, for the tab strip. */
   tabs?: ChatTab[];
+  /** This chat is temporary: nothing kept, deleted when closed. */
+  temporary?: boolean;
 };
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -91,6 +95,9 @@ let changingApproval: Promise<void> | null = null;
 // triple the page).
 const { label } = (window as unknown as { __TAURI_INTERNALS__: { metadata: { currentWebview: { label: string } } } })
   .__TAURI_INTERNALS__.metadata.currentWebview;
+
+/** This account's id: the genui engine keeps its caches and saved state apart by it. */
+const accountId = label.replace(/^muse-/, "");
 
 let view: View | null = null;
 /** The name the user gave this account. */
@@ -155,6 +162,8 @@ function fetchPortrait(revision: string | null) {
 }
 
 let replyTo: Message | null = null;
+/** Words selected in a reply, quoted into the next message. */
+let quoted = "";
 /** Sent but not yet in the history. */
 type Pending = { text: string; after: number; files: Attachment[]; uses: string[] };
 let pending: Pending[] = [];
@@ -226,12 +235,15 @@ async function send(
       await changingApproval;
       if (view?.session !== session) throw new Error("The active chat changed before the message was sent.");
     }
+    // How the user wants replies to look rides along, hidden from the chat.
+    const note = styleNote(accountId, session);
     await invoke("send_message", {
-      message: text,
+      message: note ? `${text}\n\n${note}` : text,
       inReplyTo,
       files: attached.map(({ name, mime, data }) => ({ name, mime, data })),
       mentions,
     });
+    if (note) noteSent(accountId, session);
     return true;
   } catch (e) {
     pending = pending.filter((p) => p !== entry);
@@ -239,6 +251,32 @@ async function send(
     render();
     return false;
   }
+}
+
+/** What a generated interface in one message may reach: the chat, nothing else. */
+function uiHost(message: Message): Host {
+  const session = view?.session ?? null;
+  const id = message.id || String(message.seq);
+  return {
+    account: accountId,
+    session,
+    message: id,
+    mode: "chat",
+    open,
+    loadFile: (path) => load(path),
+    viewFile: (path) => open(path),
+    send: (text, replyTo) => send(text, replyTo ?? (message.id || null)),
+    resized: () => {
+      if (stuck) scroller.scrollTop = scroller.scrollHeight;
+    },
+    notice,
+    canAct: true,
+    pin: (info) =>
+      invoke<boolean>("genui_pin", { session, message: id, index: info.index, title: info.title, source: info.source, state: info.state }).then(
+        () => true,
+        (e) => (problem(e), false),
+      ),
+  };
 }
 
 /** A file's bytes as an object URL, fetched once. */
@@ -433,7 +471,12 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   let links: string[] = [];
   if (message.text) {
     const body = el("div", "body");
-    if (message.role === "assistant") body.append(markdown(message.text, open));
+    if (message.role === "assistant") {
+      // Only a finished-or-streaming assistant message may carry muse-ui blocks;
+      // a user's message, a quote and a tool result never reach this branch.
+      const host = uiHost(message);
+      body.append(markdown(message.text, open, (index, source, complete) => mountBlock(host, index, source, complete)));
+    }
     else body.textContent = message.text;
     links = linksIn(body);
     node.append(body);
@@ -443,11 +486,9 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   if (message.html !== null) {
     // Interactive HTML: scripts run in a sandbox with no access to the
     // app, the chat, or the user's files. The widget reports its height.
-    const frame = el("iframe");
-    frame.setAttribute("sandbox", "allow-scripts");
-    frame.title = "Interactive reply from Muse";
-    frame.srcdoc = message.html;
-    node.append(frame);
+    node.append(htmlFrame(message.html, { allowed: prefsFor(accountId, view?.session ?? null).html, resized: () => {
+      if (stuck) scroller.scrollTop = scroller.scrollHeight;
+    } }));
   }
   if (message.voices.length) {
     const row = el("div", "choices");
@@ -610,7 +651,7 @@ function drawLog(messages: Message[], steps: Step[], more: boolean) {
     if (message.at_ms) stepsBefore(message.at_ms - 1);
     date(message.at_ms);
     const answer = answers.get(message.seq) ?? (pending[0]?.text || null);
-    const key = JSON.stringify([message, answer]);
+    const key = JSON.stringify([message, answer, prefsRevision()]);
     let entry = drawn.get(message.seq);
     if (entry?.key !== key) {
       const node = message.tool_result === null ? draw(message, answer, byId) : resultView(message.tool_result);
@@ -631,6 +672,8 @@ function drawLog(messages: Message[], steps: Step[], more: boolean) {
   place(nodes);
   const present = new Set(shown.map((m) => m.seq));
   for (const seq of drawn.keys()) if (!present.has(seq)) drawn.delete(seq);
+  // Widgets of messages no longer in the list stop their timers and polling.
+  sweep(accountId, view?.session ?? null, new Set(shown.map((m) => m.id || String(m.seq))));
   for (const id of stepNodes.keys()) if (!groups.has(id)) stepNodes.delete(id);
 }
 
@@ -785,6 +828,8 @@ function render(toEnd = false) {
   name();
   const muse = museName();
   $("thread").classList.toggle("busy", view.working);
+  $("temp-banner").hidden = !view.temporary;
+  document.body.classList.toggle("temporary", !!view.temporary);
   $("working").hidden = !view.working;
   const running = view.activity?.find((s) => s.state === "running");
   const doing = view.local?.length
@@ -850,6 +895,8 @@ const chats = createChats(
 /** What is typed is kept per chat, even across restarts. */
 const draftKey = (session: string | null) => `muse-client.draft.${label}.${session ?? "main"}`;
 function keepDraft() {
+  // A temporary chat leaves nothing behind, not even a half-typed message.
+  if (view?.temporary) return;
   const key = draftKey(view?.session ?? null);
   if (box.value) localStorage.setItem(key, box.value);
   else localStorage.removeItem(key);
@@ -896,16 +943,6 @@ $("work-mode").addEventListener("click", (event) => {
     problem(error);
   });
 });
-// An interactive reply reports its height so it fits without scrolling.
-window.addEventListener("message", (event) => {
-  const height = (event.data as { height?: unknown })?.height;
-  if (typeof height !== "number" || !Number.isFinite(height)) return;
-  for (const frame of document.querySelectorAll<HTMLIFrameElement>("#log iframe")) {
-    if (frame.contentWindow === event.source) {
-      frame.style.height = `${Math.min(900, Math.max(120, Math.round(height)))}px`;
-    }
-  }
-});
 /** Pick a mode: same invoke and same recovery as the old selector. */
 function pickMode(mode: ApprovalMode) {
   modeOpen(false);
@@ -932,6 +969,15 @@ for (const option of modeMenu.querySelectorAll<HTMLButtonElement>("[data-mode]")
     void pickMode(option.dataset.mode as ApprovalMode);
   });
 }
+
+// How replies look. A change redraws what is shown; Muse is not asked again.
+const displayPicker = createPicker($("display"), $<HTMLButtonElement>("display-button"), $("display-menu"));
+mountPrefsPanel($("display-menu"), { account: accountId, session: () => view?.session ?? null });
+onPrefs(() => {
+  drawn.clear();
+  if (view) render();
+});
+void displayPicker;
 
 /** No real token counts exist: chars / 4, always shown with "est.". */
 const tokens = (chars: number) => Math.ceil(chars / 4);
@@ -976,6 +1022,7 @@ function show(next: View) {
   const opened = view === null || switched;
   if (switched) {
     pending = [];
+    release(accountId, view?.session ?? null);
     drawn.clear();
     stepNodes.clear();
     for (const url of files.values()) url.then(URL.revokeObjectURL, () => {});
@@ -1097,14 +1144,16 @@ composer.addEventListener("submit", (event) => {
   const text = box.value.trim();
   if (!attachments.ready || (!text && !attachments.count && !mentions.count)) return;
   const target = replyTo?.id ?? null;
+  const cited = quoted;
   const files = attachments.take();
   const uses = mentions.take();
   box.value = "";
   keepDraft();
   grow();
   replyTo = null;
+  quoted = "";
   quote.hidden = true;
-  void send(text, target, files, uses).then((sent) => {
+  void send(cited ? `${cited.split("\n").map((l) => `> ${l}`).join("\n")}\n\n${text}` : text, target, files, uses).then((sent) => {
     if (sent) {
       for (const file of files) if (file.preview) URL.revokeObjectURL(file.preview);
       return;
@@ -1141,6 +1190,62 @@ $("stop").addEventListener("click", (event) => {
     .finally(() => (stop.disabled = false));
 });
 
+$("temp-close").addEventListener("click", (event) => {
+  const session = view?.session;
+  if (!event.isTrusted || !view?.temporary || !session) return;
+  invoke("chat_delete", { session }).catch(problem);
+});
+
+// Select words in a Muse reply to answer or ask about just that part.
+const askSel = $("ask-sel");
+let selectTimer = 0;
+let selected: { message: Message; text: string } | null = null;
+const hideAsk = () => {
+  askSel.hidden = true;
+  selected = null;
+};
+function readSelection() {
+  const sel = window.getSelection();
+  const text = sel?.toString().trim() ?? "";
+  if (!sel || sel.isCollapsed || text.length < 2 || sel.rangeCount === 0) return hideAsk();
+  const range = sel.getRangeAt(0);
+  const from = (range.startContainer instanceof Element ? range.startContainer : range.startContainer.parentElement)?.closest<HTMLElement>("article.assistant");
+  const to = (range.endContainer instanceof Element ? range.endContainer : range.endContainer.parentElement)?.closest<HTMLElement>("article.assistant");
+  // One finished reply only, never the composer, a draft or a widget's controls.
+  const message = from && from === to && from.dataset.id ? view?.messages.find((m) => m.id === from.dataset.id) : undefined;
+  if (!message || !message.done || range.commonAncestorContainer.parentElement?.closest("input,textarea,button,.gu")) return hideAsk();
+  selected = { message, text: text.slice(0, 1500) };
+  const rect = range.getBoundingClientRect();
+  askSel.hidden = false;
+  const width = askSel.offsetWidth;
+  askSel.style.left = `${Math.max(8, Math.min(window.innerWidth - width - 8, rect.left + rect.width / 2 - width / 2))}px`;
+  askSel.style.top = `${Math.max(8, rect.top - askSel.offsetHeight - 8)}px`;
+}
+document.addEventListener("selectionchange", () => {
+  // Only once the user stops dragging, or the toolbar chases the mouse.
+  clearTimeout(selectTimer);
+  selectTimer = window.setTimeout(readSelection, 180);
+});
+scroller.addEventListener("scroll", hideAsk, { passive: true });
+askSel.addEventListener("mousedown", (event) => event.preventDefault());
+$("ask-reply").addEventListener("click", (event) => {
+  if (!event.isTrusted || !selected) return;
+  replyTo = selected.message;
+  quoted = selected.text;
+  quote.querySelector("span")!.textContent = `“${quoted.slice(0, 120)}”`;
+  quote.hidden = false;
+  window.getSelection()?.removeAllRanges();
+  hideAsk();
+  box.focus();
+});
+$("ask-explain").addEventListener("click", (event) => {
+  if (!event.isTrusted || !selected) return;
+  const { message, text } = selected;
+  window.getSelection()?.removeAllRanges();
+  hideAsk();
+  void send(`${text.split("\n").map((l) => `> ${l}`).join("\n")}\n\nExplain this part in more detail.`, message.id || null);
+});
+
 const STARTERS = [
   "What can you do through this app?",
   "Open news.ycombinator.com here and summarise the front page.",
@@ -1161,6 +1266,7 @@ $("starters").replaceChildren(
 );
 quote.querySelector("button")!.addEventListener("click", () => {
   replyTo = null;
+  quoted = "";
   quote.hidden = true;
 });
 $("older").addEventListener("click", () => void invoke("get_history").catch(problem));
@@ -1181,6 +1287,7 @@ void listen<string | null>(
     if (event.payload) return signInStatus(event.payload, true);
     signInStatus("");
     view = null;
+    release(accountId);
     drawn.clear();
     stepNodes.clear();
     void join().then(chats.load).catch(problem);

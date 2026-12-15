@@ -43,6 +43,7 @@ mod computer;
 mod desktop;
 mod debug;
 mod gateway;
+mod genui;
 mod library;
 mod notify;
 mod pages;
@@ -1074,6 +1075,7 @@ pub fn run() {
             tabs::get_tabs_status,
             tabs::take_over_tab,
             tabs::release_tab,
+            tabs::veil_tab,
             tabs::set_all_takeover,
             pages::open_tab,
             pages::open_new_tab,
@@ -1120,6 +1122,7 @@ pub fn run() {
             gateway::service::send_message,
             gateway::service::get_history,
             gateway::service::chat_sessions,
+            gateway::service::muse_activity,
             gateway::service::chat_switch,
             gateway::service::chat_close,
             gateway::service::chat_decide,
@@ -1127,6 +1130,18 @@ pub fn run() {
             gateway::service::chat_work_mode,
             gateway::service::chat_usage_reset,
             gateway::service::chat_ssh,
+            genui::genui_metrics,
+            genui::genui_state_load,
+            genui::genui_state_save,
+            genui::genui_state_delete,
+            genui::genui_pin,
+            genui::genui_pins,
+            genui::genui_pin_edit,
+            genui::genui_pin_remove,
+            genui::genui_pin_order,
+            genui::genui_open_chat,
+            genui::genui_ref,
+            genui::genui_action,
             gateway::service::chat_file,
             gateway::service::chat_save,
             gateway::service::chat_open,
@@ -1147,6 +1162,7 @@ pub fn run() {
             gateway::service::muse_skill_remove,
             gateway::service::chat_stop,
             gateway::service::chat_new,
+            gateway::service::chat_new_temporary,
             gateway::service::chat_rename,
             gateway::service::chat_delete,
             gateway::service::chat_search,

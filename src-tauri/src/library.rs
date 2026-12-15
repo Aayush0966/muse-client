@@ -47,6 +47,24 @@ pub(crate) const SKILLS: &[(&str, &str)] = &[
     ("writing.md", include_str!("../library/skills/writing.md")),
 ];
 
+/// The built-in skill for generated interfaces: a short core and one reference
+/// per family, which Muse reads only when it needs it (src/genui, and the
+/// frontend in src/genui/). Written for this app, so it has no licence file.
+pub(crate) const GENUI_SKILL: &[(&str, &str)] = &[
+    ("muse-genui/SKILL.md", include_str!("../library/genui/SKILL.md")),
+    ("muse-genui/references/calculators.md", include_str!("../library/genui/references/calculators.md")),
+    ("muse-genui/references/charts.md", include_str!("../library/genui/references/charts.md")),
+    ("muse-genui/references/controls.md", include_str!("../library/genui/references/controls.md")),
+    ("muse-genui/references/developer.md", include_str!("../library/genui/references/developer.md")),
+    ("muse-genui/references/diagrams.md", include_str!("../library/genui/references/diagrams.md")),
+    ("muse-genui/references/games.md", include_str!("../library/genui/references/games.md")),
+    ("muse-genui/references/layout.md", include_str!("../library/genui/references/layout.md")),
+    ("muse-genui/references/learning.md", include_str!("../library/genui/references/learning.md")),
+    ("muse-genui/references/media.md", include_str!("../library/genui/references/media.md")),
+    ("muse-genui/references/productivity.md", include_str!("../library/genui/references/productivity.md")),
+    ("muse-genui/references/system.md", include_str!("../library/genui/references/system.md")),
+];
+
 /// Skills from public repositories, unchanged, each in its own folder with its
 /// licence. Where each came from: library/agent-skills.md.
 pub(crate) const AGENT_SKILLS: &[(&str, &str)] = &[

@@ -39,6 +39,8 @@ struct Tab {
     /// What the account's Muse is called.
     muse_name: Option<String>,
     takeover: bool,
+    /// The page shows the "Muse is working" veil that blocks the user's input.
+    veiled: bool,
     title: Option<String>,
     by_muse: bool,
     unseen: bool,
@@ -553,6 +555,10 @@ pub(crate) fn page_loaded(app: &AppHandle, label: &str, url: &str) {
         event("tab_loaded", serde_json::json!({"tab_id": id, "url": url}));
         if super::pages::is_page_id(id) {
             super::pages::save(app);
+            // A new document starts without the veil: put it back.
+            if with(app, |inner| inner.tabs.get(id).is_some_and(|t| t.veiled)).unwrap_or(false) {
+                run_veil(app, id, true);
+            }
         }
     }
     changed(app);
@@ -678,10 +684,52 @@ fn set_takeover(app: &AppHandle, ids: &[String], on: bool) {
     for id in ids {
         if on && super::pages::is_page_id(id) {
             super::bridge::clear_cursor(app, id);
+            with(app, |inner| inner.tabs.entry(id.clone()).or_default().veiled = false);
+            run_veil(app, id, false);
         }
         event(if on { "takeover" } else { "handed_back" }, serde_json::json!({"tab_id": id}));
     }
     changed(app);
+}
+
+/// Fixed scripts (no data in them). The veil sits over a page tab while Muse
+/// works in it: real mouse, touch and key input is swallowed, but the bridge's
+/// own synthetic events (isTrusted false) pass. The user's way out is the
+/// "Take over" button in the toolbar, which this page cannot press.
+const VEIL_ON: &str = r#"(()=>{try{
+if(document.getElementById('muse-client-veil'))return;
+const v=document.createElement('div');v.id='muse-client-veil';v.setAttribute('role','status');
+const css={position:'fixed',inset:'0',zIndex:'2147483646',background:'rgba(8,10,16,.22)',cursor:'not-allowed',
+display:'flex',alignItems:'flex-end',justifyContent:'center',pointerEvents:'auto',touchAction:'none'};
+for(const k in css)v.style.setProperty(k.replace(/[A-Z]/g,m=>'-'+m.toLowerCase()),css[k],'important');
+const t=document.createElement('div');t.textContent='Muse is working in this tab \u00b7 press Take over to use it yourself';
+t.style.cssText='margin:18px;padding:8px 14px;border-radius:999px;font:600 13px system-ui,sans-serif;color:#162342;background:#b6c9ff;box-shadow:0 2px 12px rgba(0,0,0,.35)';
+v.append(t);document.documentElement.append(v);
+const stop=e=>{if(e.isTrusted){e.preventDefault();e.stopImmediatePropagation();}};
+const ev=['keydown','keyup','keypress','mousedown','mouseup','click','dblclick','auxclick','contextmenu','wheel','touchstart','touchmove','touchend','pointerdown','pointerup','dragstart','paste','cut'];
+for(const n of ev)window.addEventListener(n,stop,{capture:true,passive:false});
+window.__museVeil=()=>{for(const n of ev)window.removeEventListener(n,stop,{capture:true});v.remove();delete window.__museVeil;};
+}catch(_){}})()"#;
+const VEIL_OFF: &str = "try{window.__museVeil&&window.__museVeil();document.getElementById('muse-client-veil')?.remove()}catch(_){}";
+
+fn run_veil(app: &AppHandle, id: &str, on: bool) {
+    if let Ok(webview) = super::webview_for(app, id) {
+        let _ = webview.eval(if on { VEIL_ON } else { VEIL_OFF });
+    }
+}
+
+/// The shell asks for the veil while Muse works in a page tab and drops it on
+/// take-over or when the work ends. Only the main window may call this.
+#[tauri::command]
+pub(crate) fn veil_tab(app: AppHandle, tab_id: String, on: bool) {
+    let id = super::sanitize_id(&tab_id);
+    if !super::pages::is_page_id(&id) {
+        return;
+    }
+    let was = with(&app, |inner| std::mem::replace(&mut inner.tabs.entry(id.clone()).or_default().veiled, on)).unwrap_or(false);
+    if was != on || on {
+        run_veil(&app, &id, on);
+    }
 }
 
 /// "Take over": the bridge refuses actions on this tab until `release_tab`.

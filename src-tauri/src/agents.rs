@@ -179,6 +179,7 @@ fn seed_library(app: &AppHandle) {
         ("plugins", super::library::PLUGINS),
         ("skills", super::library::SKILLS),
         ("skills", super::library::AGENT_SKILLS),
+        ("skills", super::library::GENUI_SKILL),
     ];
     for (kind, files) in libraries {
         let Ok(dir) = folder(app, kind) else { continue };
