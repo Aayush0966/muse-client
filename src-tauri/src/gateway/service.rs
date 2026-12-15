@@ -856,7 +856,7 @@ async fn sync_context(app: &AppHandle, account: &Account) {
             .map(|(folder, _, title, about)| (folder, title, about))
             .collect();
         let tools = apptools::tools(app, &account.id);
-        let file = apptools::skill_file(&tools, &skills, crate::relay::skill_url(&account.id).as_deref());
+        let file = apptools::skill_file(&tools, &skills, crate::relay::skill_url(&account.id).as_deref().map(|url| (url, crate::agents::settings(app).shell_access)));
         let mark = apptools::fingerprint(&file);
         if had != mark || !installed.iter().any(|n| n == apptools::SKILL) {
             ops::install_skill(&gateway, apptools::SKILL, &[("SKILL.md".to_string(), file)]).await?;

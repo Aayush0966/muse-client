@@ -41,7 +41,9 @@ function NeedsYou({
             {nameOf(r.account)} wants to {r.tool ? "run a tool" : "check with you"}
           </div>
           {!r.detail.startsWith(r.title) && <div className="need-title">{r.title}</div>}
-          <div className={`need-detail${r.tool ? " code" : ""}`}>{r.detail}</div>
+          <div className={`need-detail${r.tool || r.session ? " code" : ""}`} style={r.session ? { maxHeight: 260 } : undefined}>
+            {r.detail}
+          </div>
           <div className="need-actions">
             <button className="button primary" onClick={() => answer(r.id, true)}>
               Allow
@@ -52,6 +54,11 @@ function NeedsYou({
             {r.always && (
               <button className="button quiet" onClick={() => answer(r.id, true, true)}>
                 Always
+              </button>
+            )}
+            {r.session && (
+              <button className="button quiet" onClick={() => answer(r.id, true, true)}>
+                This session
               </button>
             )}
           </div>

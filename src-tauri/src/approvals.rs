@@ -41,13 +41,25 @@ pub(crate) struct Request {
     pub(crate) tool: Option<String>,
     /// Whether "Always" can be offered.
     pub(crate) always: bool,
+    /// Whether "Allow for this session" can be offered: the screens send it as
+    /// `always` (full shell, shell.rs). It is never saved.
+    pub(crate) session: bool,
     pub(crate) at: u64,
+}
+
+/// What the user said to a question from a tool on this computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    No,
+    Once,
+    /// Yes, and the same request again this session (only when offered).
+    Session,
 }
 
 /// Where an answer goes.
 enum Reply {
     /// A bridge call waiting on this computer.
-    Local(mpsc::SyncSender<bool>),
+    Local(mpsc::SyncSender<Answer>),
     /// An approval held by the Muse server.
     Muse(Box<crate::gateway::chat::Approval>),
 }
@@ -111,6 +123,19 @@ pub(crate) fn ask(
     if auto_approve {
         return Ok(true);
     }
+    Ok(ask_with(app, account, title, detail, tool, false)? != Answer::No)
+}
+
+/// Like `ask`, never skipped, and the user may also answer "for this
+/// session" when `session` is set.
+pub(crate) fn ask_with(
+    app: &AppHandle,
+    account: Option<&str>,
+    title: &str,
+    detail: &str,
+    tool: Option<&str>,
+    session: bool,
+) -> Result<Answer, String> {
     let (tx, rx) = mpsc::sync_channel(1);
     let request = {
         let state = app.state::<Approvals>();
@@ -126,6 +151,7 @@ pub(crate) fn ask(
             detail: detail.to_string(),
             tool: tool.map(String::from),
             always: tool.is_some() && account.is_some(),
+            session,
             at: now(),
         };
         inner.pending.push((request.clone(), Reply::Local(tx)));
@@ -141,7 +167,7 @@ pub(crate) fn ask(
         }
         changed(app);
     }
-    Ok(allowed.unwrap_or(false))
+    Ok(allowed.unwrap_or(Answer::No))
 }
 
 /// The user's answer. A request that already ended is ignored.
@@ -172,7 +198,12 @@ pub(crate) fn answer(app: &AppHandle, id: u64, allow: bool, always: bool) {
             super::agents::store_permission(app, account, tool, super::agents::Permission::Allow);
         }
     }
-    let _ = tx.try_send(allow);
+    let reply = match (allow, always && request.session) {
+        (false, _) => Answer::No,
+        (true, true) => Answer::Session,
+        (true, false) => Answer::Once,
+    };
+    let _ = tx.try_send(reply);
     changed(app);
 }
 
@@ -225,6 +256,7 @@ pub(crate) fn sync_muse(app: &AppHandle, account: &str, waiting: &[crate::gatewa
                 detail: detail.join("\n"),
                 tool: None,
                 always: approval.pick(true, true).is_some(),
+                session: false,
                 at: now(),
             };
             inner.pending.push((request.clone(), Reply::Muse(Box::new(approval.clone()))));

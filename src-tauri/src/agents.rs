@@ -102,11 +102,14 @@ pub(crate) struct Settings {
     /// Muse may see and drive the real desktop (desktop.rs): screenshot,
     /// focus windows, click, type. Off by default; every action asks.
     pub(crate) desktop_access: bool,
+    /// Muse may run shell commands here through the relay (shell.rs). Off by
+    /// default and separate from SSH access; every command asks.
+    pub(crate) shell_access: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { notify_approvals: true, notify_finished: true, keep_running: false, app_tools: true, ssh_access: false, allowed_folders: Vec::new(), desktop_access: false }
+        Settings { notify_approvals: true, notify_finished: true, keep_running: false, app_tools: true, ssh_access: false, allowed_folders: Vec::new(), desktop_access: false, shell_access: false }
     }
 }
 
@@ -253,8 +256,15 @@ pub(crate) fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(),
         }
     }
     settings.allowed_folders = folders;
+    let shell_was_on = self::settings(&app).shell_access;
+    let shell_off = shell_was_on && !settings.shell_access;
     with(&app, |s| s.settings = settings)?;
     persist(&app);
+    if shell_off {
+        // The kill switch: jobs stop and session approvals are forgotten.
+        crate::shell::forget_sessions();
+        std::thread::spawn(|| crate::shell::stop_all("Full shell turned off"));
+    }
     crate::gateway::service::context_changed(&app);
     crate::gateway::service::publish_all(&app);
     use tauri::Emitter;
