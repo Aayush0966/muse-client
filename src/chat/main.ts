@@ -676,6 +676,8 @@ function questionView(question: LocalQuestion): HTMLElement {
   };
   answer("Allow once", true, false);
   if (question.always) answer("Always allow", true, true);
+  // Only this exact command, until the app restarts (shell.rs).
+  if (question.session) answer("Allow this exact command for this session", true, true);
   answer("Don't allow", false, false);
   node.append(row);
   return node;

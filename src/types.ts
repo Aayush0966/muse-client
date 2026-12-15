@@ -62,6 +62,8 @@ export type Approval = {
   detail: string;
   tool: string | null;
   always: boolean;
+  /** "Allow for this session" is offered; it is answered as `always`. */
+  session: boolean;
   at: number;
 };
 export type Approvals = { pending: Approval[] };
@@ -72,6 +74,7 @@ export type Settings = {
   app_tools: boolean;
   ssh_access: boolean;
   allowed_folders: string[];
+  shell_access: boolean;
 };
 // Mirrors View and Status in src-tauri/src/relay.rs.
 export type RelayView = {
