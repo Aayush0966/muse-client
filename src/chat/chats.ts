@@ -11,6 +11,7 @@ type Session = {
   working?: boolean;
   open?: boolean;
   has_unread?: boolean;
+  temporary?: boolean;
 };
 
 /** One open chat, as the backend's tab strip describes it. */
@@ -20,6 +21,7 @@ export type ChatTab = {
   working: boolean;
   unread: boolean;
   active: boolean;
+  temporary?: boolean;
 };
 type Hit = {
   snippet: string;
@@ -87,14 +89,14 @@ export function createChats(
   function drawTabs(tabs: ChatTab[]) {
     strip.hidden = tabs.length < 2;
     if (strip.hidden) return;
-    const key = JSON.stringify(tabs.map((t) => [t.session, t.title, t.working, t.unread, t.active]));
+    const key = JSON.stringify(tabs.map((t) => [t.session, t.title, t.working, t.unread, t.active, t.temporary]));
     if (strip.dataset.key === key) return;
     strip.dataset.key = key;
     strip.replaceChildren(
       ...tabs.map((tab) => {
         const row = document.createElement("button");
         row.type = "button";
-        row.className = "chat-tab";
+        row.className = tab.temporary ? "chat-tab temporary" : "chat-tab";
         row.setAttribute("aria-current", String(tab.active));
         const name = document.createElement("span");
         name.className = "chat-tab-name";
@@ -105,11 +107,11 @@ export function createChats(
         const shut = document.createElement("span");
         shut.className = "chat-tab-close";
         shut.textContent = "×";
-        shut.title = "Close tab (chat is kept)";
+        shut.title = tab.temporary ? "Close and delete this temporary chat" : "Close tab (chat is kept)";
         shut.addEventListener("click", (event) => {
           event.stopPropagation();
           if (!event.isTrusted) return;
-          void invoke("chat_close", { session: tab.session }).catch(problem);
+          void invoke(tab.temporary && tab.session ? "chat_delete" : "chat_close", { session: tab.session }).catch(problem);
         });
         row.append(shut);
         row.addEventListener("click", (event) => {
@@ -128,15 +130,16 @@ export function createChats(
       sessions.push({ id: session, title: null, unread: null });
     }
     const items = [
-      { id: "", title: "Main chat", working: false, unread: false },
+      { id: "", title: "Main chat", working: false, unread: false, temporary: false },
       ...sessions.map((s) => ({
         id: s.id,
         title: s.title || "New chat",
         working: !!s.working,
         unread: !!s.has_unread,
+        temporary: !!s.temporary,
       })),
     ];
-    const key = JSON.stringify(items.map((i) => [i.id, i.title, i.working, i.unread]));
+    const key = JSON.stringify(items.map((i) => [i.id, i.title, i.working, i.unread, i.temporary]));
     if (menu.dataset.key !== key) {
       menu.dataset.key = key;
       menu.replaceChildren(
@@ -146,7 +149,7 @@ export function createChats(
           row.role = "menuitemradio";
           row.dataset.session = item.id;
           const name = document.createElement("b");
-          name.textContent = item.title;
+          name.textContent = item.temporary ? `🔒 ${item.title}` : item.title;
           const mark = dot(item.working, item.unread);
           if (mark) row.append(mark);
           row.append(name);
@@ -163,7 +166,8 @@ export function createChats(
       row.setAttribute("aria-checked", String(row.dataset.session === session));
     }
     label.textContent = items.find((i) => i.id === session)?.title ?? "Main chat";
-    rename.hidden = remove.hidden = !session;
+    rename.hidden = !session || !!items.find((i) => i.id === session)?.temporary;
+    remove.hidden = !session;
   }
 
   async function load() {
@@ -174,6 +178,10 @@ export function createChats(
   const go = (session: string | null) => invoke("chat_switch", { session }).catch(problem);
 
   button.addEventListener("focus", () => void load().catch(problem));
+  $("chat-temp").addEventListener("click", (event) => {
+    if (!event.isTrusted) return;
+    invoke("chat_new_temporary").then(() => void load().catch(() => {}), problem);
+  });
   $("chat-new").addEventListener("click", () => {
     invoke("chat_new").then(() => void load().catch(() => {}), problem);
   });

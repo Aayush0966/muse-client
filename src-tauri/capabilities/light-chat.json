@@ -29,12 +29,20 @@
     "allow-dictate-stop",
     "allow-chat-stop",
     "allow-chat-new",
+    "allow-chat-new-temporary",
     "allow-chat-rename",
     "allow-chat-delete",
     "allow-chat-search",
     "allow-chat-library",
     "allow-chat-forward",
     "allow-chat-local-decide",
-    "allow-chat-clipboard-image"
+    "allow-chat-clipboard-image",
+    "allow-genui-metrics",
+    "allow-genui-state-load",
+    "allow-genui-state-save",
+    "allow-genui-state-delete",
+    "allow-genui-pin",
+    "allow-genui-ref",
+    "allow-genui-action"
   ]
 }

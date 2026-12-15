@@ -1,0 +1,112 @@
+// Layer 3: Muse's own HTML, for what the component set cannot express. It runs
+// in an iframe with scripts only: no same-origin access (so no reach into the
+// chat, the app's commands, storage or cookies), no forms, popups, downloads
+// or navigation of the page. A content policy inside the document blocks all
+// network access and everything but inline script and style; the only
+// message the page will listen to is a height. It can be closed, and it is
+// unloaded when it has been off screen for a while.
+import { button, h } from "./dom";
+
+const POLICY = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline'",
+  "style-src 'unsafe-inline'",
+  "img-src data: blob:",
+  "font-src data:",
+  "media-src data: blob:",
+  "connect-src 'none'",
+  "frame-src 'none'",
+  "form-action 'none'",
+  "base-uri 'none'",
+  "object-src 'none'",
+].join("; ");
+
+/** Larger than this is not run: it is text to read, not a widget. */
+export const MOST_HTML = 400_000;
+/** Seconds off screen before the frame is unloaded. */
+const IDLE_MS = 45_000;
+
+/** The document with its policy first, so no script of Muse's can run before it. */
+export function guarded(html: string): string {
+  const meta = `<meta http-equiv="Content-Security-Policy" content="${POLICY}">`;
+  const doctype = /^\s*<!doctype[^>]*>/i.exec(html.slice(0, 200));
+  return doctype ? `${doctype[0]}${meta}${html.slice(doctype[0].length)}` : `<!doctype html>${meta}${html}`;
+}
+
+const frames = new Map<Window, HTMLIFrameElement>();
+let listening = false;
+
+/** One listener for every frame: a number is accepted as a height, nothing else. */
+function listen() {
+  if (listening) return;
+  listening = true;
+  window.addEventListener("message", (event) => {
+    const frame = event.source ? frames.get(event.source as Window) : undefined;
+    const height = (event.data as { height?: unknown } | null)?.height;
+    if (!frame || typeof height !== "number" || !Number.isFinite(height)) return;
+    frame.style.height = `${Math.min(900, Math.max(120, Math.round(height)))}px`;
+    frame.dispatchEvent(new Event("gu-size"));
+  });
+}
+
+export function htmlFrame(html: string, opts: { allowed: boolean; resized?: () => void }): HTMLElement {
+  const wrap = h("div", "gu-sandbox");
+  listen();
+  const note = (text: string, again?: [string, () => void]) => {
+    const box = h("div", "gu-hidden");
+    box.append(h("span", "", text));
+    if (again) box.append(button(again[0], "gu-link", (event) => event.isTrusted && again[1]()));
+    wrap.replaceChildren(box);
+  };
+  let frame: HTMLIFrameElement | null = null;
+  let observer: IntersectionObserver | undefined;
+  let idle: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+
+  const stop = () => {
+    clearTimeout(idle);
+    observer?.disconnect();
+    if (frame?.contentWindow) frames.delete(frame.contentWindow);
+    frame = null;
+  };
+
+  const start = () => {
+    if (closed) return;
+    wrap.replaceChildren();
+    const f = h("iframe", "", undefined, { sandbox: "allow-scripts", title: "Interactive reply from Muse", referrerpolicy: "no-referrer", allow: "", loading: "lazy" });
+    f.srcdoc = guarded(html);
+    f.addEventListener("load", () => {
+      if (f.contentWindow) frames.set(f.contentWindow, f);
+    });
+    f.addEventListener("gu-size", () => opts.resized?.());
+    const bar = h("div", "gu-sandbox-bar");
+    bar.append(
+      h("span", "", "Custom visualisation · runs in isolation"),
+      button("Close", "", (event) => {
+        if (!event.isTrusted) return;
+        closed = true;
+        stop();
+        note("Visualisation closed.", ["Open again", () => ((closed = false), start())]);
+      }),
+    );
+    wrap.append(bar, f);
+    frame = f;
+    if (typeof IntersectionObserver !== "undefined") {
+      observer = new IntersectionObserver((entries) => {
+        const on = entries.some((e) => e.isIntersecting);
+        clearTimeout(idle);
+        if (on || closed) return;
+        idle = setTimeout(() => {
+          stop();
+          note("Paused while off screen.", ["Resume", start]);
+        }, IDLE_MS);
+      });
+      observer.observe(wrap);
+    }
+  };
+
+  if (html.length > MOST_HTML) note("This visualisation is too large to run here.");
+  else if (!opts.allowed) note("Custom visualisations are turned off.", ["Run this one", start]);
+  else start();
+  return wrap;
+}

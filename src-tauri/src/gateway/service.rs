@@ -58,6 +58,8 @@ pub(crate) struct ChatTab {
     working: bool,
     unread: bool,
     active: bool,
+    /// A temporary chat: deleted when closed, never saved here.
+    temporary: bool,
 }
 
 /// Everything the chat page draws.
@@ -93,6 +95,8 @@ pub(crate) struct View {
     ssh: bool,
     /// Every chat open in this account, in the order opened.
     tabs: Vec<ChatTab>,
+    /// This chat is temporary: nothing of it is kept, and closing deletes it.
+    temporary: bool,
 }
 
 /// One chat's own state while it is not on screen. The chat on screen keeps
@@ -161,6 +165,9 @@ struct Track {
     open: Vec<Option<String>>,
     /// Chat names, as the session list last gave them.
     titles: HashMap<Option<String>, String>,
+    /// Temporary chats: kept out of every file this app writes, and deleted
+    /// when closed (or at the next start, if the app quit first).
+    temp: HashSet<String>,
 }
 
 pub(crate) struct Account {
@@ -175,7 +182,7 @@ pub(crate) struct Account {
 #[derive(Default)]
 pub(crate) struct Light(Mutex<HashMap<String, Arc<Account>>>);
 
-fn dir(id: &str) -> PathBuf {
+pub(crate) fn dir(id: &str) -> PathBuf {
     login::config_dir().join("accounts").join(crate::sanitize_id(id))
 }
 
@@ -291,6 +298,7 @@ fn account(app: &AppHandle, id: &str) -> Result<Arc<Account>> {
         stopped: AtomicBool::new(false),
     });
     accounts.insert(id.to_string(), created.clone());
+    tauri::async_runtime::spawn(clear_temp(app.clone(), created.clone()));
     tauri::async_runtime::spawn(watch(app.clone(), created.clone()));
     Ok(created)
 }
@@ -405,6 +413,7 @@ impl Account {
                 let mine: Vec<&Activity> = t.log.iter().filter(|a| a.session == view.session).collect();
                 view.activity = mine[mine.len().saturating_sub(SHOWN_ACTIVITY)..].iter().map(|a| (*a).clone()).collect();
                 view.tabs = tabs(t, Instant::now());
+                view.temporary = view.session.as_ref().is_some_and(|s| t.temp.contains(s));
                 view
             })
             .unwrap_or_default();
@@ -420,7 +429,19 @@ impl Account {
 
     /// Write the tool list and the app's memory of this Muse.
     fn persist(&self) {
-        if let Some((log, memory)) = self.change(|t| (std::mem::take(&mut t.log_dirty).then(|| t.log.clone()), t.memory.clone())) {
+        let hidden = |t: &Track, s: &Option<String>| s.as_ref().is_some_and(|s| t.temp.contains(s));
+        if let Some((log, memory)) = self.change(|t| {
+            let log = std::mem::take(&mut t.log_dirty).then(|| t.log.iter().filter(|a| !hidden(t, &a.session)).cloned().collect::<Vec<_>>());
+            let mut memory = t.memory.clone();
+            for s in &t.temp {
+                memory.marks.remove(s);
+                memory.introduced.remove(s);
+                memory.modes.remove(s);
+                memory.footered.remove(s);
+                memory.usage.remove(s);
+            }
+            (log, memory)
+        }) {
             if let Some(log) = log {
                 keep(&self.id, "activity.json", &log);
             }
@@ -510,6 +531,16 @@ pub(crate) fn work_mode_now(app: &AppHandle, id: &str) -> bool {
     match existing(app, id) {
         Some(account) => account.change(|t| t.view.work_mode).unwrap_or(false),
         None => apptools::work_mode(&kept(id, "app.json"), "main"),
+    }
+}
+
+/// Is one of this account's chats (`None`: the main one) in Work mode? For the
+/// actions a generated interface asks for (src/genui/actions.rs).
+pub(crate) fn work_mode_of(app: &AppHandle, id: &str, session: Option<&str>) -> bool {
+    let key = apptools::key(session);
+    match existing(app, id) {
+        Some(account) => account.change(|t| apptools::work_mode(&t.memory, &key)).unwrap_or(false),
+        None => apptools::work_mode(&kept(id, "app.json"), &key),
     }
 }
 
@@ -608,7 +639,57 @@ fn chat_working(track: &Track, session: &Option<String>, now: Instant) -> bool {
 
 /// Any open chat working keeps the watcher on its fast cadence.
 fn any_working(track: &Track, now: Instant) -> bool {
-    is_working(track, now) || track.open.iter().any(|s| chat_working(track, s, now))
+    is_working(track, now)
+        || track.open.iter().any(|s| chat_working(track, s, now))
+        // A chat not open here (a second task) still counts while it reports busy or runs a tool.
+        || track.statuses.values().any(|s| s.busy && ops::now_ms() - s.at_ms < STATUS_MS)
+        || track.log.iter().any(|a| a.source == "muse" && a.state == "running" && ops::now_ms() - a.at_ms < STATUS_MS)
+}
+
+/// Everything each Muse is doing, chat by chat, for the Activity screen of the
+/// main window: what it says it is doing and its latest steps.
+#[tauri::command]
+pub(crate) async fn muse_activity(app: AppHandle, webview: tauri::Webview) -> std::result::Result<Vec<Value>, String> {
+    if webview.label() != "main" {
+        return Err("only the main window may read this".into());
+    }
+    let accounts: Vec<Arc<Account>> = app.state::<Light>().0.lock().map(|a| a.values().cloned().collect()).unwrap_or_default();
+    let now = Instant::now();
+    let mut out = Vec::new();
+    for account in accounts {
+        let Some(item) = account.change(|t| {
+            let mut sessions: Vec<Option<String>> = t.open.clone();
+            if !sessions.contains(&t.view.session) {
+                sessions.push(t.view.session.clone());
+            }
+            for a in t.log.iter().filter(|a| a.state == "running") {
+                if !sessions.contains(&a.session) {
+                    sessions.push(a.session.clone());
+                }
+            }
+            let chats: Vec<Value> = sessions
+                .iter()
+                .map(|s| {
+                    let status = t.statuses.get(&apptools::key(s.as_deref())).filter(|x| x.busy && ops::now_ms() - x.at_ms < STATUS_MS);
+                    let mut steps: Vec<&Activity> = t.log.iter().filter(|a| &a.session == s).collect();
+                    let from = steps.len().saturating_sub(12);
+                    steps.drain(..from);
+                    json!({
+                        "session": s,
+                        "title": t.titles.get(s).cloned().unwrap_or_else(|| if s.is_none() { "Main chat".into() } else { "Chat".to_string() }),
+                        "working": chat_working(t, s, now),
+                        "status": status.map(|x| json!({"text": x.text, "emoji": x.emoji})),
+                        "steps": steps,
+                    })
+                })
+                .collect();
+            json!({"account": account.id, "name": t.view.name, "working": any_working(t, now), "chats": chats})
+        }) else {
+            continue;
+        };
+        out.push(item);
+    }
+    Ok(out)
 }
 
 /// The tab strip: every open chat with its working and unread flags.
@@ -623,11 +704,16 @@ fn tabs(track: &Track, now: Instant) -> Vec<ChatTab> {
         .map(|session| {
             let active = session == track.view.session;
             ChatTab {
-                title: track
-                    .titles
-                    .get(&session)
-                    .cloned()
-                    .unwrap_or_else(|| if session.is_none() { "Main chat".into() } else { "New chat".into() }),
+                temporary: session.as_ref().is_some_and(|s| track.temp.contains(s)),
+                title: if session.as_ref().is_some_and(|s| track.temp.contains(s)) {
+                    "Temporary chat".into()
+                } else {
+                    track
+                        .titles
+                        .get(&session)
+                        .cloned()
+                        .unwrap_or_else(|| if session.is_none() { "Main chat".into() } else { "New chat".into() })
+                },
                 working: reachable && chat_working(track, &session, now),
                 unread: !active && track.chats.get(&session).is_some_and(|c| c.unread),
                 active,
@@ -1028,12 +1114,18 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
         entry.done_ms = Some(ops::now_ms());
         entry.state = if outcome.ok { "done" } else { "failed" }.into();
         entry.output = progress::short(&outcome.text);
+        let tool = entry.name.clone();
         account.log(&app, entry);
         if let Some(data) = outcome.image {
             if images.len() < 2 {
                 images.push(ops::Upload { name: "screenshot.png".into(), mime: "image/png".into(), data });
             }
         }
+        // A widget may show this result later, by this reference (src/genui/refs.rs).
+        let title = match outcome.ok.then(|| crate::genui::refs::keep(&account.id, session.as_deref(), &tool, &outcome.text)).flatten() {
+            Some(id) => format!("{title} [data ref: {id}]"),
+            None => title,
+        };
         results.push((title, outcome.ok, outcome.text));
     }
     if !results.is_empty() && !stopped(&account) {
@@ -1572,7 +1664,7 @@ pub(crate) async fn connected(app: &AppHandle, id: &str) -> Result<Gateway> {
 // ---- Commands for the chat page. The account is the page's own, taken from
 // its webview label, so one chat can never act as another. ----
 
-fn own(webview: &tauri::Webview) -> std::result::Result<String, String> {
+pub(crate) fn own(webview: &tauri::Webview) -> std::result::Result<String, String> {
     let local = webview.url().is_ok_and(|u| u.path() == "/chat.html" && u.scheme() != "https");
     webview
         .label()
@@ -1685,6 +1777,48 @@ pub(crate) async fn chat_new(app: AppHandle, webview: tauri::Webview) -> std::re
     Ok(session)
 }
 
+/// A private chat: nothing of it is written to this computer, and closing it
+/// deletes it from the Muse as well.
+#[tauri::command]
+pub(crate) async fn chat_new_temporary(app: AppHandle, webview: tauri::Webview) -> std::result::Result<String, String> {
+    let account = account(&app, &own(&webview)?).map_err(text)?;
+    let gateway = account.gateway(&app).await.map_err(text)?;
+    let session = ops::new_session(&gateway).await.map_err(text)?;
+    // Written before anything else, so a crash still finds it at the next start.
+    let list = account
+        .change(|t| {
+            t.temp.insert(session.clone());
+            t.memory.marks.insert(apptools::key(Some(&session)), 0);
+            t.temp.iter().cloned().collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    keep(&account.id, "temp.json", &list);
+    let _ = ops::rename_session(&gateway, &session, "Temporary chat").await;
+    go_to(&app, &account, Some(session.clone()));
+    Ok(session)
+}
+
+/// Delete temporary chats left from a run that ended without closing them.
+async fn clear_temp(app: AppHandle, account: Arc<Account>) {
+    let left: Vec<String> = kept(&account.id, "temp.json");
+    if left.is_empty() {
+        return;
+    }
+    let Ok(gateway) = account.gateway(&app).await else { return };
+    let mut failed = Vec::new();
+    for session in left {
+        if ops::delete_session(&gateway, &session).await.is_err() {
+            failed.push(session);
+        } else {
+            crate::genui::forget_chat(&account.id, &session);
+        }
+    }
+    // Chats made since this run began are still open: keep them listed too.
+    let open_now: Vec<String> = account.change(|t| t.temp.iter().cloned().collect()).unwrap_or_default();
+    failed.extend(open_now);
+    keep(&account.id, "temp.json", &failed);
+}
+
 #[tauri::command]
 pub(crate) async fn chat_rename(
     app: AppHandle,
@@ -1713,7 +1847,12 @@ pub(crate) async fn chat_delete(app: AppHandle, webview: tauri::Webview, session
         t.memory.introduced.remove(&session);
         t.log.retain(|a| a.session.as_deref() != Some(session.as_str()));
         t.log_dirty = true;
+        t.statuses.remove(&apptools::key(Some(&session)));
+        t.temp.remove(&session);
     });
+    let list: Vec<String> = account.change(|t| t.temp.iter().cloned().collect()).unwrap_or_default();
+    keep(&account.id, "temp.json", &list);
+    crate::genui::forget_chat(&account.id, &session);
     account.persist();
     if account.view().session.as_deref() == Some(session.as_str()) {
         go_to(&app, &account, None);
@@ -1857,6 +1996,7 @@ pub(crate) async fn chat_sessions(app: AppHandle, webview: tauri::Webview) -> st
                         "working": chat_working(t, &id, now),
                         "open": t.open.contains(&id),
                         "has_unread": unread,
+                        "temporary": id.as_ref().is_some_and(|s| t.temp.contains(s)),
                     })
                 })
                 .collect()
@@ -1875,6 +2015,16 @@ pub(crate) async fn chat_switch(
     let account = account(&app, &own(&webview)?).map_err(text)?;
     account.change(|t| switch(t, session.filter(|s| !s.is_empty())));
     account.publish(&app);
+    account.wake.notify_one();
+    Ok(())
+}
+
+/// Show one of this account's chats in its chat page: "open original chat"
+/// from the workspace (src/genui/mod.rs).
+pub(crate) async fn open_chat(app: &AppHandle, id: &str, session: Option<String>) -> std::result::Result<(), String> {
+    let account = account(app, id).map_err(text)?;
+    account.change(|t| switch(t, session.filter(|s| !s.is_empty())));
+    account.publish(app);
     account.wake.notify_one();
     Ok(())
 }

@@ -31,12 +31,19 @@
         <button id="chat-search" class="icon" type="button" aria-label="Search messages" title="Search (Ctrl+F)">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5a6 6 0 1 0 0 12 6 6 0 0 0 0-12zM20 20l-4.5-4.5" /></svg>
         </button>
+        <button id="chat-temp" class="icon" type="button" aria-label="New temporary chat" title="New temporary chat: nothing is saved, deleted when closed">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 11V8a5 5 0 0 1 10 0v3M5.500 11h13v9h-13z" /></svg>
+        </button>
         <button id="chat-new" class="icon" type="button" aria-label="New chat" title="New chat">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
         </button>
       </nav>
       <div class="thread" id="thread"></div>
     </header>
+    <div id="temp-banner" role="status" hidden>
+      <span>Temporary chat: nothing is saved here, and it is deleted from Muse when you close it.</span>
+      <button id="temp-close" type="button">Close and delete</button>
+    </div>
     <section id="search" hidden aria-label="Search messages">
       <div class="search-head">
         <input id="search-box" type="search" placeholder="Search every chat with this Muse" aria-label="Search" />
@@ -110,6 +117,13 @@
                 </button>
               </div>
             </div>
+            <div id="display" class="picker">
+              <button id="display-button" class="picker-button" type="button" aria-haspopup="true" aria-expanded="false" aria-label="How replies look" title="How replies look: charts, diagrams and interactive widgets">
+                <span id="display-label">Display</span>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+              </button>
+              <div id="display-menu" class="picker-menu" role="menu" aria-label="How replies look" hidden></div>
+            </div>
             <div id="usage" class="picker" hidden>
               <button id="usage-button" class="picker-button" type="button" aria-haspopup="true" aria-expanded="false" title="Text this chat moved. Estimated: chars ÷ 4, no real token counts.">
                 <span id="usage-label"></span>
@@ -158,5 +172,9 @@
       </form>
     </dialog>
     <script type="module" src="/src/chat/main.ts"></script>
-  </body>
+    <div id="ask-sel" role="toolbar" aria-label="Ask about the selection" hidden>
+    <button id="ask-reply" type="button">Reply</button>
+    <button id="ask-explain" type="button">Explain</button>
+  </div>
+</body>
 </html>

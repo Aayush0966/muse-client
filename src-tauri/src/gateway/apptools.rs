@@ -145,6 +145,15 @@ const FORMATS: &str = r#"Reply in whatever format fits the answer, not always ma
 
 Mix formats in one reply when that helps: a short plain answer, then a table, then option buttons."#;
 
+/// Generated interfaces, in brief. The full guide is the `muse-genui` skill.
+const GENUI: &str = r#"Use a `muse-ui` fenced block for a chart, diagram, calculator, quiz, system monitor or planner that beats words. Simple answers stay plain text. Several blocks may sit between normal Markdown.
+
+```muse-ui
+{"type":"chart","variant":"bar","title":"Sales","data":[["Jan",12],["Feb",18]]}
+```
+
+A document has state and a UI: `{"v":1,"state":{"n":5},"derive":{"d":"n*2"},"ui":{"type":"vstack","children":[{"type":"slider","id":"n","min":0,"max":10},{"type":"metric","label":"Double","value":"{{ d }}"}]}}`. Controls keep their value under their `id`; `{{ expression }}` reads it. Never invent data: use real numbers, label examples, and use `system_monitor` for this computer's live state. Read the `muse-genui` skill for components, expressions, actions and data refs before writing anything beyond a simple chart. Follow the user's reply style note if one is attached."#;
+
 const PAGE_TOOLS: &str = r#"| tool | arguments |
 |---|---|
 | open | url. Opens a new tab in the user's app |
@@ -168,7 +177,7 @@ const PAGE_TOOLS: &str = r#"| tool | arguments |
 /// added: (folder, title, description).
 pub fn skill_file(tools: &[Tool], skills: &[(String, String, String)], relay: Option<(&str, bool)>) -> String {
     let mut out = format!(
-        "---\nname: {SKILL}\ndescription: Work mode in the user's Muse desktop app: their browser, shared notes, skills, tools and interactive replies. Read this before any website visit, check, login or form, before shared work, and whenever a skill or tool might fit.\n---\n\n# The user's Muse desktop app\n\n{RULES}\n\n## Reply formats\n\n{FORMATS}\n\n## Asking the app\n\n{HOW}\n\n## Browser tools\n\nThese act in tabs of the user's app. They never touch the chat.\n\n{PAGE_TOOLS}\n\n## Tools on the user's computer\n\nPass arguments under \"params\", for example {{\"tool\": \"git-status\", \"params\": {{\"repo\": \"~/project\"}}}}.\n\n"
+        "---\nname: {SKILL}\ndescription: Work mode in the user's Muse desktop app: their browser, shared notes, skills, tools and interactive replies. Read this before any website visit, check, login or form, before shared work, and whenever a skill or tool might fit.\n---\n\n# The user's Muse desktop app\n\n{RULES}\n\n## Reply formats\n\n{FORMATS}\n\n## Asking the app\n\n{HOW}\n\n## Generated interfaces\n\n{GENUI}\n\n## Browser tools\n\nThese act in tabs of the user's app. They never touch the chat.\n\n{PAGE_TOOLS}\n\n## Tools on the user's computer\n\nPass arguments under \"params\", for example {{\"tool\": \"git-status\", \"params\": {{\"repo\": \"~/project\"}}}}.\n\n"
     );
     for tool in tools {
         let params: Vec<String> = tool.params.iter().map(|(n, label)| format!("{n} ({label})")).collect();
@@ -217,7 +226,7 @@ const RULES: &str = r#"This chat is in Work mode in the user's Muse desktop app,
 /// The short rules attached to every Work message.
 pub fn work_footer() -> String {
     format!(
-        "{open}Work mode. App browser only for websites, never your own. note_get shared-context before shared work, note_append your update after, never overwrite it. Check the user's skills and app tools before starting. Ask with option buttons, show with HTML widgets and files. End with next-step option buttons when there is a clear choice. Close tabs you opened when done with them. Follow your saved app rules.{close}",
+        "{open}Work mode. App browser only for websites, never your own. note_get shared-context before shared work, note_append your update after, never overwrite it. Check the user's skills and app tools before starting. Ask with option buttons, show with muse-ui blocks (skill muse-genui) or HTML widgets and files. End with next-step option buttons when there is a clear choice. Close tabs you opened when done with them. Follow your saved app rules.{close}",
         open = chat::MODE_OPEN,
         close = chat::MODE_CLOSE,
     )

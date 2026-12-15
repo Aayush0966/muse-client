@@ -17,6 +17,8 @@
     "allow-get-tabs-status",
     "allow-take-over-tab",
     "allow-release-tab",
+    "allow-veil-tab",
+    "allow-muse-activity",
     "allow-set-all-takeover",
     "allow-open-tab",
     "allow-open-new-tab",
@@ -51,7 +53,7 @@
     "allow-clear-inbox",
     "allow-light-status",
     "allow-light-sign-in",
-        "allow-light-sign-out",
+    "allow-light-sign-out",
     "allow-sign-in-web",
     "allow-muse-avatar",
     "allow-muse-usage",
@@ -63,6 +65,16 @@
     "allow-update-state",
     "allow-update-run",
     "allow-update-restart",
-    "allow-shell-stop-all"
+    "allow-shell-stop-all",
+    "allow-genui-metrics",
+    "allow-genui-state-load",
+    "allow-genui-state-save",
+    "allow-genui-state-delete",
+    "allow-genui-pins",
+    "allow-genui-pin-edit",
+    "allow-genui-pin-remove",
+    "allow-genui-pin-order",
+    "allow-genui-ref",
+    "allow-genui-open-chat"
   ]
 }

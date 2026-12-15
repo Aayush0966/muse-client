@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import "@fontsource-variable/figtree";
 import "@fontsource-variable/newsreader";
@@ -31,6 +31,11 @@ import { SharedView } from "./views/SharedView";
 import { SkillsView } from "./views/SkillsView";
 import { UsageView } from "./views/UsageView";
 import { DebugView } from "./views/DebugView";
+import { ActivityView } from "./views/ActivityView";
+
+// The generated-interface engine is large; it loads when one of its screens opens.
+const WorkspaceView = lazy(() => import("./genui/workspace/WorkspaceView").then((m) => ({ default: m.WorkspaceView })));
+const PlaygroundView = lazy(() => import("./genui/playground/PlaygroundView").then((m) => ({ default: m.PlaygroundView })));
 
 type ShellState = { accounts: Account[]; activeId: string };
 
@@ -120,6 +125,16 @@ export default function App() {
     }
   }, []);
   useEffect(() => () => window.clearTimeout(tabsTimer.current), []);
+
+  // While Muse works in a page tab, a veil in that page swallows the user's
+  // clicks and keys until they press "Take over" (src-tauri/src/tabs.rs).
+  const veiled = useRef(new Set<string>());
+  useEffect(() => {
+    const want = new Set(tabs.filter((t) => t.kind === "page" && t.working && !t.takeover && !t.asleep).map((t) => t.tab_id));
+    for (const id of want) if (!veiled.current.has(id)) void invoke("veil_tab", { tabId: id, on: true }).catch(console.error);
+    for (const id of veiled.current) if (!want.has(id)) void invoke("veil_tab", { tabId: id, on: false }).catch(console.error);
+    veiled.current = want;
+  }, [tabs]);
   useTauriEvent("tabs://changed", () => void refreshTabs());
 
   // Tell Rust about the accounts and which are on screen.
@@ -261,7 +276,7 @@ export default function App() {
       hint: "Action",
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
-    ...(["skills", "shared", "usage", "settings", "debug"] as View[]).map((v) => ({
+    ...(["skills", "shared", "activity", "workspace", "playground", "usage", "settings", "debug"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
@@ -282,7 +297,7 @@ export default function App() {
         approvals={approvals?.pending ?? []}
         view={view}
         split={split}
-        badges={{ shared: inboxCount }}
+        badges={{ shared: inboxCount, activity: tabs.filter((t) => t.kind === "chat" && t.working).length }}
         onShow={show}
         onNewTab={newTab}
         onView={openView}
@@ -305,6 +320,11 @@ export default function App() {
         )}
         {view === "usage" && <UsageView accounts={accounts} museNameOf={museNameOf} />}
         {view === "debug" && <DebugView />}
+        {view === "activity" && <ActivityView labels={Object.fromEntries(accounts.map((a) => [a.id, a.label]))} />}
+        <Suspense fallback={null}>
+          {view === "workspace" && <WorkspaceView accounts={accounts} activeId={activeId} openUrl={openUrl} onOpenChat={(id) => show(id, id)} />}
+          {view === "playground" && <PlaygroundView />}
+        </Suspense>
         {view === "settings" && (
           <SettingsView
             accounts={accounts}
