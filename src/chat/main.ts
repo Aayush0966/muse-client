@@ -9,7 +9,7 @@ import "@fontsource-variable/newsreader/wght-italic.css";
 import { hueFor, STORAGE_ACCOUNTS } from "../storage";
 import type { Account, Approval as LocalQuestion } from "../types";
 import { createAttachments, size, type Attachment } from "./attach";
-import { createChats } from "./chats";
+import { createChats, type ChatTab } from "./chats";
 import { copyButton, el, linksIn, markdown } from "./markdown";
 import { createMentions, type Mention } from "./mention";
 import { createPicker } from "./picker";
@@ -73,6 +73,8 @@ type View = {
   usage?: ChatUsage | null;
   /** SSH access is on and this chat is in Work mode. */
   ssh?: boolean;
+  /** Every chat open in this account, for the tab strip. */
+  tabs?: ChatTab[];
 };
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -985,6 +987,7 @@ function show(next: View) {
   if (opened || view?.work_mode !== next.work_mode) setWorkUI(next.work_mode);
   setModeDisabled(changingApproval !== null || next.connection !== "online");
   drawUsage(next.usage);
+  chats.drawTabs(next.tabs ?? []);
   $("ssh").hidden = !next.ssh;
   view = next;
   if (opened) {
