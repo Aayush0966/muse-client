@@ -129,8 +129,9 @@ field. Every response is wrapped as `{"ok":true,"result":...}`.
 | `/set_visible_accounts` | `{"ids": ["<id>"]}` for single view, or `{"ids": ["<id>", "<id>"]}` for split view | `{"visible_ids": [...]}` |
 | `/screenshot` | `{"tab_id"?, "account_id"?}` | `{"tab_id", "account_id", "format": "png", "bytes", "base64"}`: the tab's visible area. Linux only for now. |
 
-Every tab endpoint also accepts `"agent": "<your account id>"`; see
-[Two agents](#two-agents).
+Every tab endpoint **requires** `"agent": "<your account id>"` and only ever
+touches that account's tabs: naming the other account or its tab is refused
+with 403. See [Two agents](#two-agents).
 
 ### Endpoint details
 
