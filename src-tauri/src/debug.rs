@@ -141,6 +141,92 @@ fn env_values(names: &[&str]) -> String {
         .join(" ")
 }
 
+pub(crate) struct DrmCard {
+    name: String,
+    vendor: String,
+    device: String,
+    boot_vga: bool,
+    connected: bool,
+}
+
+/// DRM cards from /sys/class/drm. Vendor ids: 10de NVIDIA, 1002 AMD,
+/// 8086 Intel. On hybrid laptops the AMD/Intel card is normally the
+/// display renderer even when the NVIDIA module is loaded, so renderer
+/// decisions must key off these cards, never module presence alone.
+#[cfg(target_os = "linux")]
+pub(crate) fn drm_cards() -> Vec<DrmCard> {
+    let mut connected: std::collections::HashSet<String> = Default::default();
+    let mut cards = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        let entries: Vec<_> = entries.flatten().collect();
+        for e in &entries {
+            let name = e.file_name().to_string_lossy().to_string();
+            // Connector entries look like card2-eDP-1 with a status file.
+            if let Some((card, _)) = name.split_once('-') {
+                if std::fs::read_to_string(e.path().join("status"))
+                    .map(|v| v.trim() == "connected")
+                    .unwrap_or(false)
+                {
+                    connected.insert(card.to_string());
+                }
+            }
+        }
+        for e in &entries {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            let read = |f: &str| {
+                std::fs::read_to_string(e.path().join("device").join(f))
+                    .map(|v| v.trim().trim_start_matches("0x").to_lowercase())
+                    .unwrap_or_default()
+            };
+            let vendor = read("vendor");
+            if vendor.is_empty() {
+                continue;
+            }
+            cards.push(DrmCard {
+                connected: connected.contains(&name),
+                boot_vga: read("boot_vga") == "1",
+                device: read("device"),
+                name,
+                vendor,
+            });
+        }
+    }
+    cards.sort_by(|a, b| a.name.cmp(&b.name));
+    cards
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn drm_cards() -> Vec<DrmCard> {
+    Vec::new()
+}
+
+/// Vendor id of every DRM card, for renderer decisions at startup.
+pub(crate) fn drm_vendors() -> Vec<String> {
+    drm_cards().into_iter().map(|c| c.vendor).collect()
+}
+
+fn vendor_name(vendor: &str) -> &str {
+    match vendor {
+        "10de" => "nvidia",
+        "1002" => "amd",
+        "8086" => "intel",
+        _ => "unknown",
+    }
+}
+
+/// The card most likely driving the display: boot VGA first, then a card
+/// with a connected connector, then the first card.
+fn primary_card(cards: &[DrmCard]) -> Option<&DrmCard> {
+    cards
+        .iter()
+        .find(|c| c.boot_vga)
+        .or_else(|| cards.iter().find(|c| c.connected))
+        .or_else(|| cards.first())
+}
+
 fn gpu_summary() -> String {
     let mut parts = Vec::new();
     if Path::new("/sys/module/nvidia").exists() {
@@ -153,26 +239,22 @@ fn gpu_summary() -> String {
     } else {
         parts.push("nvidia-module=no".to_string());
     }
-    // DRM vendor:device ids identify the GPU without probing tools.
-    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
-        let mut cards: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                if !name.starts_with("card") || name.contains('-') {
-                    return None;
-                }
-                let read = |f: &str| {
-                    std::fs::read_to_string(e.path().join("device").join(f))
-                        .map(|v| v.trim().trim_start_matches("0x").to_string())
-                        .unwrap_or_default()
-                };
-                let (vendor, device) = (read("vendor"), read("device"));
-                (!vendor.is_empty()).then(|| format!("{name}={vendor}:{device}"))
-            })
-            .collect();
-        cards.sort();
-        parts.extend(cards);
+    let cards = drm_cards();
+    if let Some(primary) = primary_card(&cards) {
+        parts.push(format!(
+            "primary={}:{}:{}({}{}{})",
+            primary.name,
+            primary.vendor,
+            primary.device,
+            vendor_name(&primary.vendor),
+            if primary.boot_vga { ",boot_vga" } else { "" },
+            if primary.connected { ",connected" } else { "" },
+        ));
+    } else {
+        parts.push("primary=none".to_string());
+    }
+    for card in &cards {
+        parts.push(format!("{}={}:{}", card.name, card.vendor, card.device));
     }
     parts.join(" ")
 }
