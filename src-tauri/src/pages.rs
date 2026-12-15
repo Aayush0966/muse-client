@@ -16,7 +16,8 @@
 // its webview (the biggest memory cost) and keeps only its URL. It wakes,
 // at the same URL, when it is shown or the bridge acts on it. Page tabs
 // are saved to <app_data>/pages.json and come back asleep after a restart.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager, WebviewUrl};
@@ -32,6 +33,9 @@ pub(crate) struct Page {
     pub(crate) account: String,
     /// Some(url) while the tab is asleep: no webview, just where it was.
     pub(crate) asleep: Option<String>,
+    /// Last URL seen while awake, so saving still works after the
+    /// webview is closed (exit) or before it reports a URL.
+    pub(crate) last_url: Option<String>,
     /// When the tab was last on screen or used by the bridge.
     pub(crate) last_active: Instant,
 }
@@ -39,11 +43,27 @@ pub(crate) struct Page {
 /// A hidden, idle page tab is put to sleep after this long.
 const SLEEP_AFTER: Duration = Duration::from_secs(10 * 60);
 const SAVE_FILE: &str = "pages.json";
-static RESTORED: AtomicBool = AtomicBool::new(false);
+/// The saved file has been read (or was absent): saving may overwrite it.
+/// Before that, save() is a no-op so a partial first account sync can
+/// never clobber last session's tabs.
+static LOADED: AtomicBool = AtomicBool::new(false);
+/// Saved tabs whose account has not synced yet. They stay here (and in
+/// every save) until their account appears, instead of being dropped
+/// because the first sync was partial.
+static PENDING: Mutex<Vec<SavedTab>> = Mutex::new(Vec::new());
+/// Serialises the one-time read of pages.json.
+static LOAD_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct SavedTab {
+    account: String,
+    url: String,
+}
 
 impl Page {
     fn new(id: String, account: String, asleep: Option<String>) -> Self {
-        Page { id, account, asleep, last_active: Instant::now() }
+        let last_url = asleep.clone();
+        Page { id, account, asleep, last_url, last_active: Instant::now() }
     }
 }
 
@@ -234,6 +254,7 @@ pub(crate) fn wake(app: &AppHandle, tab: &str) -> Result<(), String> {
     }
     if let Ok(mut pages) = app.state::<AppState>().pages.lock() {
         if let Some(p) = pages.iter_mut().find(|p| p.id == tab) {
+            p.last_url = Some(raw.clone());
             p.asleep = None;
             p.last_active = Instant::now();
         }
@@ -270,6 +291,7 @@ pub(crate) fn sleep_idle(app: &AppHandle) {
         }
         if let Ok(mut pages) = app.state::<AppState>().pages.lock() {
             if let Some(p) = pages.iter_mut().find(|p| p.id == id) {
+                p.last_url = Some(url.clone());
                 p.asleep = Some(url);
             }
         }
@@ -283,50 +305,152 @@ fn save_path(app: &AppHandle) -> Option<std::path::PathBuf> {
 }
 
 /// Remember every page tab's account and URL, for the next start.
+/// Tabs whose account has not synced yet (PENDING) are written back too,
+/// so saving can never drop them. Written via a temp file + rename, so
+/// being killed mid-write cannot truncate pages.json.
 pub(crate) fn save(app: &AppHandle) {
-    if !RESTORED.load(Ordering::Relaxed) {
+    if !LOADED.load(Ordering::Relaxed) {
         return; // Never overwrite the saved tabs before they were read back.
     }
-    let list: Vec<serde_json::Value> = all(app)
+    // Refresh last_url from live webviews first (no lock held while
+    // asking Tauri), so the list below survives the webviews closing.
+    let live: Vec<(String, String)> = all(app)
+        .into_iter()
+        .filter(|p| p.asleep.is_none())
+        .filter_map(|p| {
+            let url = app
+                .get_webview(&super::webview_label(&p.id))
+                .and_then(|wv| wv.url().ok())
+                .map(|u| u.to_string())?;
+            web_url(&url).ok()?;
+            Some((p.id, url))
+        })
+        .collect();
+    if !live.is_empty() {
+        if let Ok(mut pages) = app.state::<AppState>().pages.lock() {
+            for page in pages.iter_mut() {
+                if let Some((_, url)) = live.iter().find(|(id, _)| *id == page.id) {
+                    page.last_url = Some(url.clone());
+                }
+            }
+        }
+    }
+    let mut list: Vec<serde_json::Value> = all(app)
         .into_iter()
         .filter_map(|p| {
-            let url = p.asleep.clone().or_else(|| {
-                app.get_webview(&super::webview_label(&p.id))
-                    .and_then(|wv| wv.url().ok())
-                    .map(|u| u.to_string())
-            })?;
+            let url = p.asleep.clone().or(p.last_url.clone())?;
             web_url(&url).ok()?;
             Some(serde_json::json!({"account": p.account, "url": url}))
         })
         .collect();
+    if let Ok(pending) = PENDING.lock() {
+        for tab in pending.iter() {
+            list.push(serde_json::json!({"account": tab.account, "url": tab.url}));
+        }
+    }
     let Some(path) = save_path(app) else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(path, serde_json::Value::Array(list).to_string());
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, serde_json::Value::Array(list).to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Save soon, coalescing bursts (navigation, title changes, SPA route
+/// changes that never fire a page load). The delay also lets the
+/// webview's reported URL catch up with the navigation that asked.
+pub(crate) fn save_debounced(app: &AppHandle) {
+    let generation = SAVE_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        if SAVE_GEN.load(Ordering::Relaxed) == generation {
+            save(&app);
+        }
+    });
+}
+
+/// Split saved tabs into those to restore now (their account exists and
+/// no identical tab is already open) and those to keep pending (their
+/// account has not synced yet). Pure, for tests.
+fn merge_restore(
+    pending: Vec<SavedTab>,
+    accounts: &[String],
+    existing: &[(String, String)],
+) -> (Vec<SavedTab>, Vec<SavedTab>) {
+    let mut create = Vec::new();
+    let mut keep = Vec::new();
+    for tab in pending {
+        if !accounts.contains(&tab.account) {
+            keep.push(tab);
+        } else if !existing.contains(&(tab.account.clone(), tab.url.clone()))
+            && !create.contains(&tab)
+        {
+            create.push(tab);
+        }
+        // Already open: drop the saved copy, the live tab is the truth.
+    }
+    (create, keep)
 }
 
 /// Bring back last session's page tabs, asleep, for accounts that exist.
-/// Runs once, after the accounts are known.
+/// Safe to call on every account sync: tabs for accounts that have not
+/// synced yet stay pending (and stay in pages.json via save) until a
+/// later sync brings their account, instead of being dropped because
+/// the first sync was partial.
 pub(crate) fn restore(app: &AppHandle, accounts: &[String]) {
-    if RESTORED.swap(true, Ordering::Relaxed) {
+    if !LOADED.load(Ordering::Relaxed) {
+        let _load = LOAD_LOCK.lock();
+        if LOADED.load(Ordering::Relaxed) {
+            return restore(app, accounts);
+        }
+        let saved: Vec<SavedTab> = save_path(app)
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|v| {
+                        let account = super::sanitize_id(v.get("account")?.as_str()?);
+                        let url = v.get("url")?.as_str()?;
+                        web_url(url).ok()?;
+                        Some(SavedTab { account, url: url.to_string() })
+                    })
+                    .take(50)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(mut pending) = PENDING.lock() {
+            *pending = saved;
+        }
+        // Only now may save() overwrite the file: pending holds
+        // everything that was in it.
+        LOADED.store(true, Ordering::Relaxed);
+    }
+    let pending = PENDING.lock().map(|p| p.clone()).unwrap_or_default();
+    if pending.is_empty() {
         return;
     }
-    let Some(saved) = save_path(app)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
-    else {
-        return;
-    };
-    let restored: Vec<Page> = saved
-        .iter()
-        .filter_map(|v| {
-            let account = super::sanitize_id(v.get("account")?.as_str()?);
-            let url = v.get("url")?.as_str()?;
-            (accounts.contains(&account) && web_url(url).is_ok())
-                .then(|| Page::new(next_id(app), account, Some(url.to_string())))
+    let existing: Vec<(String, String)> = all(app)
+        .into_iter()
+        .filter_map(|p| {
+            let url = p.asleep.clone().or(p.last_url.clone())?;
+            Some((p.account, url))
         })
-        .take(50)
+        .collect();
+    let (create, keep) = merge_restore(pending, accounts, &existing);
+    if let Ok(mut pending) = PENDING.lock() {
+        *pending = keep;
+    }
+    if create.is_empty() {
+        return;
+    }
+    let restored: Vec<Page> = create
+        .into_iter()
+        .map(|tab| Page::new(next_id(app), tab.account, Some(tab.url)))
         .collect();
     if let Ok(mut pages) = app.state::<AppState>().pages.lock() {
         pages.extend(restored);
@@ -360,6 +484,12 @@ pub(crate) fn close(app: &AppHandle, tab: &str) -> Result<(), String> {
 
 /// Close every page tab of a removed account.
 pub(crate) fn close_account(app: &AppHandle, account: &str) {
+    // The account is really gone (it was known, now removed): its saved
+    // tabs go too. Accounts that simply have not synced yet never reach
+    // here, so their pending tabs survive a partial first sync.
+    if let Ok(mut pending) = PENDING.lock() {
+        pending.retain(|tab| tab.account != account);
+    }
     let ids: Vec<String> = all(app)
         .into_iter()
         .filter(|p| p.account == account)
@@ -457,5 +587,37 @@ mod tests {
         // An account with no page tabs yet, or no anchor: at the end.
         assert_eq!(insert_at(&p, "c", Some("c")), 3);
         assert_eq!(insert_at(&p, "a", None), 3);
+    }
+
+    fn saved(spec: &[(&str, &str)]) -> Vec<SavedTab> {
+        spec.iter()
+            .map(|(account, url)| SavedTab {
+                account: account.to_string(),
+                url: url.to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn restore_keeps_tabs_for_accounts_not_synced_yet() {
+        // First sync only knows account a: b's tab must stay pending,
+        // not be dropped (and then overwritten by the next save).
+        let pending = saved(&[("a", "https://a.example/"), ("b", "https://discord.com/channels/@me")]);
+        let (create, keep) = merge_restore(pending, &["a".to_string()], &[]);
+        assert_eq!(create, saved(&[("a", "https://a.example/")]));
+        assert_eq!(keep, saved(&[("b", "https://discord.com/channels/@me")]));
+        // Second sync brings b: its tab restores then.
+        let (create, keep) = merge_restore(keep, &["a".into(), "b".into()], &[]);
+        assert_eq!(create, saved(&[("b", "https://discord.com/channels/@me")]));
+        assert!(keep.is_empty());
+    }
+
+    #[test]
+    fn restore_does_not_duplicate_an_open_tab() {
+        let pending = saved(&[("a", "https://a.example/"), ("a", "https://a.example/")]);
+        let existing = vec![("a".to_string(), "https://a.example/".to_string())];
+        let (create, keep) = merge_restore(pending, &["a".into()], &existing);
+        assert!(create.is_empty());
+        assert!(keep.is_empty());
     }
 }

@@ -102,6 +102,9 @@ pub(crate) fn build(app: &tauri::App) -> Result<(), String> {
                     let _ = window.hide();
                 }
             }
+            // Goes through lib.rs's ExitRequested handler, which saves
+            // the tabs and closes webviews gracefully before exiting
+            // (a bare exit lost localStorage logins like Discord's).
             "quit" => app.exit(0),
             _ => {}
         })
