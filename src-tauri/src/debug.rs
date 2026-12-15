@@ -178,6 +178,7 @@ pub(crate) fn report(app: &AppHandle) -> String {
     let settings = crate::agents::settings(app);
     let _ = writeln!(r, "SSH access: {} (setting; Work chats only)", if settings.ssh_access { "on" } else { "off" });
     let _ = writeln!(r, "Computer access: {} allowed folder(s)", settings.allowed_folders.len());
+    let _ = writeln!(r, "Full shell: {} (setting; relay, Work chats only, every command asks)", if settings.shell_access { "on" } else { "off" });
 
     let state = app.state::<crate::AppState>();
     let active = state.active_id.lock().ok().and_then(|a| a.clone());
