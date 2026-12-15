@@ -2,6 +2,59 @@
 
 Status: T2 chosen (2026-12-15). Relay, app client, pairing UI and all 17 methods are built and tested locally (slices 1 to 3); deploy and the live test are still to come.
 
+## Full shell: security note (read this first)
+
+Status: design, 2026-12-15. Nothing below is built yet; the sections after it describe the channel as it is today. This note comes first because the full shell is the most dangerous thing the relay can carry.
+
+### What it is
+
+Four more relay tools: `shell_run`, `shell_poll`, `shell_kill` and `shell_list`. `shell_run` runs a command line in a real shell (bash, fish or sh) as the user who runs the app, with pipes, redirects, environment variables and background jobs. That is the same reach as an SSH session into this computer. It is not the `run_command` tool: that one has no shell, only runs programs inside the allowed folders, and checks the path arguments. The shell does none of that.
+
+### What the folder allowlist does not do
+
+The allowed folders (Settings, Computer access) choose where a shell starts. They do not confine it. Once a shell runs, `cd /`, `cat ~/.ssh/id_ed25519`, `curl`, or a script Muse wrote an hour ago all work, and no check in this app can see inside a shell command and stop them. The same goes for the secret-file rule: it guards `read_file`, not `cat`. The only things that hold are the gates below, and above all the approval prompt. If the user approves a command, it runs with the user's full rights.
+
+### Who could ask for a command
+
+Anyone who holds the caller secret for a paired slot, and anyone who can make Muse write to the relay: that includes a web page or file that Muse reads and that carries a prompt injection ("run this command to fix the page"), and the relay's Cloudflare account. The app cannot tell Muse's real intent from an injected one. So no command may run unseen.
+
+### Gates, all of which must hold on every call
+
+1. The relay switch for that account is on (existing).
+2. **Full shell** is on in Settings. It is off by default, it is a separate switch from SSH access and from the allowed folders, and turning it on needs a confirmation that names the risk. It is not set by `/ssh on`, by pairing, or by the Approve all preset.
+3. The account's open chat is in Work mode. Chat mode refuses.
+4. The slot's account is the account that owns the job. `shell_poll`, `shell_kill` and `shell_list` see only that account's jobs.
+5. The app tools switch is on and Muse is not paused (existing).
+6. Every `shell_run` asks the user and shows the exact command, shell, folder and extra environment. Control characters, escape codes and bidirectional marks are shown as visible escapes, and a command too long to show in full is refused, never cut. The Approve all preset does not apply to the shell.
+7. **Session approval** (the "Allow for this session" button) covers only that exact command, shell, folder and environment, only until the app restarts, the shell is turned off, or Stop all is pressed. It is never offered for a destructive command.
+8. **Destructive** commands (`rm`, `mv`, `dd`, `chmod`, `kill`, `git push|reset|clean|checkout…`, `find -delete`, redirects that overwrite, piping into a shell, and the other words in the destructive list of `computer.rs`) are marked in red and always ask. The check over-matches on purpose: a harmless command that is marked costs one extra click, a missed one costs data. It is word matching and cannot see through `eval`, variables or encoded text, so it is a warning for the user, and not a barrier. The barrier is that every command asks.
+9. The approval is checked again after the user answers and before the process starts, so turning the shell off while a question waits cancels it.
+10. Caps: 10 starts a minute and 4 running jobs per account, a lifetime of 1 hour at most (default 2 minutes, then killed), output 16 MiB per job (the job is killed past it), 6 000 characters returned per call, 8 000 bytes of command, 30 finished jobs kept for 24 hours.
+
+### sudo and passwords
+
+`sudo`, `su`, `doas`, `pkexec` and `run0` are refused by name anywhere in the command line. Jobs run in their own session with no terminal and no stdin, so a password prompt could not be shown to the user anyway, and the app never takes a password from Muse, stores one, or passes one on. Showing a visible prompt to the user is not possible without a terminal, so the answer is refusal. The word match is a convenience: a command that hides the word (`$(printf su)do`), or a sudoers rule with NOPASSWD, still gets past it, which is why the approval prompt is the real gate.
+
+### Secrets
+
+The shell starts with the app's environment minus every variable whose name looks secret (the same `secret_env` rule the other computer tools use). It cannot be prevented from reading files. Command lines the user approves can themselves hold secrets, so the Debugger log keeps a redacted copy (bearer tokens, `key=value` pairs with a secret-looking key, long random strings are replaced with `***`) cut to 200 characters, and never any output. Output is kept on disk for the job's life in a folder only the user can read (mode 700, files 600) and is returned to Muse, which means it goes to Muse's servers. The user should not approve commands that print secrets.
+
+### Kill switch
+
+Turning Full shell off in Settings stops every running shell job at once and cancels waiting questions. A **Stop all shell commands** button does the same without turning the switch off. Revoking the relay, pausing Muse, and quitting the app each stop new calls. Jobs survive an app restart only so Muse can poll them; on the next start the watchdog (timeout and output cap) resumes at once, and the user can still stop them from Settings.
+
+### What this does not protect against
+
+- A command the user approves is run as written, with the user's rights.
+- A malicious or compromised model can ask for something that looks harmless and is not, and the user has to read the prompt. The prompt shows the whole command so that reading is possible; it cannot make the user read it.
+- A job that Muse starts with a long timeout keeps running after the call returns. It was approved, so it runs, but it is visible under shell_list, in Settings, and can be stopped there.
+- Linux only: jobs are tracked through `/proc` and started with `setsid`.
+- Output returned to Muse leaves the computer.
+
+### Acceptance
+
+git status, a pipe, a long job that is polled, a killed job, a Chat-mode refusal and a switch-off refusal each have a test (see the Full shell section near the end of this file once built). No live relay test happens before the user deploys.
+
 ## Goal
 
 Muse, the agent on its cloud computer, reaches the app's browser, shared
