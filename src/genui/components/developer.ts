@@ -436,7 +436,7 @@ export const defs = [
           }
           ctx.widget.resized();
         };
-        rowEl.addEventListener("click", () => set(kids.hidden));
+        rowEl.addEventListener("click", () => set(Boolean(kids.hidden)));
         li.append(rowEl, kids);
         set(depth < ctx.p<number>("open"));
         return li;

@@ -155,8 +155,9 @@ export function parseBlock(source: string): Parsed {
   const state: Record<string, unknown> = {};
   if (isObject(head.state)) {
     for (const key of Object.keys(head.state).slice(0, 80)) {
+      const label = key.slice(0, 20);
       if (safeKey(key)) state[key] = clean(head.state[key], { ...CAPS, string: 4_000 });
-      else reader.note(`state: "${key.slice(0, 20)}" is not a usable name`);
+      else reader.note(`state: "${label}" is not a usable name`);
     }
   }
   const doc: Doc = {
