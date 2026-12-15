@@ -30,16 +30,42 @@ pub async fn open(app: &AppHandle, id: &str) -> Result<(), String> {
     }
     let muse: Url = crate::MUSE_URL.parse().map_err(|e: url::ParseError| e.to_string())?;
     let blank: Url = "about:blank".parse().map_err(|e: url::ParseError| e.to_string())?;
-    let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(blank))
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(blank))
         .title(format!("Sign in to Muse: {}", crate::account_label(app, id)))
         .inner_size(560.0, 780.0)
-        .data_directory(crate::profile_dir(app, id)?)
-        .build()
-        .map_err(|e| e.to_string())?;
+        .visible(true)
+        .focused(true)
+        // A white backing store: if the web process is slow to paint, the
+        // window reads as loading, not as a dead black rectangle.
+        .background_color(tauri::window::Color(255, 255, 255, 255))
+        .data_directory(crate::profile_dir(app, id)?);
+    // Transient for the main window, so tiling compositors (niri,
+    // Hyprland) stack and focus it as the main window's dialog instead of
+    // an unrelated top-level that can open unfocused.
+    if let Some(main) = app.get_webview_window("main") {
+        builder = builder.parent(&main).map_err(|e| e.to_string())?;
+    }
+    let window = builder.build().map_err(|e| e.to_string())?;
+    // A sign-in form needs no GPU compositing. Software rendering sidesteps
+    // the WebKitGTK accelerated-compositing failures that leave this
+    // window black and input-dead on some Wayland/driver combinations,
+    // the same reason the chat webview disables it.
+    #[cfg(target_os = "linux")]
+    let _ = window.with_webview(|platform| {
+        use gtk::prelude::WidgetExt;
+        use webkit2gtk::{SettingsExt, WebViewExt};
+        let view = platform.inner();
+        if let Some(settings) = WebViewExt::settings(&view) {
+            settings.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::Never);
+        }
+        view.grab_focus();
+    });
     for cookie in window.cookies_for_url(muse.clone()).unwrap_or_default() {
         let _ = window.delete_cookie(cookie);
     }
     window.navigate(muse.clone()).map_err(|e| e.to_string())?;
+    let _ = window.show();
+    let _ = window.set_focus();
 
     let (app, id) = (app.clone(), id.to_string());
     tauri::async_runtime::spawn(async move {

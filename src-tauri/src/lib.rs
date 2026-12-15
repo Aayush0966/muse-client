@@ -935,15 +935,38 @@ fn graceful_exit(app: tauri::AppHandle, code: Option<i32>) {
     app.exit(code.unwrap_or(0));
 }
 
+/// Whether startup should disable WebKitGTK's DMA-BUF renderer.
+///
+/// DMA-BUF is the broken path with NVIDIA's driver on Wayland (blank
+/// windows, and Hyprland's explicit-sync protocol error), so it stays off
+/// there; it also saves about 90 MB per web process. On Mesa (AMD/Intel)
+/// forcing it off is itself a known blank-window cause on current
+/// WebKitGTK: the fallback EGL path can abort before first paint, leaving
+/// a black window that takes no input. Leave Mesa on WebKit's own default.
+/// Any renderer variable the user set wins over this decision.
+#[cfg(target_os = "linux")]
+fn disable_dmabuf_renderer(user_set_renderer: bool, nvidia_driver: bool) -> bool {
+    !user_set_renderer && nvidia_driver
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // WebKit's GPU buffer sharing costs about 90 MB per web process, which a
-    // text chat does not need. Set before WebKit starts; setting the variable
-    // yourself overrides this.
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-        // SAFETY: this is the first thing the app does, on its only thread.
-        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+    {
+        let user_set_renderer = [
+            "WEBKIT_DISABLE_DMABUF_RENDERER",
+            "WEBKIT_DISABLE_COMPOSITING_MODE",
+            "WEBKIT_DMABUF_RENDERER_FORCE_SHM",
+            "__NV_DISABLE_EXPLICIT_SYNC",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+        // The proprietary and open NVIDIA kernel modules both register here.
+        let nvidia_driver = std::path::Path::new("/sys/module/nvidia").exists();
+        if disable_dmabuf_renderer(user_set_renderer, nvidia_driver) {
+            // SAFETY: this is the first thing the app does, on its only thread.
+            unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+        }
     }
     let builder = tauri::Builder::default();
     #[cfg(target_os = "linux")]
@@ -1163,5 +1186,18 @@ mod tests {
         assert!(!is_muse_url(&Url::parse("http://muse.ai/").unwrap()));
         assert!(!is_muse_url(&Url::parse("https://evilmuse.ai/").unwrap()));
         assert!(!is_muse_url(&Url::parse("https://example.com/").unwrap()));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod dmabuf_tests {
+    use super::disable_dmabuf_renderer;
+
+    #[test]
+    fn dmabuf_off_only_for_nvidia_without_user_override() {
+        assert!(disable_dmabuf_renderer(false, true));
+        assert!(!disable_dmabuf_renderer(false, false));
+        assert!(!disable_dmabuf_renderer(true, true));
+        assert!(!disable_dmabuf_renderer(true, false));
     }
 }
