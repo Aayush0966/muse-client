@@ -431,7 +431,7 @@ pub(crate) fn tab_builder(
             return PermissionResponse::Default;
         }
         match kind {
-            PermissionKind::Microphone | PermissionKind::Autoplay => PermissionResponse::Allow,
+            PermissionKind::Microphone | PermissionKind::Camera | PermissionKind::Autoplay => PermissionResponse::Allow,
             _ => PermissionResponse::Default,
         }
     });

@@ -2182,7 +2182,8 @@ pub(crate) async fn dictate_start(app: AppHandle, webview: tauri::Webview) -> st
     let (ready, opened) = tokio::sync::oneshot::channel();
     // Replacing an earlier recording ends it.
     *app.state::<Mic>().0.lock().map_err(|e| e.to_string())? = Some((id.clone(), stop));
-    super::dictation::record(audio, stopped, ready);
+    let stats = std::sync::Arc::new(super::dictation::MicStats::default());
+    super::dictation::record(audio, stopped, ready, stats.clone());
     if let Err(error) = opened.await.map_err(|e| e.to_string())? {
         stop_mic(&app);
         return Err(error.to_string());
@@ -2198,9 +2199,15 @@ pub(crate) async fn dictate_start(app: AppHandle, webview: tauri::Webview) -> st
             say(words, false, None);
         })
         .await;
+        crate::debug::event("dictation", &format!("finished: {} chars, {}", so_far.len(), stats.summary()));
         match result {
-            Ok(words) => say(&words, true, None),
+            Ok(words) => {
+                // Nothing heard: say why instead of silently doing nothing.
+                let error = if words.trim().is_empty() { stats.verdict() } else { None };
+                say(&words, true, error);
+            }
             Err(error) => {
+                crate::debug::error(&format!("Muse dictation failed: {error}"));
                 stop_mic(&app);
                 say(&so_far, true, Some(error.to_string()));
             }

@@ -1092,7 +1092,7 @@ function micState() {
   mic.setAttribute("aria-pressed", String(live));
   mic.setAttribute("aria-label", live ? "Stop dictation" : "Dictate a message");
   mic.disabled = dictating?.stopping ?? false;
-  box.placeholder = live ? "Listening…" : `Message ${museName()}`;
+  box.placeholder = live ? "Listening… speak now, tap the mic to stop" : `Message ${museName()}`;
 }
 
 function stopDictation(keep = true) {
@@ -1128,6 +1128,7 @@ function heard({ text, done, error }: { text: string; done: boolean; error: stri
   box.value = dictating.before + gap + text;
   if (done) dictating = null;
   if (error) problem(error);
+  else if (done && !text.trim()) notice("Didn't hear anything — check the microphone and try again.");
   micState();
   grow();
   box.scrollTop = box.scrollHeight;
