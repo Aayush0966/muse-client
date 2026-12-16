@@ -511,7 +511,12 @@ fn open_chat(window: &Window, id: &str) -> Result<(), String> {
     let mut builder = WebviewBuilder::new(webview_label(id), WebviewUrl::App("chat.html".into()))
         // So files can be dropped on the page.
         .disable_drag_drop_handler()
-        .on_navigation(|url| url.path() == "/chat.html" && url.scheme() != "https")
+        // Also sees frame loads: widgets come from widget://.
+        .on_navigation(|url| {
+            url.scheme() == "widget"
+                || url.host_str() == Some("widget.localhost")
+                || (url.path() == "/chat.html" && url.scheme() != "https")
+        })
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
     // Run in the interface's web process: each extra one costs about 150 MB.
     // Commands are still checked against this webview's own label.
