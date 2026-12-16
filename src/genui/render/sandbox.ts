@@ -31,11 +31,17 @@ const IDLE_MS = 45_000;
     listens for both; a frame that never reports never loaded. */
 const REPORTER = `<script>(function(){function report(){try{var h=document.documentElement?document.documentElement.scrollHeight:0;if(h>0)parent.postMessage({height:h},"*")}catch(e){}}function ready(){try{parent.postMessage({ready:true},"*")}catch(e){}}ready();window.addEventListener("load",function(){ready();report()});if(typeof ResizeObserver!=="undefined"&&document.documentElement){try{new ResizeObserver(report).observe(document.documentElement)}catch(e){}}})();</script>`;
 
-/** The document with its policy first, so no script of Muse's can run before it. */
+/** The document with its policy first, so no script of Muse's can run before it.
+    A base style follows: no body margin and a transparent background, so the
+    widget fills its frame edge to edge and the theme-matched frame colour
+    shows through wherever the widget paints nothing — never a light halo
+    around a dark card. The widget's own styles still win where it sets them. */
 export function guarded(html: string): string {
   const meta = `<meta http-equiv="Content-Security-Policy" content="${POLICY}">`;
+  const light = document.documentElement.dataset.theme === "paper" || document.documentElement.dataset.theme === "ivory";
+  const base = `<style>html,body{margin:0;padding:0;background:transparent;color-scheme:${light ? "light" : "dark"}}</style>`;
   const doctype = /^\s*<!doctype[^>]*>/i.exec(html.slice(0, 200));
-  return doctype ? `${doctype[0]}${meta}${REPORTER}${html.slice(doctype[0].length)}` : `<!doctype html>${meta}${REPORTER}${html}`;
+  return doctype ? `${doctype[0]}${meta}${base}${REPORTER}${html.slice(doctype[0].length)}` : `<!doctype html>${meta}${base}${REPORTER}${html}`;
 }
 
 const frames = new Map<Window, HTMLIFrameElement>();
