@@ -10,7 +10,6 @@ const COMMANDS: &[&str] = &[
     "take_over_tab",
     "release_tab",
     "veil_tab",
-    "muse_activity",
     "set_all_takeover",
     "open_tab",
     "open_new_tab",

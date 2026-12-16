@@ -118,21 +118,15 @@ fn tool(payload: &Value, done: bool, now: i64, log: &mut Vec<Activity>) -> Effec
     if let Some(name) = text(&payload["name"]) {
         entry.name = name.to_string();
     }
-    let detail = [&payload["summary"], &request["summary"], &request["detail"]]
-        .into_iter()
-        .find_map(text)
-        .map(String::from)
-        .or_else(|| {
-            // No summary: show the arguments that say what it acted on.
-            let parts: Vec<&str> = ["query", "url", "path", "file", "command", "pattern", "text", "title"]
-                .into_iter()
-                .filter_map(|key| text(&request[key]))
-                .take(2)
-                .collect();
-            (!parts.is_empty()).then(|| parts.join(" · "))
-        });
-    if let Some(detail) = detail {
-        entry.detail = short(&detail);
+    // Muse's summary, then exactly what it ran or opened, one per line.
+    let mut parts: Vec<&str> = [&payload["summary"], &request["summary"], &request["detail"]].into_iter().find_map(text).into_iter().collect();
+    for key in ["command", "query", "url", "path", "file", "pattern", "text", "title"] {
+        if let Some(part) = text(&request[key]).filter(|part| !parts.contains(part)) {
+            parts.push(part);
+        }
+    }
+    if !parts.is_empty() {
+        entry.detail = short(&parts.join("\n"));
     }
     if entry.title.is_empty() {
         entry.title = "Tool".into();
@@ -141,10 +135,13 @@ fn tool(payload: &Value, done: bool, now: i64, log: &mut Vec<Activity>) -> Effec
         let failed = result["success"] == false;
         entry.state = if failed { "failed" } else { "done" }.into();
         entry.done_ms = Some(payload["completed_at_ms"].as_i64().unwrap_or(now));
-        let output = [&result["error"], &result["summary"], &result["detail"], &result["output"], &result["text"], &result["message"]]
-            .into_iter()
-            .find_map(text);
-        entry.output = output.map(short).unwrap_or_default();
+        let mut parts: Vec<&str> = Vec::new();
+        for key in ["error", "summary", "detail", "output", "stdout", "stderr", "text", "message"] {
+            if let Some(part) = text(&result[key]).filter(|part| !parts.contains(part)) {
+                parts.push(part);
+            }
+        }
+        entry.output = short(&parts.join("\n"));
     }
     upsert(log, entry);
     Effect::Show
@@ -220,11 +217,14 @@ mod tests {
         see(json!({"event": "delta.tool_start", "payload": {"tool_id": "t1", "name": "web_search", "request": "{\"summary\":\"hiking\"}", "started_at_ms": 5}}));
         see(json!({"event": "delta.tool_done", "payload": {"tool_id": "t1", "name": "web_search", "result": {"success": false, "error": "offline"}}}));
         assert_eq!(see(json!({"event": "delta.message_done", "payload": {}})), Effect::Read);
+        see(json!({"event": "delta.tool_done", "payload": {"tool_id": "t2", "name": "shell",
+            "request": {"summary": "Install ffmpeg", "command": "apt install ffmpeg"}, "result": {"stdout": "ok", "stderr": "warn"}}}));
         let status = status.unwrap();
         assert!(status.busy && status.session.is_none() && status.text == "Researching trails");
-        assert_eq!(log.len(), 2);
+        assert_eq!(log.len(), 3);
         assert_eq!((log[0].source.as_str(), log[0].title.as_str()), ("think", "Researching trails"));
         assert_eq!((log[1].title.as_str(), log[1].detail.as_str(), log[1].name.as_str()), ("Web search", "hiking", "web_search"));
         assert_eq!((log[1].state.as_str(), log[1].output.as_str(), log[1].at_ms), ("failed", "offline", 5));
+        assert_eq!((log[2].detail.as_str(), log[2].output.as_str()), ("Install ffmpeg\napt install ffmpeg", "ok\nwarn"));
     }
 }

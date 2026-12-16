@@ -28,6 +28,9 @@
         <button id="chat-delete" class="icon" type="button" aria-label="Delete chat" title="Delete chat" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13M10 11v5M14 11v5" /></svg>
         </button>
+        <button id="activity-toggle" class="icon" type="button" aria-label="Activity" title="Show or hide what Muse is doing" aria-controls="activity" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3 7 4-14 3 7h4" /></svg>
+        </button>
         <button id="chat-search" class="icon" type="button" aria-label="Search messages" title="Search (Ctrl+F)">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5a6 6 0 1 0 0 12 6 6 0 0 0 0-12zM20 20l-4.5-4.5" /></svg>
         </button>
@@ -146,6 +149,10 @@
         </form>
       </footer>
     </div>
+    <aside id="activity" aria-label="Activity">
+      <h2>Activity</h2>
+      <div id="activity-list"></div>
+    </aside>
     <div id="dropzone" aria-hidden="true"><p>Drop to attach</p></div>
     <div id="viewer" role="dialog" aria-modal="false" aria-labelledby="view-name" hidden>
       <div id="view-drag" title="Drag to resize the panel. Double-click to reset."></div>
