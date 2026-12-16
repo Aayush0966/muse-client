@@ -697,8 +697,10 @@ fn wants_wait(args: &Value) -> bool {
 /// tab the account's pane shows (the user's chat, usually). The tab it was
 /// opened from is not navigated, reloaded or closed; it stays right above.
 /// Agent-opened tabs stay in the background: the user's view only moves when
-/// the call explicitly asks to be shown (`"show": true` or `"focus": true`),
-/// or later through attention when Muse needs the user to act.
+/// the call explicitly asks to be shown (`"show": true` or `"focus": true`).
+/// Attention never moves the view either: it only marks the tab and notifies,
+/// so a finished task never yanks the user out of the chat (or out of the
+/// input they are typing in). The user opens the tab when ready.
 fn open_below(
     app: &AppHandle,
     account: &str,
@@ -1084,8 +1086,10 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value, mode: ApprovalMode) -> 
             let message: String = str_arg(args, "message")?.chars().take(300).collect();
             let (tab, account) = target_tab(app, args, own)?;
             super::tabs::request_attention(app, &tab, message.clone());
-            // Muse needs the user to act: bring the tab to the front.
-            let _ = super::pages::show(app, &tab);
+            // Never switch the pane here. The tab gets a badge and a
+            // desktop notification; the user opens it when ready.
+            // Switching used to yank the user out of the chat (and out of
+            // the input they were typing in) whenever a task finished.
             // Desktop notification, best effort.
             super::notify::tab(app, "Muse needs you", &message, &tab);
             Ok(json!({"tab_id": tab, "account_id": account}))
