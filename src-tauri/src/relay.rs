@@ -19,7 +19,7 @@ use wreq::ws::message::Message;
 
 /// The only tools the relay runs. Anything else is `unknown_method`.
 pub const METHODS: &[&str] = &[
-    "ping", "open", "read_tab", "click", "type", "inspect", "screenshot", "note_get", "note_append", "attention",
+    "ping", "open", "read_tab", "list_tabs", "close_tab", "click", "type", "inspect", "screenshot", "note_get", "note_append", "attention",
     "read_file", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff",
     "desktop_help", "desktop_screenshot", "desktop_windows", "desktop_focus", "desktop_click", "desktop_type", "desktop_key",
     "shell_run", "shell_poll", "shell_kill", "shell_list",
@@ -881,6 +881,8 @@ mod tests {
     fn only_listed_tools() {
         assert_eq!(method("git_diff"), Some("git_diff"));
         assert_eq!(method("ping"), Some("ping"));
+        assert_eq!(method("list_tabs"), Some("list_tabs"));
+        assert_eq!(method("close_tab"), Some("close_tab"));
         for tool in ["note_set", "handoff", "ask", "muse_client.read_tab", "", "READ_TAB"] {
             assert_eq!(method(tool), None, "{tool}");
         }
