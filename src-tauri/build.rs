@@ -72,6 +72,7 @@ const COMMANDS: &[&str] = &[
     "genui_open_chat",
     "genui_ref",
     "genui_action",
+    "widget_put",
     "chat_file",
     "chat_save",
     "chat_open",

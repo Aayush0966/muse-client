@@ -43,6 +43,7 @@
     "allow-genui-state-delete",
     "allow-genui-pin",
     "allow-genui-ref",
-    "allow-genui-action"
+    "allow-genui-action",
+    "allow-widget-put"
   ]
 }

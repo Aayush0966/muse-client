@@ -95,9 +95,7 @@ export function htmlFrame(html: string, opts: { allowed: boolean; resized?: () =
     if (closed) return;
     wrap.replaceChildren();
     const f = h("iframe", "", undefined, { sandbox: "allow-scripts", title: "Interactive reply from Muse", referrerpolicy: "no-referrer", allow: "" });
-    let loaded = false;
     f.addEventListener("load", () => {
-      loaded = true;
       if (f.contentWindow) frames.set(f.contentWindow, f);
     });
     f.addEventListener("gu-size", () => opts.resized?.());
@@ -113,25 +111,18 @@ export function htmlFrame(html: string, opts: { allowed: boolean; resized?: () =
     );
     wrap.append(bar, f);
     frame = f;
-    // Load the document from the app's own widget scheme when it offers
-    // one. A document served from widget:// carries its own content
-    // policy, so the main window's policy — which forbids inline scripts —
-    // cannot silence it. A srcdoc document inherits that policy instead,
-    // which is why widgets stayed blank even after the frame itself was
-    // fixed in 0.2.7: the frame loaded, but none of its scripts ever ran.
-    // Without the scheme (an older build), fall back to srcdoc as before.
-    let served = false;
+    // The document comes from the app's widget:// scheme, which carries its
+    // own content policy. No srcdoc fallback: it would inherit the window's
+    // policy, run no scripts and sit there as a blank white box.
     const loadDoc = () => {
       void invoke("widget_put", { html: guarded(html) })
         .then((url) => {
-          if (closed || frame !== f) return;
-          served = true;
-          f.src = url as string;
+          if (!closed && frame === f) f.src = url as string;
         })
-        .catch(() => {
+        .catch((error) => {
           if (closed || frame !== f) return;
-          served = false;
-          f.srcdoc = guarded(html);
+          stop();
+          note(`Visualisation couldn't load: ${error}`, ["Try again", start]);
         });
     };
     loadDoc();
@@ -139,13 +130,9 @@ export function htmlFrame(html: string, opts: { allowed: boolean; resized?: () =
     const watch = () => {
       if (closed || frame !== f) return;
       // The frame is alive when its reporter answered or it reported a
-      // height: its scripts ran. A frame that loaded but stayed silent
-      // never started — except on the srcdoc fallback, where a widget with
-      // its own strict policy can still show static content, so a loaded
-      // fallback frame is left alone.
+      // height: its scripts ran.
       if (f.contentWindow && readyFrames.has(f.contentWindow)) return;
       if (f.style.height !== "") return;
-      if (loaded && !served) return;
       if (tries === 0) {
         tries = 1;
         loadDoc();
