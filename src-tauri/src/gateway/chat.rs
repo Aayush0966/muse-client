@@ -411,7 +411,10 @@ fn presentation(event: &Value, mut message: Message) -> Option<Message> {
     message.role = if payload["role"] == "user" { "user" } else { "assistant" };
     message.files = files_of(event);
     match payload["kind"].as_str() {
-        Some("html") => message.html = data["html"].as_str().map(String::from),
+        // An empty document renders as a blank frame with a title bar and
+        // no error, so it counts as no widget at all: the fallback text or
+        // card below shows instead.
+        Some("html") => message.html = data["html"].as_str().filter(|s| !s.trim().is_empty()).map(String::from),
         Some("voice_options") => message.voices = voices(data),
         _ => {}
     }
@@ -769,6 +772,9 @@ mod tests {
         let space = shown("space_build_completed", "Tracker", json!({"display_name": "Tracker", "summary": "Built"}));
         assert_eq!(space.card.unwrap().subtitle.as_deref(), Some("Built"));
         assert_eq!(shown("html", "", json!({"html": "<b>hi</b>"})).html.as_deref(), Some("<b>hi</b>"));
+        let empty = shown("html", "Nothing to show", json!({"html": "  "}));
+        assert_eq!(empty.html, None);
+        assert_eq!(empty.card.unwrap().title, "Nothing to show");
         let voice = shown("voice_options", "", json!({"voices": [{"name": "Ada"}, {"name": "Sol"}]}));
         assert_eq!(voice.voices, ["Ada", "Sol"]);
         let unsafe_link = shown("external_link", "Click", json!({"url": "javascript:alert(1)"}));

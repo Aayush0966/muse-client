@@ -15,6 +15,7 @@ mod actions;
 mod metrics;
 pub(crate) mod refs;
 mod store;
+pub(crate) mod widget_serve;
 
 /// The account a call is for. A chat page is only ever its own account; the
 /// interface (main webview) names one, which must have a login here.
