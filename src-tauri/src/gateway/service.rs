@@ -534,6 +534,19 @@ pub(crate) fn work_mode_now(app: &AppHandle, id: &str) -> bool {
     }
 }
 
+/// This account's open chat approval mode: what the user picked in the
+/// chat ("Ask", "Routine", "Approve all"). An account not loaded yet
+/// has not picked one: ask.
+pub(crate) fn approval_mode_now(app: &AppHandle, id: &str) -> ApprovalMode {
+    match existing(app, id) {
+        Some(account) => account
+            .change(|t| t.approval_modes.get(&t.view.session).copied())
+            .flatten()
+            .unwrap_or_default(),
+        None => ApprovalMode::default(),
+    }
+}
+
 /// Is one of this account's chats (`None`: the main one) in Work mode? For the
 /// actions a generated interface asks for (src/genui/actions.rs).
 pub(crate) fn work_mode_of(app: &AppHandle, id: &str, session: Option<&str>) -> bool {
