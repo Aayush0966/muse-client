@@ -414,3 +414,32 @@ body.viewer-dragging iframe { pointer-events: none; }
 #ask-sel[hidden] { display: none; }
 #ask-sel button { padding: 4px 10px; border-radius: var(--r-s); font-size: 12.5px; color: var(--text); }
 #ask-sel button:hover { background: var(--high); }
+
+/* Activity: a panel beside the chat. Narrow panes lay it over the chat. */
+body { box-sizing: border-box; --activity-width: 300px; }
+body.activity-open { padding-right: var(--activity-width); }
+#activity { position: fixed; top: 0; right: 0; bottom: 0; width: var(--activity-width); max-width: 90vw; z-index: 6; display: none; flex-direction: column; background: var(--canvas); border-left: 1px solid var(--line); font-size: 12.5px; color: var(--soft); }
+body.activity-open #activity { display: flex; }
+#activity h2 { padding: 16px 14px 10px; font: 500 16px/1.3 var(--serif); color: var(--text); }
+#activity-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 10px 14px; }
+.task { margin-bottom: 8px; border-radius: var(--r); box-shadow: inset 0 0 0 1px var(--line); padding: 2px 4px 4px; }
+.task.running { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 55%, var(--line)); }
+.task-head { display: flex; flex-direction: column; padding: 6px 8px; cursor: pointer; list-style: none; }
+.task-head::-webkit-details-marker { display: none; }
+.task-head b { color: var(--text); font-weight: 550; overflow-wrap: anywhere; }
+.task-state { color: var(--faint); font-size: 11px; }
+.task.failed .task-state { color: var(--bad); }
+.task.running .task-state { color: var(--wait); }
+#activity .step-head { flex-wrap: wrap; gap: 2px 7px; padding: 4px; }
+#activity .step-head b { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#activity .step-detail { flex: 1 0 100%; order: 1; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; max-height: 12em; overflow: auto; }
+#activity .step-name { display: none; }
+#activity .step-full { display: none; }
+#activity .step pre { margin-left: 4px; }
+.task-now, .task-quiet, .task-none { padding: 4px 8px; }
+.task-quiet, .task-none { color: var(--faint); }
+.slow { color: var(--wait); }
+@media (max-width: 819px) {
+  body.activity-open { padding-right: 0; }
+  #activity { box-shadow: -16px 0 40px rgb(0 0 0 / 0.22); top: 58px; }
+}

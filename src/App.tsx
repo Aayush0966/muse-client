@@ -31,7 +31,6 @@ import { SharedView } from "./views/SharedView";
 import { SkillsView } from "./views/SkillsView";
 import { UsageView } from "./views/UsageView";
 import { DebugView } from "./views/DebugView";
-import { ActivityView } from "./views/ActivityView";
 
 type ShellState = { accounts: Account[]; activeId: string };
 
@@ -272,7 +271,7 @@ export default function App() {
       hint: "Action",
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
-    ...(["skills", "shared", "activity", "usage", "settings", "debug"] as View[]).map((v) => ({
+    ...(["skills", "shared", "usage", "settings", "debug"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
@@ -293,7 +292,7 @@ export default function App() {
         approvals={approvals?.pending ?? []}
         view={view}
         split={split}
-        badges={{ shared: inboxCount, activity: tabs.filter((t) => t.kind === "chat" && t.working).length }}
+        badges={{ shared: inboxCount }}
         onShow={show}
         onNewTab={newTab}
         onView={openView}
@@ -316,7 +315,6 @@ export default function App() {
         )}
         {view === "usage" && <UsageView accounts={accounts} museNameOf={museNameOf} />}
         {view === "debug" && <DebugView />}
-        {view === "activity" && <ActivityView labels={Object.fromEntries(accounts.map((a) => [a.id, a.label]))} />}
         {view === "settings" && (
           <SettingsView
             accounts={accounts}

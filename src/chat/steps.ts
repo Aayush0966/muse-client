@@ -20,7 +20,7 @@ const SHOWN = 8;
 const clock = (ms: number) =>
   new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
-const span = (ms: number) => {
+export const span = (ms: number) => {
   const seconds = ms / 1000;
   if (seconds < 1) return `${Math.max(1, Math.round(ms))}ms`;
   if (seconds < 90) return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)}s`;
@@ -29,7 +29,7 @@ const span = (ms: number) => {
 
 const took = (step: Step) => (step.done_ms === null ? "" : span(step.done_ms - step.at_ms));
 
-function row(step: Step, open: Set<string>): HTMLElement {
+export function row(step: Step, open: Set<string>): HTMLElement {
   const more = step.output || step.detail.length > 60;
   const node = el(more ? "details" : "div", `step ${step.state} from-${step.source}`);
   const head = el(more ? "summary" : "div", "step-head");

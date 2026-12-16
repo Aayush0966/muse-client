@@ -646,52 +646,6 @@ fn any_working(track: &Track, now: Instant) -> bool {
         || track.log.iter().any(|a| a.source == "muse" && a.state == "running" && ops::now_ms() - a.at_ms < STATUS_MS)
 }
 
-/// Everything each Muse is doing, chat by chat, for the Activity screen of the
-/// main window: what it says it is doing and its latest steps.
-#[tauri::command]
-pub(crate) async fn muse_activity(app: AppHandle, webview: tauri::Webview) -> std::result::Result<Vec<Value>, String> {
-    if webview.label() != "main" {
-        return Err("only the main window may read this".into());
-    }
-    let accounts: Vec<Arc<Account>> = app.state::<Light>().0.lock().map(|a| a.values().cloned().collect()).unwrap_or_default();
-    let now = Instant::now();
-    let mut out = Vec::new();
-    for account in accounts {
-        let Some(item) = account.change(|t| {
-            let mut sessions: Vec<Option<String>> = t.open.clone();
-            if !sessions.contains(&t.view.session) {
-                sessions.push(t.view.session.clone());
-            }
-            for a in t.log.iter().filter(|a| a.state == "running") {
-                if !sessions.contains(&a.session) {
-                    sessions.push(a.session.clone());
-                }
-            }
-            let chats: Vec<Value> = sessions
-                .iter()
-                .map(|s| {
-                    let status = t.statuses.get(&apptools::key(s.as_deref())).filter(|x| x.busy && ops::now_ms() - x.at_ms < STATUS_MS);
-                    let mut steps: Vec<&Activity> = t.log.iter().filter(|a| &a.session == s).collect();
-                    let from = steps.len().saturating_sub(12);
-                    steps.drain(..from);
-                    json!({
-                        "session": s,
-                        "title": t.titles.get(s).cloned().unwrap_or_else(|| if s.is_none() { "Main chat".into() } else { "Chat".to_string() }),
-                        "working": chat_working(t, s, now),
-                        "status": status.map(|x| json!({"text": x.text, "emoji": x.emoji})),
-                        "steps": steps,
-                    })
-                })
-                .collect();
-            json!({"account": account.id, "name": t.view.name, "working": any_working(t, now), "chats": chats})
-        }) else {
-            continue;
-        };
-        out.push(item);
-    }
-    Ok(out)
-}
-
 /// The tab strip: every open chat with its working and unread flags.
 fn tabs(track: &Track, now: Instant) -> Vec<ChatTab> {
     let mut sessions = track.open.clone();

@@ -15,6 +15,7 @@ import { createChats, type ChatTab } from "./chats";
 import { copyButton, el, linksIn, markdown } from "./markdown";
 import { createMentions, type Mention } from "./mention";
 import { createPicker } from "./picker";
+import { drawActivity, startClock, tasks } from "./activity";
 import { stepsView, type Step } from "./steps";
 import { extension, how, view as viewFile, type MuseFile } from "./viewer";
 import "./chat.css";
@@ -841,6 +842,8 @@ function render(toEnd = false) {
         : `${muse} is working…`;
   // Only when it changes, or a screen reader would repeat it.
   if ($("doing").textContent !== doing) $("doing").textContent = doing;
+  const asks = view.messages.filter((m) => m.role === "user" && m.tool_result === null && m.at_ms);
+  drawActivity($("activity-list"), tasks(asks, view.activity ?? [], view.working), doing);
   const out = view.connection === "signed_out" || view.connection === "expired";
   const empty = $("empty");
   empty.hidden = out || view.messages.length > 0 || pending.length > 0;
@@ -1270,6 +1273,20 @@ quote.querySelector("button")!.addEventListener("click", () => {
   quote.hidden = true;
 });
 $("older").addEventListener("click", () => void invoke("get_history").catch(problem));
+
+// Open by default where there is room; the user's choice is remembered.
+function showActivity(open: boolean) {
+  document.body.classList.toggle("activity-open", open);
+  $("activity-toggle").setAttribute("aria-expanded", String(open));
+}
+const activityChoice = localStorage.getItem("muse.activity");
+showActivity(activityChoice ? activityChoice === "open" : window.innerWidth >= 820);
+$("activity-toggle").addEventListener("click", () => {
+  const open = !document.body.classList.contains("activity-open");
+  localStorage.setItem("muse.activity", open ? "open" : "closed");
+  showActivity(open);
+});
+startClock($("activity-list"));
 
 $("jump").addEventListener("click", () => {
   scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });

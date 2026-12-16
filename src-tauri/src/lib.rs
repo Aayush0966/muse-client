@@ -1134,7 +1134,6 @@ pub fn run() {
             gateway::service::send_message,
             gateway::service::get_history,
             gateway::service::chat_sessions,
-            gateway::service::muse_activity,
             gateway::service::chat_switch,
             gateway::service::chat_close,
             gateway::service::chat_decide,
