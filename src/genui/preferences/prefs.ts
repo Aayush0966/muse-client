@@ -32,10 +32,10 @@ export const DEFAULTS: Prefs = {
 };
 
 export const MODES: { id: Mode; label: string; about: string }[] = [
-  { id: "minimal", label: "Minimal", about: "The shortest useful answer." },
+  { id: "minimal", label: "Minimal", about: "The shortest useful answer. Everything is turned off." },
   { id: "balanced", label: "Balanced", about: "Concise text, with visuals where they help." },
   { id: "visual", label: "Visual", about: "Diagrams and charts first." },
-  { id: "interactive", label: "Interactive", about: "Controls and mini apps first." },
+  { id: "interactive", label: "Interactive", about: "Controls and mini apps first. Everything is turned on." },
   { id: "detailed", label: "Detailed", about: "Full explanations with visuals." },
   { id: "plain", label: "Plain text", about: "No generated interfaces." },
 ];
