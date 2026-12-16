@@ -1611,6 +1611,36 @@ pub(crate) fn chat_usage_reset(app: AppHandle, webview: tauri::Webview, session:
     Ok(())
 }
 
+/// ask_cosmo (relay, limited secret): send `text` into the dedicated
+/// Discord side chat for this account and wait for Cosmo's reply.
+/// Session id is kept in the relay pairing file by relay.rs helpers.
+pub(crate) async fn ask_cosmo(app: &AppHandle, id: &str, question: &str) -> std::result::Result<String, String> {
+    let gateway = connected(app, id).await.map_err(text)?;
+    let mut session = crate::relay::ask_session(id);
+    if session.is_empty() {
+        session = ops::new_session(&gateway).await.map_err(text)?;
+        let _ = ops::rename_session(&gateway, &session, "Discord /ask").await;
+        crate::relay::store_ask_session(id, &session)?;
+    }
+    let full = format!("[Discord /ask] {question}\n\n(Answer for Discord: short, plain text, boss register. This chat is the Discord bridge.)");
+    let items = ops::items(&gateway, &full, &[]).await.map_err(text)?;
+    let baseline = ops::send(&gateway, &saved(id).node_id, Some(&session), items, None).await.map_err(text)?;
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(100);
+    while std::time::Instant::now() < end {
+        let (messages, _) = ops::history(&gateway, Some(&session), 15).await.map_err(text)?;
+        let replies: Vec<&str> = messages.iter().filter(|m| chat::is_reply(m, baseline)).map(|m| m.text.as_str()).collect();
+        if !replies.is_empty() {
+            // Give a multi-part reply a moment to finish landing.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let (messages, _) = ops::history(&gateway, Some(&session), 15).await.map_err(text)?;
+            let replies: Vec<&str> = messages.iter().filter(|m| chat::is_reply(m, baseline)).map(|m| m.text.as_str()).collect();
+            return Ok(replies.join("\n\n"));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    Err("no reply in time".into())
+}
+
 pub(crate) async fn connected(app: &AppHandle, id: &str) -> Result<Gateway> {
     account(app, id)?.gateway(app).await
 }
