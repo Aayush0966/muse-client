@@ -22,7 +22,7 @@ pub const METHODS: &[&str] = &[
     "ping", "open", "read_tab", "list_tabs", "close_tab", "click", "type", "inspect", "screenshot", "note_get", "note_append", "attention",
     "read_file", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff",
     "desktop_help", "desktop_screenshot", "desktop_windows", "desktop_focus", "desktop_click", "desktop_type", "desktop_key",
-    "shell_run", "shell_poll", "shell_kill", "shell_list",
+    "shell_run", "shell_poll", "shell_kill", "shell_list", "ask_cosmo",
 ];
 /// Tools that touch files or programs: they also need the SSH access switch.
 const COMPUTER: &[&str] = &["read_file", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff"];
@@ -194,7 +194,8 @@ impl Desk {
             return Err(Refusal::Duplicate);
         }
         let method = method(tool).ok_or(Refusal::UnknownMethod)?;
-        if !gates.work {
+        // ask_cosmo is a chat send, not an app tool: no Work mode needed.
+        if method != "ask_cosmo" && !gates.work {
             return Err(Refusal::Refused("app tools work in Work mode only: this account's chat is in Chat mode".into()));
         }
         if COMPUTER.contains(&method) && !gates.ssh {
@@ -258,6 +259,10 @@ struct Pairing {
     app_secret: String,
     /// Empty once revoked.
     caller_secret: String,
+    /// Limited secret: ask_cosmo only (Discord bot). Empty until made.
+    ask_secret: String,
+    /// Dedicated side chat for ask_cosmo, once started.
+    ask_session: String,
     enabled: bool,
 }
 
@@ -323,14 +328,25 @@ fn enroll_command(pairing: &Pairing) -> String {
             "sh -c 'trap \"stty echo\" EXIT; trap \"exit 130\" INT TERM; ",
             "printf \"ADMIN_SECRET: \" >&2; stty -echo 2>/dev/null; IFS= read -r s; stty echo 2>/dev/null; printf \"\\n\" >&2; ",
             "printf \"Authorization: Bearer %s\\n\" \"$s\" | curl -sS -X PUT -H @- -H \"Content-Type: application/json\" ",
-            "-d \"{{\\\"app_hash\\\":\\\"{app}\\\",\\\"caller_hash\\\":\\\"{caller}\\\"}}\" ",
+            "-d \"{{\\\"app_hash\\\":\\\"{app}\\\",\\\"caller_hash\\\":\\\"{caller}\\\",\\\"ask_hash\\\":\\\"{ask}\\\"}}\" ",
             "-w \"\\nHTTP %{{http_code}}\\n\" {url}/v1/admin/slots/{slot}'"
         ),
         app = hash(&pairing.app_secret),
         caller = hash(&pairing.caller_secret),
+        ask = hash(&pairing.ask_secret),
         url = pairing.url,
         slot = pairing.slot,
     )
+}
+
+pub(crate) fn ask_session(id: &str) -> String {
+    load(id).map(|p| p.ask_session).unwrap_or_default()
+}
+
+pub(crate) fn store_ask_session(id: &str, session: &str) -> Result<(), String> {
+    let mut pairing = load(id).ok_or("not paired")?;
+    pairing.ask_session = session.to_string();
+    store(id, &pairing)
 }
 
 fn headers_text(pairing: &Pairing) -> String {
@@ -414,7 +430,9 @@ enum Ended {
 /// Start the relay for every enabled account in `ids`; stop the others.
 pub(crate) fn sync(app: &AppHandle, ids: &HashSet<String>) {
     let running: Vec<String> = RUNNERS.lock().ok().and_then(|r| r.as_ref().map(|r| r.keys().cloned().collect())).unwrap_or_default();
-    for id in running.iter().filter(|id| !ids.contains(*id)) {
+    // An enabled pairing keeps its runner even before the frontend syncs
+    // accounts (ask_cosmo must work with the window untouched).
+    for id in running.iter().filter(|id| !ids.contains(*id) && !load(id).is_some_and(|p| p.enabled)) {
         stop(id);
     }
     for id in ids {
@@ -422,6 +440,21 @@ pub(crate) fn sync(app: &AppHandle, ids: &HashSet<String>) {
             start(app, id);
         }
     }
+}
+
+/// Start runners for every enabled pairing on disk (app setup, before the
+/// frontend syncs accounts).
+pub(crate) fn sync_paired(app: &AppHandle) {
+    let dir = crate::gateway::login::config_dir().join("accounts");
+    let mut ids = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Some(id) = entry.file_name().to_str() {
+                ids.insert(id.to_string());
+            }
+        }
+    }
+    sync(app, &ids);
 }
 
 fn start(app: &AppHandle, id: &str) {
@@ -529,6 +562,20 @@ async fn session(
     };
     set_state(app, id, "connected", None);
     deploy_headers(app, id, pairing.clone());
+    // Limited ask_cosmo secret: make one for old pairings, then tell the
+    // relay its hash over this authenticated socket (no admin secret).
+    let mut pairing = pairing.clone();
+    if pairing.ask_secret.is_empty() {
+        pairing.ask_secret = random_hex(32);
+        if store(id, &pairing).is_err() {
+            return Ended::Lost("could not save the ask secret".into());
+        }
+    }
+    let ask_enroll = json!({"type": "ask_enroll", "ask_hash": hash(&pairing.ask_secret)});
+    if socket.send(Message::text(ask_enroll.to_string())).await.is_err() {
+        return Ended::Lost("the relay closed the socket".into());
+    }
+    let pairing = &pairing;
 
     let mut rotating: Option<Pairing> = None;
     // Answers of tools that ran off this task.
@@ -583,7 +630,7 @@ async fn session(
                 }
                 Some(Control::Rotate) => {
                     let next = Pairing { app_secret: random_hex(32), caller_secret: random_hex(32), ..pairing.clone() };
-                    let message = json!({"type": "rotate", "app_hash": hash(&next.app_secret), "caller_hash": hash(&next.caller_secret)});
+                    let message = json!({"type": "rotate", "app_hash": hash(&next.app_secret), "caller_hash": hash(&next.caller_secret), "ask_hash": hash(&next.ask_secret)});
                     rotating = Some(next);
                     if socket.send(Message::text(message.to_string())).await.is_err() {
                         return Ended::Lost("the relay closed the socket".into());
@@ -647,6 +694,22 @@ fn take_call(app: &AppHandle, id: &str, shared: &Arc<Shared>, pairing: &Pairing,
         Ok((_, request)) => request,
     };
     let (app, account, shared) = (app.clone(), id.to_string(), shared.clone());
+    if tool == "ask_cosmo" {
+        tauri::async_runtime::spawn(async move {
+            let text = request["text"].as_str().unwrap_or_default().trim().to_string();
+            let outcome = if text.is_empty() || text.chars().count() > 4000 {
+                Err(Refusal::BadRequest("text must be 1 to 4000 characters".into()))
+            } else {
+                match tokio::time::timeout(Duration::from_secs(110), crate::gateway::service::ask_cosmo(&app, &account, &text)).await {
+                    Err(_) => Err(Refusal::Timeout),
+                    Ok(Ok(reply)) => Ok(payload(reply, None)),
+                    Ok(Err(e)) => Err(Refusal::Failed(e)),
+                }
+            };
+            let _ = done.send(finish(&account, &shared, &call, &tool, &params, outcome, started));
+        });
+        return None;
+    }
     tauri::async_runtime::spawn(async move {
         let running = shared.running.clone();
         let work = async {
@@ -785,7 +848,7 @@ pub(crate) fn relay_pair(app: AppHandle, account: String, url: String) -> Result
     if load(&id).is_some() {
         return Err("this account is already paired; unpair it first".into());
     }
-    let pairing = Pairing { url: check_url(&url)?, slot: random_hex(8), app_secret: random_hex(32), caller_secret: random_hex(32), enabled: false };
+    let pairing = Pairing { url: check_url(&url)?, slot: random_hex(8), app_secret: random_hex(32), caller_secret: random_hex(32), ask_secret: random_hex(32), ask_session: String::new(), enabled: false };
     store(&id, &pairing)?;
     let _ = app.emit(CHANGED_EVENT, ());
     Ok(())
@@ -883,6 +946,7 @@ mod tests {
         assert_eq!(method("ping"), Some("ping"));
         assert_eq!(method("list_tabs"), Some("list_tabs"));
         assert_eq!(method("close_tab"), Some("close_tab"));
+        assert_eq!(method("ask_cosmo"), Some("ask_cosmo"));
         for tool in ["note_set", "handoff", "ask", "muse_client.read_tab", "", "READ_TAB"] {
             assert_eq!(method(tool), None, "{tool}");
         }
@@ -988,7 +1052,7 @@ mod tests {
         }
         assert_eq!(socket_url("https://relay.example.com"), "wss://relay.example.com/v1/app");
         assert_eq!(socket_url("http://127.0.0.1:8787"), "ws://127.0.0.1:8787/v1/app");
-        let pairing = Pairing { url: "https://r.example".into(), slot: "0123456789abcdef".into(), app_secret: "a".repeat(64), caller_secret: "c".repeat(64), enabled: false };
+        let pairing = Pairing { url: "https://r.example".into(), slot: "0123456789abcdef".into(), app_secret: "a".repeat(64), caller_secret: "c".repeat(64), ask_secret: "a".repeat(64), ask_session: String::new(), enabled: false };
         let enroll = enroll_command(&pairing);
         assert!(enroll.contains(&hash(&pairing.app_secret)) && enroll.contains(&hash(&pairing.caller_secret)));
         assert!(enroll.contains("| curl -sS -X PUT -H @-"), "curl reads the admin header from stdin");
@@ -1015,7 +1079,7 @@ mod tests {
     async fn relay_local_e2e() {
         let url = std::env::var("RELAY_E2E_URL").expect("set RELAY_E2E_URL");
         let admin = std::env::var("RELAY_E2E_ADMIN").expect("set RELAY_E2E_ADMIN");
-        let pairing = Pairing { url: check_url(&url).unwrap(), slot: random_hex(8), app_secret: random_hex(32), caller_secret: random_hex(32), enabled: true };
+        let pairing = Pairing { url: check_url(&url).unwrap(), slot: random_hex(8), app_secret: random_hex(32), caller_secret: random_hex(32), ask_secret: random_hex(32), ask_session: String::new(), enabled: true };
         let client = wreq::Client::builder().build().unwrap();
         // Enroll with the exact command Settings copies, run by the user's
         // shell (RELAY_E2E_SHELL, default sh), the secret typed on stdin.
@@ -1068,7 +1132,7 @@ mod tests {
 
     #[test]
     fn every_method_reaches_a_real_tool() {
-        for method in METHODS.iter().filter(|m| **m != "ping") {
+        for method in METHODS.iter().filter(|m| **m != "ping" && **m != "ask_cosmo") {
             let action = if *method == "open" { "open_tab" } else { method };
             assert!(crate::computer::is_tool(method) || crate::desktop::is_tool(method) || crate::shell::is_tool(method) || crate::bridge::is_app_action(action), "{method}");
             assert_eq!(crate::computer::is_tool(method), COMPUTER.contains(method), "{method}: COMPUTER and computer::TOOLS agree");

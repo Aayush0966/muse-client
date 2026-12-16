@@ -31,10 +31,18 @@ export class Slot {
         if ((request.headers.get("Upgrade") ?? "").toLowerCase() !== "websocket") return json(426, { error: "expected a WebSocket" });
         return this.accept(request.headers.get("X-Muse-App") ?? "");
       }
-      await this.check(ip, keys?.caller_hash, request);
+      // Two caller secrets: caller_hash = full tools; ask_hash = limited,
+      // ask_cosmo only (Discord bot). Ask secret can never reach other tools.
+      const secretHash = await sha256hex(bearer(request));
+      const full = HASH_RE.test(keys?.caller_hash ?? "") && sameHash(secretHash, keys.caller_hash);
+      const limited = !full && HASH_RE.test(keys?.ask_hash ?? "") && sameHash(secretHash, keys.ask_hash);
+      if (!full && !limited) {
+        await this.failed(ip);
+        throw new Refusal(401, "wrong or missing secret");
+      }
       if (path === "/v1/status") return json(200, this.status());
       if (request.method !== "POST") return json(405, { error: "use POST" });
-      return await this.call(request);
+      return await this.call(request, limited);
     } catch (error) {
       if (error instanceof Refusal) return json(error.status, { error: error.message });
       throw error;
@@ -87,7 +95,7 @@ export class Slot {
     if ((await this.ctx.storage.get("keys")) && body.replace !== true) {
       return json(409, { error: "the slot is already enrolled; send \"replace\": true to replace it" });
     }
-    await this.ctx.storage.put("keys", { app_hash: body.app_hash, caller_hash: body.caller_hash });
+    await this.ctx.storage.put("keys", { app_hash: body.app_hash, caller_hash: body.caller_hash, ask_hash: HASH_RE.test(body?.ask_hash ?? "") ? body.ask_hash : null });
     this.closeApp(4002, "slot re-enrolled");
     return json(200, { enrolled: true });
   }
@@ -128,13 +136,14 @@ export class Slot {
     return { online: Boolean(ws), since_ms: meta.since_ms ?? null, app: meta.app ?? null, tools_hash: meta.tools_hash ?? null, tools: meta.tools ?? [] };
   }
 
-  async call(request) {
+  async call(request, limited = false) {
     const now = Date.now();
     this.recent = this.recent.filter((at) => now - at < 60_000);
     if (this.recent.length >= MOST_PER_MINUTE) return json(429, { error: `more than ${MOST_PER_MINUTE} calls a minute` });
     const length = Number(request.headers.get("Content-Length") ?? 0);
     if (length > 2 * 1024 * 1024) throw new Refusal(413, "body is too large");
     const { id, tool, params } = parseCall(await request.text());
+    if (limited && tool !== "ask_cosmo") return json(403, { error: "this secret may call ask_cosmo only" });
     const seen = (await this.ctx.storage.get("seen")) ?? [];
     if (this.pending.has(id) || seen.includes(id)) return json(409, { error: "this id was already used; send a new id" });
     const ws = this.socket();
@@ -184,9 +193,16 @@ export class Slot {
       ws.serializeAttachment({ ...meta, tools_hash: String(data.tools_hash ?? "").slice(0, 64), tools });
       return;
     }
+    if (data?.type === "ask_enroll") {
+      if (!HASH_RE.test(data.ask_hash ?? "")) return;
+      const keys = (await this.ctx.storage.get("keys")) ?? {};
+      await this.ctx.storage.put("keys", { ...keys, ask_hash: data.ask_hash });
+      return;
+    }
     if (data?.type === "rotate") {
       if (!HASH_RE.test(data.app_hash ?? "") || !HASH_RE.test(data.caller_hash ?? "")) return;
-      await this.ctx.storage.put("keys", { app_hash: data.app_hash, caller_hash: data.caller_hash });
+      const keys = (await this.ctx.storage.get("keys")) ?? {};
+      await this.ctx.storage.put("keys", { app_hash: data.app_hash, caller_hash: data.caller_hash, ask_hash: HASH_RE.test(data.ask_hash ?? "") ? data.ask_hash : (keys.ask_hash ?? null) });
       ws.send(JSON.stringify({ type: "ok", for: "rotate" }));
       return;
     }

@@ -1019,6 +1019,7 @@ pub fn run() {
             // Localhost bridge (BRIDGE.md). Never blocks startup.
             agents::load(app.handle());
             bridge::start(app.handle().clone());
+            relay::sync_paired(app.handle());
             // Shell jobs that outlived the last run get their timeout watch back.
             shell::resume();
             // Live chat status & Muse identity monitor (tabs.rs).

@@ -267,3 +267,24 @@ test("the Worker routes by slot and nothing else", async () => {
   assert.equal((await r.send("/")).status, 404);
   assert.equal((await r.send("/v1/call?secret=x")).status, 400);
 });
+
+test("limited ask secret reaches ask_cosmo only", async () => {
+  const r = relay();
+  const { app, caller } = await enroll(r, A);
+  const ws = await connect(r, A, app);
+  const ask = `ask-${"z".repeat(40)}`;
+  await r.slot(A).webSocketMessage(ws, JSON.stringify({ type: "ask_enroll", ask_hash: await sha256hex(ask) }));
+  // Other tools refused before reaching the app.
+  const refused = await call(r, A, ask, { id: "ask-test-001", tool: "shell_run", params: { command: "id" } });
+  assert.equal(refused.status, 403);
+  assert.equal(ws.sent.filter((m) => m.type === "call").length, 0);
+  // ask_cosmo goes through.
+  const pending = call(r, A, ask, { id: "ask-test-002", tool: "ask_cosmo", params: { text: "hey" } });
+  const sent = await answer(r, A, ws, { ok: true, result: { text: "hey boss" } });
+  assert.equal(sent.tool, "ask_cosmo");
+  const res = await pending;
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).result.text, "hey boss");
+  // Full caller still works for everything.
+  assert.equal((await r.send("/v1/status", { headers: headers(caller, A) })).status, 200);
+});
