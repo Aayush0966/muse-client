@@ -282,9 +282,9 @@ The relay checks only that the name is well formed. The app owns the list.
 7. **Shell tools only:** the Full shell switch is on (not SSH access). They run
    in `shell.rs` and never in `apptools::run`, so chat blocks and the
    localhost bridge cannot reach them.
-8. Other tools: `apptools::run(app, account, request, ApprovalMode::Ask, true)`: app-tools
+8. Other tools: `apptools::run(app, account, request, approval_mode_now(app, account), true)` — the open chat's approval mode, so "Approve all in chat" covers relay calls too. App-tools
    switch, pause, folder allowlist, secret files refused, `sudo` never,
-   approvals for writes and destructive commands, result caps (4 000 chars
+   approvals follow the chat's mode; destructive commands always ask. Result caps (4 000 chars
    by default, 12 000 at most).
 
 Params cannot choose the account: `account_id`, `agent`, `tool` and
@@ -317,8 +317,8 @@ What a holder of a slot's caller secret can do:
 
 - Anything Muse can do in a Work chat of that account: act in its page tabs,
   read and append the shared notes, and, with SSH access on, use computer
-  tools inside the allowed folders. Writes and destructive commands still ask
-  the user.
+  tools inside the allowed folders. Destructive commands still ask the user;
+  other writes and commands follow the open chat's approval mode.
 - It cannot act in a chat tab, reach another account, run `sudo`, read secret
   files, leave the allowed folders, skip an approval, call unlisted tools, or
   pose as the app.

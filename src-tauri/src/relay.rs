@@ -726,7 +726,10 @@ fn take_call(app: &AppHandle, id: &str, shared: &Arc<Shared>, pairing: &Pairing,
                         Err(text) => crate::gateway::apptools::Outcome { ok: false, text, image: None },
                     };
                 }
-                crate::gateway::apptools::run(&app, &account, &request, crate::approvals::ApprovalMode::Ask, true)
+                // The open chat's approval mode, not always Ask: "Approve all
+                // in chat" covers relay calls too.
+                let mode = crate::gateway::service::approval_mode_now(&app, &account);
+                crate::gateway::apptools::run(&app, &account, &request, mode, true)
             })
             .await
             .map_err(|_| Refusal::Failed("the tool stopped unexpectedly".into()))
