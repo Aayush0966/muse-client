@@ -694,10 +694,11 @@ fn wants_wait(args: &Value) -> bool {
 }
 
 /// Safeguard for every site Muse opens: create a new tab directly below the
-/// tab the account's pane shows (the user's chat, usually) and show it there.
-/// The tab it was opened from is not navigated, reloaded or closed; it stays
-/// right above. If the user has taken that tab over, the new tab opens in the
-/// background instead, so the tab they are working in stays on screen.
+/// tab the account's pane shows (the user's chat, usually). The tab it was
+/// opened from is not navigated, reloaded or closed; it stays right above.
+/// Agent-opened tabs stay in the background: the user's view only moves when
+/// the call explicitly asks to be shown (`"show": true` or `"focus": true`),
+/// or later through attention when Muse needs the user to act.
 fn open_below(
     app: &AppHandle,
     account: &str,
@@ -707,7 +708,9 @@ fn open_below(
 ) -> Result<Value, Error> {
     super::tabs::may_open(app).map_err(takeover_error)?;
     let below = super::pages::shown_tab(app, account);
-    let show = !super::tabs::in_takeover(app, &below);
+    let asked = args.get("show").and_then(Value::as_bool) == Some(true)
+        || args.get("focus").and_then(Value::as_bool) == Some(true);
+    let show = asked && !super::tabs::in_takeover(app, &below);
     let actor = super::tabs::actor_for(app, account, agent.as_deref());
     let tab = super::pages::open(app, account, url.clone(), Some(&actor), show, Some(&below))?;
     let _action = super::tabs::begin_action(app, &tab, agent.as_deref(), "Opening page").map_err(takeover_error)?;
@@ -1081,6 +1084,8 @@ fn dispatch(app: &AppHandle, action: &str, args: &Value, mode: ApprovalMode) -> 
             let message: String = str_arg(args, "message")?.chars().take(300).collect();
             let (tab, account) = target_tab(app, args, own)?;
             super::tabs::request_attention(app, &tab, message.clone());
+            // Muse needs the user to act: bring the tab to the front.
+            let _ = super::pages::show(app, &tab);
             // Desktop notification, best effort.
             super::notify::tab(app, "Muse needs you", &message, &tab);
             Ok(json!({"tab_id": tab, "account_id": account}))

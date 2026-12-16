@@ -73,13 +73,15 @@ is.
 
 **Muse never navigates a chat tab.** `/navigate` (without `in_place`) and
 `/open_tab` always create a **new page tab** in the account, placed **directly
-below the tab the account's pane was showing** (usually the chat), and show it
-there. The tab it came from keeps its URL, scroll and state, and stays right
-above the new one, so the user can click back to it. To reuse an existing
-**page** tab in place instead of creating more tabs, pass `"in_place": true`
-to `/navigate` (refused on chat tabs). Each account has its own tab order: a tab
-is only ever created in the account asked for. If the user has taken over the
-tab on screen, the new tab opens in the background (marked *new*) instead.
+below the tab the account's pane was showing** (usually the chat). The new tab
+opens **in the background** (marked *new*): the user's view does not move.
+Pass `"show": true` (or `"focus": true`) only when the user must see or act on
+the page now; `/attention` also brings its tab to the front. The tab it came
+from keeps its URL, scroll and state, and stays right above the new one, so
+the user can click to it. To reuse an existing **page** tab in place instead
+of creating more tabs, pass `"in_place": true` to `/navigate` (refused on
+chat tabs). Each account has its own tab order: a tab is only ever created in
+the account asked for. A tab the user has taken over is never displaced.
 
 In the chat tab, Muse also cannot leave the page: `/back`, `/forward` and
 `/reload` are refused there, and `/click` on a link to another page opens
@@ -110,7 +112,7 @@ field. Every response is wrapped as `{"ok":true,"result":...}`.
 
 | Path | Request | `result` |
 |------|---------|----------|
-| `/navigate` | `{"url": "example.com", "account_id"?, "tab_id"?, "in_place"?: false, "wait"?: false, "wait_selector"?, "wait_text"?, "wait_idle_ms"?}`: opens a new page tab unless `"in_place": true` on an existing page tab (chat tabs are never navigated). | `{"tab_id", "account_id", "url", "opened"\|"in_place": true, ...}` |
+| `/navigate` | `{"url": "example.com", "account_id"?, "tab_id"?, "in_place"?: false, "show"?: false, "wait"?: false, "wait_selector"?, "wait_text"?, "wait_idle_ms"?}`: opens a new page tab unless `"in_place": true` on an existing page tab (chat tabs are never navigated). | `{"tab_id", "account_id", "url", "opened"\|"in_place": true, ...}` |
 | `/open_tab` | same as `/navigate` (always opens a new tab) | same as `/navigate` |
 | `/list_tabs` | `{}` | `{"tabs": [{"tab_id", "kind": "chat"\|"page", "account_id", "url", "title", "working", "takeover", "muse_here", "muse_by", "muse_name", "shown", "by_muse", "unseen", "attention"}]}` |
 | `/close_tab` | `{"tab_id"?}` (page tabs only; omits `tab_id` to close the current page tab) | `{"tab_id", "closed": true}` |
@@ -167,7 +169,7 @@ with 403. See [Two agents](#two-agents).
   `muse_here` and `last_used`, records a handoff, emits `tab_called`, and
   submits the prompt in that Muse's chat). Also available in the UI via
   **Ask Muse** in the toolbar.
-- **attention:** "Muse needs you". Lists the tab under **Needs you** in the
+- **attention:** "Muse needs you". Brings the tab to the front, lists it under **Needs you** in the
   sidebar with the message (up to 300 characters) and sends a desktop
   notification. It clears when the user opens the tab or takes it over. Use
   it when you need the user to sign in, solve a CAPTCHA, or decide something,
