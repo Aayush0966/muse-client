@@ -10,6 +10,7 @@ import { hueFor, STORAGE_ACCOUNTS } from "../storage";
 import type { Account, Approval as LocalQuestion } from "../types";
 import { htmlFrame, mountBlock, noteSent, onPrefs, prefsFor, prefsRevision, release, styleNote, sweep, type Host } from "../genui";
 import { mountPrefsPanel } from "../genui/preferences/panel";
+import { initTheme } from "../theme";
 import { createAttachments, size, type Attachment } from "./attach";
 import { createChats, type ChatTab } from "./chats";
 import { copyButton, el, linksIn, markdown } from "./markdown";
@@ -19,6 +20,8 @@ import { drawActivity, startClock, tasks } from "./activity";
 import { stepsView, type Step } from "./steps";
 import { extension, how, view as viewFile, type MuseFile } from "./viewer";
 import "./chat.css";
+
+initTheme();
 
 type Card = { id: string | null; kind: string; title: string; subtitle: string | null; url: string | null; status: string | null };
 type Message = {

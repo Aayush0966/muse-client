@@ -4,6 +4,7 @@ import { Page, Switch } from "../components/bits";
 import { useCommand } from "../hooks";
 import { Accounts } from "./Accounts";
 import type { Account, RelayView, Settings, UpdateState } from "../types";
+import { THEMES } from "../theme";
 
 function Option({ title, about, on, onChange }: { title: string; about: string; on: boolean; onChange: (on: boolean) => void }) {
   return (
@@ -362,6 +363,31 @@ export function SettingsView({
   return (
     <Page title="Settings" intro="Your accounts, and how Muse reaches you.">
       <Accounts accounts={accounts} museNameOf={museNameOf} onAdd={onAdd} onRename={onRename} onRemove={onRemove} />
+      {settings && (
+        <section className="group">
+          <h2>Appearance</h2>
+          <div className="themes" role="radiogroup" aria-label="Theme">
+            {THEMES.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                role="radio"
+                aria-checked={(settings.theme ?? "studio") === t.id}
+                className={(settings.theme ?? "studio") === t.id ? "theme-card picked" : "theme-card"}
+                onClick={() => change({ theme: t.id })}
+              >
+                <span className="theme-swatch" aria-hidden="true">
+                  <i style={{ background: t.swatch[0] }} />
+                  <i style={{ background: t.swatch[1] }} />
+                  <i style={{ background: t.swatch[2] }} />
+                </span>
+                <strong>{t.label}</strong>
+                <span>{t.about}</span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
       {settings && (
         <section className="group">
           <h2>

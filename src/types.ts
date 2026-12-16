@@ -76,6 +76,7 @@ export type Settings = {
   allowed_folders: string[];
   desktop_access: boolean;
   shell_access: boolean;
+  theme: string;
 };
 // Mirrors View and Status in src-tauri/src/relay.rs.
 export type RelayView = {

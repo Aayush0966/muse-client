@@ -27,6 +27,7 @@ import {
 } from "./storage";
 import type { Account, AgentConfig, Approvals, AttachedFile, TabStatus, View } from "./types";
 import { SettingsView } from "./views/SettingsView";
+import { initTheme } from "./theme";
 import { SharedView } from "./views/SharedView";
 import { SkillsView } from "./views/SkillsView";
 import { UsageView } from "./views/UsageView";
@@ -74,6 +75,8 @@ function useAvatars(tabs: TabStatus[]) {
   }, [wanted]);
   return pictures;
 }
+
+initTheme();
 
 export default function App() {
   const [shell, setShell] = useState<ShellState>(initialState);

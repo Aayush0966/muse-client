@@ -105,11 +105,18 @@ pub(crate) struct Settings {
     /// Muse may run shell commands here through the relay (shell.rs). Off by
     /// default and separate from SSH access; every command asks.
     pub(crate) shell_access: bool,
+    /// Appearance theme id (src/theme.ts); "studio" is the original dark.
+    #[serde(default = "default_theme")]
+    pub(crate) theme: String,
+}
+
+fn default_theme() -> String {
+    "studio".to_string()
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { notify_approvals: true, notify_finished: true, keep_running: false, app_tools: true, ssh_access: false, allowed_folders: Vec::new(), desktop_access: false, shell_access: false }
+        Settings { notify_approvals: true, notify_finished: true, keep_running: false, app_tools: true, ssh_access: false, allowed_folders: Vec::new(), desktop_access: false, shell_access: false, theme: default_theme() }
     }
 }
 
