@@ -69,3 +69,49 @@ button:disabled, select:disabled { cursor: not-allowed; opacity: 0.4; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+
+/* Themes: Settings > Appearance sets data-theme on <html> in both the app
+   window and every chat. Studio is the default above; each theme only
+   recolours the same tokens, so chrome, chat and widgets follow together. */
+:root[data-theme="oled"] {
+  --canvas: #000000; --panel: #0a0a0c; --raised: #121215; --high: #1c1c20;
+  --line: rgba(255,255,255,0.08); --edge: rgba(255,255,255,0.16);
+  --text: #f4f4f5; --soft: #bdbdc4; --faint: #8b8b93;
+  --wait: #f2b45a; --bad: #f49595; --good: #86d3b1; --focus: #9fd8c9;
+  --ink-on-hue: #0a0a0c; color-scheme: dark;
+}
+:root[data-theme="forest"] {
+  --canvas: #0b120e; --panel: #101a13; --raised: #17241b; --high: #203126;
+  --line: rgba(190,230,200,0.08); --edge: rgba(190,230,200,0.16);
+  --text: #e9f2e7; --soft: #b3c4ae; --faint: #84967f;
+  --wait: #eec27a; --bad: #f0a08e; --good: #8fd6a8; --focus: #a8e0b8;
+  --ink-on-hue: #0d1710; color-scheme: dark;
+}
+:root[data-theme="slate"] {
+  --canvas: #0d1117; --panel: #131922; --raised: #1a2230; --high: #242f42;
+  --line: rgba(180,205,235,0.09); --edge: rgba(180,205,235,0.17);
+  --text: #e8eef6; --soft: #aebccf; --faint: #7e8ea3;
+  --wait: #f0c078; --bad: #f2a0a0; --good: #8fd8c0; --focus: #a9cdf5;
+  --ink-on-hue: #0e141d; color-scheme: dark;
+}
+:root[data-theme="ember"] {
+  --canvas: #14100c; --panel: #1c1611; --raised: #261e16; --high: #332820;
+  --line: rgba(240,215,180,0.09); --edge: rgba(240,215,180,0.17);
+  --text: #f3ead9; --soft: #c9b896; --faint: #9a8668;
+  --wait: #f2c169; --bad: #f0a08e; --good: #a8d69a; --focus: #f0cf9a;
+  --ink-on-hue: #171209; color-scheme: dark;
+}
+:root[data-theme="ivory"] {
+  --canvas: #f4efe4; --panel: #fbf7ec; --raised: #efe7d6; --high: #e2d7bf;
+  --line: rgba(90,70,40,0.14); --edge: rgba(90,70,40,0.26);
+  --text: #2b2417; --soft: #5c5138; --faint: #857650;
+  --wait: #9a6408; --bad: #b03a2e; --good: #2e7d4f; --focus: #8a5a14;
+  --ink-on-hue: #fbf7ec; color-scheme: light;
+}
+:root[data-theme="paper"] {
+  --canvas: #f6f6f4; --panel: #ffffff; --raised: #efefec; --high: #e2e2de;
+  --line: rgba(20,20,20,0.10); --edge: rgba(20,20,20,0.20);
+  --text: #1a1a18; --soft: #4c4c48; --faint: #767670;
+  --wait: #96600a; --bad: #b32d2d; --good: #1a7550; --focus: #14532d;
+  --ink-on-hue: #ffffff; color-scheme: light;
+}
