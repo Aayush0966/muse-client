@@ -1,7 +1,8 @@
 // Dictation the way the website does it: a short-lived token from muse.ai,
 // then microphone audio streamed to Meta's speech service, which sends the
 // words back as it hears them. The microphone is open only while this runs.
-use std::sync::mpsc::Receiver;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc::Receiver};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -23,6 +24,54 @@ const LONGEST: Duration = Duration::from_secs(300);
 
 fn failed(detail: impl std::fmt::Display) -> Error {
     Error::failed("dictation", detail)
+}
+
+/// What the microphone actually delivered, so a silent or dead device is
+/// reported instead of looking like the speech service heard nothing.
+#[derive(Default)]
+pub struct MicStats {
+    samples: AtomicU64,
+    /// Loudest sample seen, times 1000.
+    peak_milli: AtomicU32,
+    error: Mutex<Option<String>>,
+}
+
+impl MicStats {
+    fn saw(&self, peak: f32, count: usize) {
+        self.samples.fetch_add(count as u64, Ordering::Relaxed);
+        self.peak_milli.fetch_max((peak.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
+    }
+
+    fn failed(&self, error: String) {
+        crate::debug::error(&format!("Muse dictation: microphone stream failed: {error}"));
+        if let Ok(mut slot) = self.error.lock() {
+            *slot = Some(error);
+        }
+    }
+
+    /// Why nothing was heard, when the microphone is to blame.
+    pub fn verdict(&self) -> Option<String> {
+        if let Ok(slot) = self.error.lock() {
+            if let Some(error) = slot.as_ref() {
+                return Some(format!("the microphone stopped: {error}"));
+            }
+        }
+        if self.samples.load(Ordering::Relaxed) == 0 {
+            return Some("the microphone gave no sound at all — check the input device in system sound settings".into());
+        }
+        if self.peak_milli.load(Ordering::Relaxed) < 3 {
+            return Some("the microphone was silent — check it is not muted and the right input device is selected".into());
+        }
+        None
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "samples={} peak={:.3}",
+            self.samples.load(Ordering::Relaxed),
+            self.peak_milli.load(Ordering::Relaxed) as f32 / 1000.0
+        )
+    }
 }
 
 /// Finished sentences plus the one still being heard.
@@ -52,7 +101,13 @@ pub async fn transcribe(
     mut heard: impl FnMut(&str),
 ) -> Result<String> {
     let client = auth::client()?;
-    let token = auth::dictation_token(&client, cookies).await?;
+    let token = match auth::dictation_token(&client, cookies).await {
+        Ok(token) => token,
+        Err(_) => {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            auth::dictation_token(&client, cookies).await?
+        }
+    };
     let id = request_id();
     let open = client.websocket(format!("{SERVICE}?sessionId={id}")).header("Origin", "https://muse.ai").send();
     let mut socket = tokio::time::timeout(Duration::from_secs(20), open)
@@ -72,7 +127,7 @@ pub async fn transcribe(
     let mut ended = false;
     loop {
         // After the end of the audio the last words arrive quickly.
-        let patience = if ended { Duration::from_secs(6) } else { Duration::from_secs(30) };
+        let patience = if ended { Duration::from_secs(6) } else if accepted { Duration::from_secs(30) } else { Duration::from_secs(12) };
         tokio::select! {
             piece = audio.recv(), if accepted && !ended => {
                 let message = match piece {
@@ -91,13 +146,19 @@ pub async fn transcribe(
                     Ok(Some(Ok(_))) => continue,
                     Ok(Some(Err(_))) | Err(_) if ended => break,
                     Ok(Some(Err(e))) => return Err(failed(e)),
+                    Err(_) if !accepted => {
+                        return Err(failed("the speech service did not accept the session — try again"));
+                    }
                     Err(_) => return Err(failed("the speech service went quiet")),
                 };
                 let reply: Value = serde_json::from_str(reply.as_str()).map_err(failed)?;
                 if let Some(error) = reply.get("error").filter(|e| !e.is_null()) {
                     return Err(failed(error["message"].as_str().unwrap_or("the speech service reported an error")));
                 }
-                accepted |= reply["sessionId"] == json!(id);
+                if !accepted && reply["sessionId"] == json!(id) {
+                    accepted = true;
+                    crate::debug::event("dictation", "speech service accepted the session");
+                }
                 if let Some(next) = words.take(&reply) {
                     if next != text {
                         text = next;
@@ -149,13 +210,17 @@ impl Resample {
     }
 }
 
-fn listen<T>(device: &cpal::Device, config: cpal::StreamConfig, out: mpsc::UnboundedSender<Vec<u8>>) -> Result<cpal::Stream>
+fn listen<T>(device: &cpal::Device, config: cpal::StreamConfig, out: mpsc::UnboundedSender<Vec<u8>>, stats: Arc<MicStats>) -> Result<cpal::Stream>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
     let mut resample = Resample::new(config.channels, config.sample_rate);
     let mut floats = Vec::new();
+    // Quiet microphones (laptop mics behind noise cancellation) get a
+    // gentle, capped boost so the service can hear the words.
+    let mut gain = 1.0f32;
+    let error_stats = stats.clone();
     // About a tenth of a second per piece.
     let mut piece = Vec::new();
     device
@@ -164,12 +229,23 @@ where
             move |data: &[T], _| {
                 floats.clear();
                 floats.extend(data.iter().map(|s| f32::from_sample_(*s)));
+                let peak = floats.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                stats.saw(peak, floats.len());
+                if peak > 0.01 {
+                    let wanted = (0.45 / peak).clamp(1.0, 6.0);
+                    gain += (wanted - gain) * 0.2;
+                }
+                if gain > 1.01 {
+                    for sample in floats.iter_mut() {
+                        *sample = (*sample * gain).clamp(-1.0, 1.0);
+                    }
+                }
                 piece.extend(resample.push(&floats));
                 if piece.len() >= RATE as usize / 5 {
                     let _ = out.send(std::mem::take(&mut piece));
                 }
             },
-            |_| {},
+            move |error| error_stats.failed(error.to_string()),
             None,
         )
         .map_err(failed)
@@ -178,17 +254,27 @@ where
 /// Record the default microphone until `stop` fires or is dropped. Runs on its
 /// own thread: an audio stream may not move between threads. `ready` reports
 /// whether the microphone opened.
-pub fn record(out: mpsc::UnboundedSender<Vec<u8>>, stop: Receiver<()>, ready: tokio::sync::oneshot::Sender<Result<()>>) {
+pub fn record(out: mpsc::UnboundedSender<Vec<u8>>, stop: Receiver<()>, ready: tokio::sync::oneshot::Sender<Result<()>>, stats: Arc<MicStats>) {
     std::thread::spawn(move || {
         let open = || -> Result<cpal::Stream> {
             let device = cpal::default_host().default_input_device().ok_or_else(|| failed("no microphone was found"))?;
             let supported = device.default_input_config().map_err(failed)?;
             let config = supported.config();
+            crate::debug::event(
+                "dictation",
+                &format!(
+                    "microphone {:?} {:?} {}ch {}Hz",
+                    device.description().map(|d| d.name().to_string()).unwrap_or_default(),
+                    supported.sample_format(),
+                    config.channels,
+                    config.sample_rate
+                ),
+            );
             let stream = match supported.sample_format() {
-                SampleFormat::F32 => listen::<f32>(&device, config, out)?,
-                SampleFormat::I16 => listen::<i16>(&device, config, out)?,
-                SampleFormat::I32 => listen::<i32>(&device, config, out)?,
-                SampleFormat::U16 => listen::<u16>(&device, config, out)?,
+                SampleFormat::F32 => listen::<f32>(&device, config, out, stats.clone())?,
+                SampleFormat::I16 => listen::<i16>(&device, config, out, stats.clone())?,
+                SampleFormat::I32 => listen::<i32>(&device, config, out, stats.clone())?,
+                SampleFormat::U16 => listen::<u16>(&device, config, out, stats.clone())?,
                 other => return Err(failed(format!("the microphone records {other}, which is not supported"))),
             };
             stream.play().map_err(failed)?;
