@@ -2,7 +2,7 @@
 // and a partial override per conversation. Changing one redraws what is
 // already there; it never asks Muse to write anything again.
 
-export type Mode = "minimal" | "balanced" | "visual" | "interactive" | "detailed" | "plain";
+export type Mode = "auto" | "minimal" | "balanced" | "visual" | "interactive" | "detailed" | "plain";
 export type Prefs = {
   mode: Mode;
   /** CSS transitions: none, short, or the full set. */
@@ -32,6 +32,7 @@ export const DEFAULTS: Prefs = {
 };
 
 export const MODES: { id: Mode; label: string; about: string }[] = [
+  { id: "auto", label: "Auto", about: "Muse picks the style that fits each reply." },
   { id: "minimal", label: "Minimal", about: "The shortest useful answer. Everything is turned off." },
   { id: "balanced", label: "Balanced", about: "Concise text, with visuals where they help." },
   { id: "visual", label: "Visual", about: "Diagrams and charts first." },
@@ -101,6 +102,7 @@ if (typeof window !== "undefined") {
 export const prefsRevision = () => revision;
 
 const STYLE: Record<Mode, string> = {
+  auto: "Reply style: auto. Choose the style that fits this reply: an interactive calculator, controls or mini app when the user would change values or explore; a detailed explanation with a visual when teaching something complex; a chart or diagram when numbers or structure carry the point; otherwise concise plain text. Do not force a widget onto a simple answer.",
   minimal: "Reply style: minimal. The shortest useful answer. Use a muse-ui block only when it replaces words.",
   balanced: "Reply style: balanced. Concise text; add a muse-ui block where it clearly helps.",
   visual: "Reply style: visual. Prefer diagrams, charts and timelines over paragraphs.",
@@ -109,8 +111,10 @@ const STYLE: Record<Mode, string> = {
   plain: "Reply style: plain text only. Do not write muse-ui blocks or HTML widgets.",
 };
 
-/** The instruction that goes with a message, or null when this chat already
-    has the current one. It travels in a block the app hides from the chat. */
+/** The instruction that goes with a message. It rides on every message, so
+    the agent always knows the current style even after compaction, a new
+    session, or a switch made mid-chat; the first message after a change
+    says so explicitly. It travels in a block the app hides from the chat. */
 export function styleNote(account: string, session: string | null): string | null {
   const p = prefsFor(account, session);
   const extra = [
@@ -126,9 +130,9 @@ export function styleNote(account: string, session: string | null): string | nul
   } catch {
     // Treat as never told.
   }
-  // Balanced with no extras is what the app's instructions already say.
-  if (told === null && p.mode === "balanced" && !extra.length) return null;
-  return told === text ? null : `<muse-app-mode>\n${text}\n</muse-app-mode>`;
+  const changed = told !== null && told !== text;
+  const lead = changed ? `Reply style changed. The user just switched display style; use this from now on. ` : "";
+  return `<muse-app-mode>\n${lead}${text}\n</muse-app-mode>`;
 }
 
 /** The note went with a message that was sent. */

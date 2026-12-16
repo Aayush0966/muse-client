@@ -1,4 +1,4 @@
-// The "Display" menu in the chat: three reply styles, for this chat only.
+// The "Display" menu in the chat: reply styles, for this chat only.
 // Changing one redraws what is already there; it never asks Muse to write
 // anything again. Minimal turns everything off, Balanced leaves the feature
 // switches as they are, and Interactive turns everything on.
@@ -7,7 +7,7 @@ import { MODES, onPrefs, prefsFor, setPref, type Prefs } from "./prefs";
 type Where = { account: string; session: () => string | null };
 
 /** The only modes the menu offers. */
-const PANEL_MODES = MODES.filter((m) => m.id === "minimal" || m.id === "balanced" || m.id === "interactive");
+const PANEL_MODES = MODES.filter((m) => m.id === "auto" || m.id === "minimal" || m.id === "balanced" || m.id === "interactive");
 
 /** The feature switches Minimal turns off and Interactive turns on. */
 const FLAGS: ("autoCharts" | "learning" | "live" | "persist" | "html")[] = ["autoCharts", "learning", "live", "persist", "html"];
