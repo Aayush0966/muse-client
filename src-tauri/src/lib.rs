@@ -1000,6 +1000,13 @@ pub fn run() {
         .manage(update::Updater::default())
         .manage(gateway::service::Light::default())
         .manage(gateway::service::Mic::default())
+        .manage(genui::widget_serve::WidgetDocs::default())
+        // Widgets load from widget://, not srcdoc: a srcdoc document
+        // inherits the window's policy (no inline scripts) and stays
+        // blank. Served documents carry their own policy instead.
+        .register_uri_scheme_protocol("widget", |ctx, request| {
+            crate::genui::widget_serve::serve(ctx.app_handle(), request)
+        })
         .setup(|app| {
             // Persistent diagnostics first, so startup/login failures land
             // in the log even if everything after this misbehaves.
@@ -1142,6 +1149,7 @@ pub fn run() {
             genui::genui_open_chat,
             genui::genui_ref,
             genui::genui_action,
+            genui::widget_serve::widget_put,
             gateway::service::chat_file,
             gateway::service::chat_save,
             gateway::service::chat_open,

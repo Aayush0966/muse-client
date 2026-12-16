@@ -5,6 +5,7 @@
 // network access and everything but inline script and style; the only
 // message the page will listen to is a height. It can be closed, and it is
 // unloaded when it has been off screen for a while.
+import { invoke } from "@tauri-apps/api/core";
 import { button, h } from "./dom";
 
 const POLICY = [
@@ -112,24 +113,46 @@ export function htmlFrame(html: string, opts: { allowed: boolean; resized?: () =
     );
     wrap.append(bar, f);
     frame = f;
-    // Set the document after the frame is in the page: some engines will not
-    // load srcdoc set on a detached frame. If the frame never loads, set it
-    // once more; if it still stays silent, say so instead of a blank box.
-    // A frame that loaded but whose reporter stays silent (its own content
-    // policy blocking inline scripts) is left alone: its content is visible.
-    f.srcdoc = guarded(html);
+    // Load the document from the app's own widget scheme when it offers
+    // one. A document served from widget:// carries its own content
+    // policy, so the main window's policy — which forbids inline scripts —
+    // cannot silence it. A srcdoc document inherits that policy instead,
+    // which is why widgets stayed blank even after the frame itself was
+    // fixed in 0.2.7: the frame loaded, but none of its scripts ever ran.
+    // Without the scheme (an older build), fall back to srcdoc as before.
+    let served = false;
+    const loadDoc = () => {
+      void invoke("widget_put", { html: guarded(html) })
+        .then((url) => {
+          if (closed || frame !== f) return;
+          served = true;
+          f.src = url as string;
+        })
+        .catch(() => {
+          if (closed || frame !== f) return;
+          served = false;
+          f.srcdoc = guarded(html);
+        });
+    };
+    loadDoc();
     let tries = 0;
     const watch = () => {
       if (closed || frame !== f) return;
+      // The frame is alive when its reporter answered or it reported a
+      // height: its scripts ran. A frame that loaded but stayed silent
+      // never started — except on the srcdoc fallback, where a widget with
+      // its own strict policy can still show static content, so a loaded
+      // fallback frame is left alone.
       if (f.contentWindow && readyFrames.has(f.contentWindow)) return;
-      if (loaded) return;
+      if (f.style.height !== "") return;
+      if (loaded && !served) return;
       if (tries === 0) {
         tries = 1;
-        f.srcdoc = guarded(html);
+        loadDoc();
         watchTimer = setTimeout(watch, 2500);
       } else {
         stop();
-        note("Visualisation failed to load.", ["Try again", start]);
+        note("Visualisation didn't start — its scripts didn't run.", ["Try again", start]);
       }
     };
     watchTimer = setTimeout(watch, 2500);
@@ -148,6 +171,7 @@ export function htmlFrame(html: string, opts: { allowed: boolean; resized?: () =
   };
 
   if (html.length > MOST_HTML) note("This visualisation is too large to run here.");
+  else if (!html.trim()) note("This visualisation arrived empty.");
   else if (!opts.allowed) note("Custom visualisations are turned off.", ["Run this one", start]);
   else start();
   return wrap;

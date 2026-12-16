@@ -1,5 +1,5 @@
 // The widget's own controls: a small ⋯ menu that appears on hover or focus,
-// holding only what applies (reset, refresh, copy, fullscreen, pin, explain,
+// holding only what applies (reset, refresh, copy, fullscreen, explain,
 // inspect, ask Muse). Nothing here is shown on a widget that has no use for it.
 import { button, copyText, h, save } from "./dom";
 import type { Widget } from "./widget";
@@ -65,7 +65,6 @@ export function bar(w: Widget): HTMLElement {
     if (w.store.snapshot() && Object.keys(w.store.snapshot()).length) item("Reset", () => w.reset());
     item("Inspect data", () => inspect(w));
     if (w.doc.explain) item("Show explanation", () => explain(w));
-    if (w.host.pin && w.host.mode === "chat") item("Pin to workspace", () => pin(w));
     if (w.host.send) item("Ask Muse about this", () => ask(w));
   };
   more.addEventListener("click", (event) => {
@@ -142,11 +141,6 @@ function explain(w: Widget) {
   row.append(button("Close", "", () => w.closePanel()));
   panel.append(row);
   w.openPanel();
-}
-
-async function pin(w: Widget) {
-  const ok = await w.host.pin?.({ title: w.doc.title ?? "Widget", source: w.meta.source, state: w.store.snapshot(), index: w.meta.index });
-  w.host.notice?.(ok ? "Pinned to the workspace." : "Could not pin it.");
 }
 
 /** Asking Muse about a widget sends nothing until the user has read it. */

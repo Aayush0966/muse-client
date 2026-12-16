@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import "@fontsource-variable/figtree";
 import "@fontsource-variable/newsreader";
@@ -32,10 +32,6 @@ import { SkillsView } from "./views/SkillsView";
 import { UsageView } from "./views/UsageView";
 import { DebugView } from "./views/DebugView";
 import { ActivityView } from "./views/ActivityView";
-
-// The generated-interface engine is large; it loads when one of its screens opens.
-const WorkspaceView = lazy(() => import("./genui/workspace/WorkspaceView").then((m) => ({ default: m.WorkspaceView })));
-const PlaygroundView = lazy(() => import("./genui/playground/PlaygroundView").then((m) => ({ default: m.PlaygroundView })));
 
 type ShellState = { accounts: Account[]; activeId: string };
 
@@ -276,7 +272,7 @@ export default function App() {
       hint: "Action",
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
-    ...(["skills", "shared", "activity", "workspace", "playground", "usage", "settings", "debug"] as View[]).map((v) => ({
+    ...(["skills", "shared", "activity", "usage", "settings", "debug"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
@@ -321,10 +317,6 @@ export default function App() {
         {view === "usage" && <UsageView accounts={accounts} museNameOf={museNameOf} />}
         {view === "debug" && <DebugView />}
         {view === "activity" && <ActivityView labels={Object.fromEntries(accounts.map((a) => [a.id, a.label]))} />}
-        <Suspense fallback={null}>
-          {view === "workspace" && <WorkspaceView accounts={accounts} activeId={activeId} openUrl={openUrl} onOpenChat={(id) => show(id, id)} />}
-          {view === "playground" && <PlaygroundView />}
-        </Suspense>
         {view === "settings" && (
           <SettingsView
             accounts={accounts}
