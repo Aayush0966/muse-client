@@ -31,17 +31,44 @@ const IDLE_MS = 45_000;
     listens for both; a frame that never reports never loaded. */
 const REPORTER = `<script>(function(){function report(){try{var h=document.documentElement?document.documentElement.scrollHeight:0;if(h>0)parent.postMessage({height:h},"*")}catch(e){}}function ready(){try{parent.postMessage({ready:true},"*")}catch(e){}}ready();window.addEventListener("load",function(){ready();report()});if(typeof ResizeObserver!=="undefined"&&document.documentElement){try{new ResizeObserver(report).observe(document.documentElement)}catch(e){}}})();</script>`;
 
+/** Runs inside the frame before any widget script: the state bridge standard
+    Muse widgets expect. Without it, a widget calling
+    window.hatchWidget.getState() throws and its JS-rendered body never
+    appears — static header, blank frame. In-memory only: the sandbox has no
+    same-origin access, so storage would throw. */
+const BRIDGE = `<script>(function(){if(window.hatchWidget)return;var state;var seeded=false;function copy(v){try{return JSON.parse(JSON.stringify(v))}catch(e){return v}}window.hatchWidget={getState:function(defaults){if(!seeded){state=copy(defaults);seeded=true}return state},setState:function(next){state=next;seeded=true;try{window.dispatchEvent(new CustomEvent("hatch-widget-state",{detail:{state:next}}))}catch(e){}}}})();</script>`;
+
 /** The document with its policy first, so no script of Muse's can run before it.
     A base style follows: no body margin and a transparent background, so the
     widget fills its frame edge to edge and the theme-matched frame colour
     shows through wherever the widget paints nothing — never a light halo
-    around a dark card. The widget's own styles still win where it sets them. */
+    around a dark card. The widget's own styles still win where it sets them.
+    Standard widgets also read --hatch-widget-* variables and
+    html[data-theme]; both are mapped from the active app theme so themed
+    widgets follow it instead of falling back to light defaults. */
 export function guarded(html: string): string {
   const meta = `<meta http-equiv="Content-Security-Policy" content="${POLICY}">`;
-  const light = document.documentElement.dataset.theme === "paper" || document.documentElement.dataset.theme === "ivory";
-  const base = `<style>html,body{margin:0;padding:0;background:transparent;color-scheme:${light ? "light" : "dark"}}</style>`;
+  const theme = document.documentElement.dataset.theme;
+  const light = theme === "paper" || theme === "ivory";
+  const cs = getComputedStyle(document.documentElement);
+  const token = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+  const vars = [
+    `--hatch-widget-bg:${token("--canvas", light ? "#f6f6f4" : "#0e0f14")}`,
+    `--hatch-widget-surface:${token("--raised", light ? "#efefec" : "#1c1e27")}`,
+    `--hatch-widget-surface-muted:${token("--panel", light ? "#ffffff" : "#14151c")}`,
+    `--hatch-widget-text:${token("--text", light ? "#1a1a18" : "#eeedf3")}`,
+    `--hatch-widget-muted:${token("--soft", light ? "#4c4c48" : "#b7b7c8")}`,
+    `--hatch-widget-border:${token("--edge", light ? "rgba(20,20,20,0.20)" : "rgba(255,255,255,0.14)")}`,
+    `--hatch-widget-accent:${token("--focus", light ? "#14532d" : "#c3ceff")}`,
+    `--hatch-widget-on-accent:${token("--ink-on-hue", light ? "#ffffff" : "#111218")}`,
+    `--hatch-widget-focus:${token("--focus", light ? "#14532d" : "#c3ceff")}`,
+    `--hatch-widget-shadow:${token("--lift", "0 18px 48px -12px rgba(0,0,0,0.65)")}`,
+  ].join(";");
+  const base = `<style>:root{${vars}}html,body{margin:0;padding:0;background:transparent;color-scheme:${light ? "light" : "dark"}}</style><script>document.documentElement.setAttribute("data-theme","${light ? "light" : "dark"}")</script>`;
   const doctype = /^\s*<!doctype[^>]*>/i.exec(html.slice(0, 200));
-  return doctype ? `${doctype[0]}${meta}${base}${REPORTER}${html.slice(doctype[0].length)}` : `<!doctype html>${meta}${base}${REPORTER}${html}`;
+  return doctype
+    ? `${doctype[0]}${meta}${base}${BRIDGE}${REPORTER}${html.slice(doctype[0].length)}`
+    : `<!doctype html>${meta}${base}${BRIDGE}${REPORTER}${html}`;
 }
 
 const frames = new Map<Window, HTMLIFrameElement>();
