@@ -13,7 +13,6 @@ pub mod proto;
 pub mod routes;
 pub mod service;
 pub(crate) mod signin;
-pub(crate) mod tally;
 mod usage;
 
 #[cfg(test)]

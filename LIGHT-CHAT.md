@@ -26,27 +26,34 @@ Settings has the same choices, and **Sign out**.
   dropping them on the chat: up to 10 at once, 50 MB each. Large pictures are
   scaled down. Big files are first copied to `workspace/user/files/` on Muse's
   computer.
-- **Files** Muse makes have **View** and **Save**. PDFs, pictures, audio, video,
-  text, code, Markdown, CSV and HTML (with scripts off) open inside the chat.
+- **Files** Muse makes show a small preview in the reply (the first page of a
+  PDF, the start of a document, the first rows of a table). Click the card to
+  open it in the side panel; **Save** keeps a copy. PDFs, pictures, audio,
+  video, text, code, Markdown, CSV and HTML (with scripts off) open there.
   Office documents open in your computer's program for them. Anything else can
   only be saved.
 - **What Muse is doing** shows above the message box, with **Stop**. The tools
   it runs are listed between its messages. muse.ai keeps no record of them, so
   you only see the ones that happened while the app was running.
-- **Skills and tools:** type `/` or `@` to ask for one. Without that, Muse picks
-  them itself. A skill you mention is copied to Muse first if it is not there.
-- **Chats:** start, rename, delete and search them; search is Ctrl+F. Pointing
-  at a reply offers **Send to** your other Muse, which only fills its message
-  box.
+- **Skills:** type `/` or `@` to ask for one. Without that, Muse picks them
+  itself. A skill you mention is copied to Muse first if it is not there.
+- **Chats:** start, rename, delete and search them; search is Ctrl+F.
+- **Code blocks** are highlighted (the language is guessed when Muse names
+  none) and have **Run**. HTML, SVG and browser JavaScript play in a sandboxed
+  frame under the block. Python, shell, Node, Ruby, Perl, Lua and PHP run on
+  this computer inside bubblewrap: no network, no home folder or files, a
+  fresh `/tmp`, 20 seconds and 64 KB of output at most
+  (`src-tauri/src/run.rs`). It needs `bwrap` installed.
+- **Interactive widgets:** a ` ```widget ` block, or Muse's own HTML reply, is
+  drawn in a sandboxed frame (`src/chat/sandbox.ts`). What a widget saves with
+  `window.hatchWidget.setState` is kept per chat on this computer
+  (`genui.db` in the account folder) and given back when it is drawn again,
+  so checklist ticks survive a reload or a new message. List widgets show as
+  a list.
 - **Dictation:** the microphone button writes what you say into the box. As on
   the website, the audio goes to Meta's speech service. It stops after five
   minutes, or when the chat leaves the screen. Escape cancels it.
 - **Avatar:** your Muse's picture, where the website has one.
-- **Usage meter:** the pill beside the mode buttons shows what the chat has
-  sent and received, the last message, and the next message (the loaded
-  history plus any intro or footer due). Muse reports no token counts, so
-  these are estimates (characters ÷ 4, marked "est."). It is kept per chat in
-  `app.json` and has a Reset.
 
 Other screens: **Skills** (one list; each Muse's picture shows whether it has the
 skill) and **Usage** (plan, how much is used, and when the limit resets).
@@ -65,8 +72,12 @@ To do something here, Muse writes a ` ```muse-app ` block holding JSON. The app
 runs it, shows it as a step, and sends the result back as a message. Limits:
 
 - Only that Muse's own page tabs. Never a chat, and never the other account.
-- Tools that run programs follow the same permissions as the
-  [bridge](BRIDGE.md#permissions-and-approvals); a question appears in the chat.
+- Tools that run programs ask first; a question appears in the chat.
+- **Asking the other Muse:** `ask_muse` sends one question to the user's other
+  Muse, in a side chat there called "Asked by <name>", and gives the asking
+  Muse the answer (it waits up to 100 seconds; `check` reads a later answer).
+  A Muse that is answering cannot ask back, so two Muses never wait on each
+  other.
 - Only replies in the open chat, less than 15 minutes old, each one once. At
   most 25 rounds without a message from you.
 - Pausing Muse or taking over a tab blocks it, and **Stop** ends it.
@@ -125,7 +136,7 @@ app's cache folder, under `opened/`.
 ## When something breaks
 
 **Debug** in the sidebar shows the app version, OS, accounts (names only),
-the bridge, every tab, each chat's mode and usage, and the last 50 errors and
+every tab, each chat's mode, and the last 50 errors and
 actions. **Copy diagnostics** copies the same text. Tokens, passwords,
 cookies, auth headers and URL query strings are removed first
 (`src-tauri/src/debug.rs`, tested in `secrets_never_survive_redaction`).

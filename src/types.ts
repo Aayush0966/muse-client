@@ -1,5 +1,4 @@
 export type Account = { id: string; label: string };
-export type AttachedFile = { path: string; name: string };
 export type MuseActivity = { account_id: string; name: string | null; action: string | null };
 // Mirrors TabStatus in src-tauri/src/tabs.rs.
 export type TabStatus = {
@@ -23,8 +22,6 @@ export type TabStatus = {
   asleep: boolean;
   /** The chat changed while you weren't looking. */
   unread: boolean;
-  /** The agent (account id) that claimed this tab. */
-  claimed_by: string | null;
   /** A chat tab's account has a login. */
   signed_in: boolean;
   /** Changes with the Muse's picture (chat tabs). */
@@ -39,8 +36,6 @@ export type LightStatus = {
   sources: { id: string; label: string }[];
 };
 
-// What the shell reads from get_agent_config in src-tauri/src/agents.rs.
-export type AgentConfig = { inbox: Record<string, number> };
 export type Skill = {
   name: string;
   title: string;
@@ -52,8 +47,6 @@ export type Skill = {
   /** More files than the main one (a folder skill). */
   files: string[];
 };
-export type Note = { value: string; by: string | null; at: number };
-export type Handoff = { id: number; from: string | null; to: string; message: string; at: number };
 // Mirrors src-tauri/src/approvals.rs.
 export type Approval = {
   id: number;
@@ -72,7 +65,6 @@ export type Settings = {
   notify_finished: boolean;
   keep_running: boolean;
   app_tools: boolean;
-  ssh_access: boolean;
   allowed_folders: string[];
   desktop_access: boolean;
   shell_access: boolean;
@@ -89,7 +81,7 @@ export type RelayView = {
   enroll: string;
   status: { state: "off" | "connecting" | "connected" | "disconnected"; since: number; error: string | null; calls: number };
 };
-export type View = "skills" | "shared" | "usage" | "settings" | "debug";
+export type View = "skills" | "usage" | "settings" | "debug";
 // Mirrors State in src-tauri/src/update.rs.
 export type UpdateState = {
   phase: "idle" | "checking" | "confirm" | "downloading" | "installed" | "current" | "blocked" | "failed";

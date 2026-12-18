@@ -8,17 +8,17 @@ import "@fontsource-variable/newsreader";
 import "@fontsource-variable/newsreader/wght-italic.css";
 import { hueFor, STORAGE_ACCOUNTS } from "../storage";
 import type { Account, Approval as LocalQuestion } from "../types";
-import { htmlFrame, mountBlock, noteSent, onPrefs, prefsFor, prefsRevision, release, styleNote, sweep, type Host } from "../genui";
-import { mountPrefsPanel } from "../genui/preferences/panel";
 import { initTheme } from "../theme";
 import { createAttachments, size, type Attachment } from "./attach";
 import { createChats, type ChatTab } from "./chats";
-import { copyButton, el, linksIn, markdown } from "./markdown";
+import { copyButton, el, linksIn, markdown, setRunner } from "./markdown";
 import { createMentions, type Mention } from "./mention";
 import { createPicker } from "./picker";
 import { drawActivity, startClock, tasks } from "./activity";
+import { canRun, run } from "./run";
+import { htmlFrame, type Keep } from "./sandbox";
 import { stepsView, type Step } from "./steps";
-import { extension, how, view as viewFile, type MuseFile } from "./viewer";
+import { extension, how, preview, view as viewFile, type MuseFile } from "./viewer";
 import "./chat.css";
 
 initTheme();
@@ -49,18 +49,6 @@ type Source = { id: string; label: string };
 type Decision = { kind: string; label: string; scope: string | null };
 type Approval = { id: string; title: string; summary: string; details: [string, string][]; options: Decision[] };
 type ApprovalMode = "ask" | "routine" | "all";
-/** Mirrors Turn and Shown in src-tauri/src/gateway/tally.rs. Characters only. */
-type Turn = { input_chars: number; output_chars: number; tool_result_chars: number; tool_rounds: number; overhead_chars: number };
-type ChatUsage = {
-  total: Turn;
-  last: Turn;
-  messages: number;
-  since_ms: number;
-  context_chars: number;
-  loaded: number;
-  next_overhead_chars: number;
-  estimated: boolean;
-};
 type View = {
   session: string | null;
   messages: Message[];
@@ -76,9 +64,6 @@ type View = {
   status?: { text: string; emoji: string | null } | null;
   activity?: Step[];
   local?: LocalQuestion[];
-  usage?: ChatUsage | null;
-  /** SSH access is on and this chat is in Work mode. */
-  ssh?: boolean;
   /** Every chat open in this account, for the tab strip. */
   tabs?: ChatTab[];
   /** This chat is temporary: nothing kept, deleted when closed. */
@@ -100,14 +85,9 @@ let changingApproval: Promise<void> | null = null;
 const { label } = (window as unknown as { __TAURI_INTERNALS__: { metadata: { currentWebview: { label: string } } } })
   .__TAURI_INTERNALS__.metadata.currentWebview;
 
-/** This account's id: the genui engine keeps its caches and saved state apart by it. */
-const accountId = label.replace(/^muse-/, "");
-
 let view: View | null = null;
 /** The name the user gave this account. */
 let account = "";
-/** The user's other accounts, to pass a reply on to. */
-let others: Account[] = [];
 const museName = () => view?.name || account || "Muse";
 
 /** Take this account's colour and name from the interface's account list. */
@@ -120,7 +100,6 @@ function identify() {
   }
   const id = label.replace(/^muse-/, "");
   const mine = accounts.find((a) => a.id === id);
-  others = accounts.filter((a) => a.id !== id);
   if (mine) {
     account = mine.label;
     document.documentElement.style.setProperty("--hue", hueFor(accounts, id));
@@ -197,19 +176,6 @@ function notice(text: string) {
   $("problem").classList.add("info");
 }
 
-/** /ssh, /ssh on, /ssh off: handled here, never sent to Muse. */
-const SSH_COMMAND = /^\/ssh(?:\s+(on|off))?$/i;
-function sshCommand(text: string): boolean {
-  const found = SSH_COMMAND.exec(text.trim());
-  if (!found) return false;
-  const on = found[1] ? found[1].toLowerCase() === "on" : null;
-  box.value = "";
-  // Saves the empty draft, resizes, and closes the skill menu "/" opened.
-  box.dispatchEvent(new Event("input"));
-  invoke<string>("chat_ssh", { on }).then(notice, problem);
-  return true;
-}
-
 const open = (url: string) => {
   if (!url.startsWith("sandbox://")) return void invoke("chat_open", { url }).catch(problem);
   const name = decodeURIComponent(url.split(/[?#]/)[0].split("/").pop() || "file");
@@ -239,15 +205,12 @@ async function send(
       await changingApproval;
       if (view?.session !== session) throw new Error("The active chat changed before the message was sent.");
     }
-    // How the user wants replies to look rides along, hidden from the chat.
-    const note = styleNote(accountId, session);
     await invoke("send_message", {
-      message: note ? `${text}\n\n${note}` : text,
+      message: text,
       inReplyTo,
       files: attached.map(({ name, mime, data }) => ({ name, mime, data })),
       mentions,
     });
-    if (note) noteSent(accountId, session);
     return true;
   } catch (e) {
     pending = pending.filter((p) => p !== entry);
@@ -257,31 +220,47 @@ async function send(
   }
 }
 
-/** What a generated interface in one message may reach: the chat, nothing else. */
-function uiHost(message: Message): Host {
-  const session = view?.session ?? null;
-  const id = message.id || String(message.seq);
+/** Saved widget state, per chat: widget -> state. Read once per chat. */
+const widgetStates = new Map<string, Promise<Record<string, unknown>>>();
+const stateTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const safeName = (text: string) => text.replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 120) || "_";
+
+/** Where the widget `slot` of `message` keeps its state (window.hatchWidget). */
+function keepFor(message: Message, slot: string): Keep {
+  const scope = safeName(view?.session ?? "main").slice(0, 80);
+  const widget = `${safeName(message.id || String(message.seq))}#${slot}`;
+  const all = () => {
+    let saved = widgetStates.get(scope);
+    if (!saved) {
+      saved = invoke<Record<string, { data: { v?: unknown } }>>("widget_state_load", { scope }).then(
+        (rows) => Object.fromEntries(Object.entries(rows ?? {}).map(([key, row]) => [key, row.data?.v ?? null])),
+        () => ({}),
+      );
+      widgetStates.set(scope, saved);
+    }
+    return saved;
+  };
   return {
-    account: accountId,
-    session,
-    message: id,
-    mode: "chat",
-    open,
-    loadFile: (path) => load(path),
-    viewFile: (path) => open(path),
-    send: (text, replyTo) => send(text, replyTo ?? (message.id || null)),
-    resized: () => {
-      if (stuck) scroller.scrollTop = scroller.scrollHeight;
+    load: () => all().then((states) => states[widget] ?? null),
+    save: (state) => {
+      void all().then((states) => (states[widget] = state));
+      const key = `${scope}|${widget}`;
+      clearTimeout(stateTimers.get(key));
+      stateTimers.set(
+        key,
+        setTimeout(() => {
+          stateTimers.delete(key);
+          invoke("widget_state_save", { scope, widget, data: JSON.stringify({ v: state }) }).catch(problem);
+        }, 500),
+      );
     },
-    notice,
-    canAct: true,
-    pin: (info) =>
-      invoke<boolean>("genui_pin", { session, message: id, index: info.index, title: info.title, source: info.source, state: info.state }).then(
-        () => true,
-        (e) => (problem(e), false),
-      ),
   };
 }
+
+const keepScrolled = () => {
+  if (stuck) scroller.scrollTop = scroller.scrollHeight;
+};
+setRunner({ can: canRun, run: (code, language) => run(code, language, keepScrolled) });
 
 /** A file's bytes as an object URL, fetched once. */
 function load(path: string): Promise<string> {
@@ -359,16 +338,10 @@ function fileView(file: MuseFile): HTMLElement {
   const label = el("span", "name", file.name);
   caption.append(label, el("span", "faint", size(file.bytes)));
   if (how(file) !== null) {
-    const look = el("button", "look", "View");
-    look.type = "button";
-    look.setAttribute("aria-label", `View ${file.name}`);
-    look.addEventListener("click", (event) => {
-      if (event.isTrusted) void viewFile(file, problem);
-    });
-    caption.append(look);
-    // The whole card opens the file, same as View. Buttons and media keep
-    // their own actions, so a click from inside one does not open it.
+    // The whole card opens the file in the side panel. Buttons and media
+    // keep their own actions, so a click from inside one does not open it.
     wrap.classList.add("openable");
+    wrap.title = how(file) === "outside" ? `Open ${file.name} in its program` : `Open ${file.name} beside the chat`;
     wrap.addEventListener("click", (event) => {
       if (!event.isTrusted || (event.target as HTMLElement).closest("button, audio, video")) return;
       void viewFile(file, problem);
@@ -419,6 +392,8 @@ function fileView(file: MuseFile): HTMLElement {
     });
     wrap.append(play);
   }
+  const look = preview(file);
+  if (look) wrap.append(look);
   wrap.append(caption);
   return wrap;
 }
@@ -476,10 +451,14 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   if (message.text) {
     const body = el("div", "body");
     if (message.role === "assistant") {
-      // Only a finished-or-streaming assistant message may carry muse-ui blocks;
-      // a user's message, a quote and a tool result never reach this branch.
-      const host = uiHost(message);
-      body.append(markdown(message.text, open, (index, source, complete) => mountBlock(host, index, source, complete)));
+      // Only an assistant message may carry widget blocks; a user's message,
+      // a quote and a tool result never reach this branch. A block still
+      // being written shows as code until it is complete.
+      body.append(
+        markdown(message.text, open, (index, source, complete) =>
+          complete ? htmlFrame(source, { keep: keepFor(message, String(index)), resized: keepScrolled }) : null,
+        ),
+      );
     }
     else body.textContent = message.text;
     links = linksIn(body);
@@ -490,9 +469,7 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   if (message.html !== null) {
     // Interactive HTML: scripts run in a sandbox with no access to the
     // app, the chat, or the user's files. The widget reports its height.
-    node.append(htmlFrame(message.html, { allowed: prefsFor(accountId, view?.session ?? null).html, resized: () => {
-      if (stuck) scroller.scrollTop = scroller.scrollHeight;
-    } }));
+    node.append(htmlFrame(message.html, { keep: keepFor(message, "html"), resized: keepScrolled }));
   }
   if (message.voices.length) {
     const row = el("div", "choices");
@@ -547,19 +524,6 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
       box.focus();
     });
     meta.append(reply);
-  }
-  if (message.role === "assistant" && message.text) {
-    for (const other of others) {
-      const pass = el("button", "", `Send to ${other.label}`);
-      pass.type = "button";
-      pass.title = `Put this in ${other.label}'s message box`;
-      pass.addEventListener("click", (event) => {
-        if (!event.isTrusted) return;
-        const quoted = `From my other Muse, ${museName()}:\n\n${message.text.slice(0, 8000)}\n\n`;
-        invoke("chat_forward", { to: other.id, message: quoted }).catch(problem);
-      });
-      meta.append(pass);
-    }
   }
   node.append(meta);
   return node;
@@ -655,7 +619,7 @@ function drawLog(messages: Message[], steps: Step[], more: boolean) {
     if (message.at_ms) stepsBefore(message.at_ms - 1);
     date(message.at_ms);
     const answer = answers.get(message.seq) ?? (pending[0]?.text || null);
-    const key = JSON.stringify([message, answer, prefsRevision()]);
+    const key = JSON.stringify([message, answer]);
     let entry = drawn.get(message.seq);
     if (entry?.key !== key) {
       const node = message.tool_result === null ? draw(message, answer, byId) : resultView(message.tool_result);
@@ -676,8 +640,6 @@ function drawLog(messages: Message[], steps: Step[], more: boolean) {
   place(nodes);
   const present = new Set(shown.map((m) => m.seq));
   for (const seq of drawn.keys()) if (!present.has(seq)) drawn.delete(seq);
-  // Widgets of messages no longer in the list stop their timers and polling.
-  sweep(accountId, view?.session ?? null, new Set(shown.map((m) => m.id || String(m.seq))));
   for (const id of stepNodes.keys()) if (!groups.has(id)) stepNodes.delete(id);
 }
 
@@ -976,59 +938,11 @@ for (const option of modeMenu.querySelectorAll<HTMLButtonElement>("[data-mode]")
   });
 }
 
-// How replies look. A change redraws what is shown; Muse is not asked again.
-const displayPicker = createPicker($("display"), $<HTMLButtonElement>("display-button"), $("display-menu"));
-mountPrefsPanel($("display-menu"), { account: accountId, session: () => view?.session ?? null });
-onPrefs(() => {
-  drawn.clear();
-  if (view) render();
-});
-void displayPicker;
-
-/** No real token counts exist: chars / 4, always shown with "est.". */
-const tokens = (chars: number) => Math.ceil(chars / 4);
-const count = (n: number) => (n < 1000 ? String(n) : `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`);
-const usagePicker = createPicker($("usage"), $<HTMLButtonElement>("usage-button"), $("usage-menu"));
-function drawUsage(usage: ChatUsage | null | undefined) {
-  $("usage").hidden = !usage;
-  if (!usage) return;
-  const est = usage.estimated ? " est." : "";
-  const spent = (t: Turn) => tokens(t.input_chars + t.output_chars);
-  const next = tokens(usage.context_chars + usage.next_overhead_chars);
-  $("usage-label").textContent = `${count(spent(usage.total))} tok · last ${count(spent(usage.last))} · next ~${count(next)}${est}`;
-  const rows: [string, string][] = [];
-  const turn = (title: string, t: Turn) => {
-    rows.push([title, ""]);
-    rows.push(["Sent (tokens" + est + ")", `${count(tokens(t.input_chars))} · ${count(t.input_chars)} chars`]);
-    rows.push(["Received (tokens" + est + ")", `${count(tokens(t.output_chars))} · ${count(t.output_chars)} chars`]);
-    rows.push(["Tool results", `${count(t.tool_result_chars)} chars`]);
-    rows.push(["Tool rounds", String(t.tool_rounds)]);
-    rows.push(["Intro and footer", `${count(t.overhead_chars)} chars`]);
-  };
-  turn(`This chat (${usage.messages} sent${usage.since_ms ? `, since ${new Date(usage.since_ms).toLocaleString()}` : ""})`, usage.total);
-  turn("Last message", usage.last);
-  rows.push(["Next message", ""]);
-  rows.push([`Context (${usage.loaded} loaded messages)`, `${count(usage.context_chars)} chars`]);
-  rows.push(["Intro and footer due", `${count(usage.next_overhead_chars)} chars`]);
-  rows.push([`Next message (tokens${est})`, `~${count(next)}`]);
-  $("usage-list").replaceChildren(
-    ...rows.flatMap(([title, value]) =>
-      value ? [el("dt", "", title), el("dd", "", value)] : [el("dt", "head", title)],
-    ),
-  );
-}
-$("usage-reset").addEventListener("click", (event) => {
-  if (!event.isTrusted || !view) return;
-  usagePicker.setOpen(false);
-  invoke("chat_usage_reset", { session: view.session }).catch(problem);
-});
-
 function show(next: View) {
   const switched = view !== null && view.session !== next.session;
   const opened = view === null || switched;
   if (switched) {
     pending = [];
-    release(accountId, view?.session ?? null);
     drawn.clear();
     stepNodes.clear();
     for (const url of files.values()) url.then(URL.revokeObjectURL, () => {});
@@ -1039,9 +953,7 @@ function show(next: View) {
   if (opened || view?.approval_mode !== next.approval_mode) setModeUI(next.approval_mode);
   if (opened || view?.work_mode !== next.work_mode) setWorkUI(next.work_mode);
   setModeDisabled(changingApproval !== null || next.connection !== "online");
-  drawUsage(next.usage);
   chats.drawTabs(next.tabs ?? []);
-  $("ssh").hidden = !next.ssh;
   view = next;
   if (opened) {
     box.value = localStorage.getItem(draftKey(next.session)) ?? "";
@@ -1147,7 +1059,6 @@ composer.addEventListener("submit", (event) => {
     dictating = null;
     micState();
   }
-  if (sshCommand(box.value)) return;
   const text = box.value.trim();
   if (!attachments.ready || (!text && !attachments.count && !mentions.count)) return;
   const target = replyTo?.id ?? null;
@@ -1177,11 +1088,6 @@ box.addEventListener("input", () => {
   grow();
 });
 box.addEventListener("keydown", (event) => {
-  // Before the skill menu, which "/ssh" would otherwise open and pick from.
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && sshCommand(box.value)) {
-    event.preventDefault();
-    return;
-  }
   if (mentions.key(event)) return keepDraft();
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
@@ -1308,7 +1214,6 @@ void listen<string | null>(
     if (event.payload) return signInStatus(event.payload, true);
     signInStatus("");
     view = null;
-    release(accountId);
     drawn.clear();
     stepNodes.clear();
     void join().then(chats.load).catch(problem);

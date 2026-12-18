@@ -12,23 +12,21 @@
 // (<dir>/cookies). So two accounts never share cookies, local storage, or
 // cache — each is a fully separate Muse login.
 //
-// PHASE 2: split view (two accounts side by side) via `set_visible_accounts`,
-// and per-account skill preferences injected into the account's webview
+// PHASE 2: per-account skill preferences injected into the account's webview
 // session storage (`set_account_skills`).
 // PHASE 3: browser control (navigate/reload/back/forward on a webview) and
 // computer control (run a command, read/write files, desktop notification)
 // via Tauri commands. No SSH — the app runs on the laptop and talks to the
 // OS directly. There is no MCP server; the Tauri commands are the surface,
 // and an MCP server is a possible future step.
-// BRIDGE: bridge.rs serves those same commands as JSON on 127.0.0.1:8899
-// for an agent reaching the laptop over SSH (see BRIDGE.md).
+// BROWSER TOOLS: browser.rs runs what Muse asks for in its own page tabs.
 // PAGE TABS (pages.rs): websites open in extra webviews nested under their
 // account (same profile), beside the chat rather than replacing it.
 // PHASE 4: system tray (Show / Quit). Keyboard shortcuts, the update check,
 // and file attach live in the React shell.
 //
 // MEMORY: an account's webview is only created the first time it is shown
-// (or the bridge acts in it), and idle page tabs sleep (pages.rs), so a
+// (or Muse acts in it), and idle page tabs sleep (pages.rs), so a
 // second account costs nothing until it's used.
 //
 // Checked with `cargo check` on Linux. Locking note: no function below ever
@@ -38,24 +36,21 @@
 
 mod agents;
 mod approvals;
-mod bridge;
+mod browser;
 mod computer;
 mod desktop;
 mod debug;
 mod gateway;
-mod genui;
+mod widgets;
 mod library;
 mod notify;
 mod pages;
 mod relay;
+mod run;
 mod shell;
 mod tabs;
 mod tray;
 mod update;
-#[cfg(target_os = "linux")]
-mod gadget;
-#[cfg(target_os = "linux")]
-mod tab_session;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -90,7 +85,6 @@ struct AccountMeta {
 const COMMAND_TIMEOUT_SECS: u64 = 60;
 /// Output beyond this is cut, so one noisy command can't eat memory.
 const MAX_COMMAND_OUTPUT: usize = 1024 * 1024;
-const MAX_READ_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Default)]
 struct AppState {
@@ -105,8 +99,7 @@ struct AppState {
     syncing_accounts: tauri::async_runtime::Mutex<()>,
     /// Currently visible account id (the "active" one).
     active_id: Mutex<Option<String>>,
-    /// Currently visible account ids, in layout order.
-    /// 1 entry = single view, 2 entries = split view.
+    /// The account on screen (at most one entry; split view was removed).
     visible_ids: Mutex<Vec<String>>,
     /// Page tabs (pages.rs), in the order they were opened.
     pages: Mutex<Vec<pages::Page>>,
@@ -207,25 +200,10 @@ fn track_content_size(window: &Window) {
     container.connect_size_allocate(move |_, allocation| save_size(allocation));
 }
 
-/// In split view on Linux, pick whichever visible pane holds GTK focus;
-/// otherwise return the active account.
+/// The account on screen.
 #[cfg(target_os = "linux")]
-fn focused_account(app: &tauri::AppHandle, win: &gtk::ApplicationWindow) -> Option<String> {
-    use gtk::prelude::*;
-    let visible = app.state::<AppState>().visible_ids.lock().ok()?.clone();
-    if visible.len() <= 1 {
-        return visible.into_iter().next();
-    }
-    if let Some(focus) = GtkWindowExt::focused_widget(win) {
-        if let Some((x, _)) = focus.translate_coordinates(win, 0, 0) {
-            let total_w = f64::from(win.allocated_width());
-            let content_w = (total_w - SIDEBAR_WIDTH).max(1.0);
-            if f64::from(x) >= SIDEBAR_WIDTH + (content_w / 2.0).floor() {
-                return visible.get(1).cloned();
-            }
-        }
-    }
-    visible.into_iter().next()
+fn focused_account(app: &tauri::AppHandle) -> Option<String> {
+    app.state::<AppState>().visible_ids.lock().ok()?.first().cloned()
 }
 
 /// Intercept Ctrl+Tab across the GTK window (including inside child webviews)
@@ -236,7 +214,7 @@ fn install_shortcuts(window: &Window) {
     use gtk::prelude::*;
     let Ok(gtk_win) = window.gtk_window() else { return };
     let app = window.app_handle().clone();
-    gtk_win.connect_key_press_event(move |win, ev| {
+    gtk_win.connect_key_press_event(move |_, ev| {
         let state = ev.state();
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
         let alt = state.contains(gdk::ModifierType::MOD1_MASK);
@@ -260,7 +238,7 @@ fn install_shortcuts(window: &Window) {
         let is_tab =
             key == gdk::keys::constants::Tab || key == gdk::keys::constants::ISO_Left_Tab;
         if ctrl && !alt && !shift && !super_key && is_tab {
-            let account = focused_account(&app, win).or_else(|| {
+            let account = focused_account(&app).or_else(|| {
                 app.state::<AppState>()
                     .active_id
                     .lock()
@@ -303,32 +281,7 @@ fn content_bounds(window: &Window) -> Result<Rect, String> {
     })
 }
 
-/// Bounds for the i-th visible webview when `count` webviews share the
-/// content area. One webview fills the area; two split it evenly, with the
-/// second pane taking the remainder so rounding never leaves a gap.
-fn pane_bounds(window: &Window, index: usize, count: usize) -> Result<Rect, String> {
-    let full = content_bounds(window)?;
-    if count <= 1 {
-        return Ok(full);
-    }
-    let (x0, y0, w, h) = match (&full.position, &full.size) {
-        (Position::Logical(p), Size::Logical(s)) => (p.x, p.y, s.width, s.height),
-        _ => return Ok(full),
-    };
-    let half = (w / 2.0).floor();
-    let (x, width) = if index == 0 {
-        (x0, half)
-    } else {
-        (x0 + half, w - half)
-    };
-    Ok(Rect {
-        position: Position::Logical(LogicalPosition::new(x, y0)),
-        size: Size::Logical(LogicalSize::new(width, h)),
-    })
-}
-
-/// Lay out the visible panes (1 = single, 2 = split). Each pane shows its
-/// account's shown tab (the chat or a page tab, pages.rs); every other
+/// Lay out the pane. It shows the visible account's shown tab (the chat or a page tab, pages.rs); every other
 /// tab is hidden.
 fn layout_visible(app: &tauri::AppHandle) -> Result<(), String> {
     let visible = app
@@ -349,14 +302,12 @@ fn layout_visible(app: &tauri::AppHandle) -> Result<(), String> {
     let Some(window) = app.get_window("main") else {
         return Ok(());
     };
-    let count = visible.len().max(1);
     let covered = app.state::<AppState>().covered.load(Ordering::Relaxed);
     let mut on_screen = Vec::new();
-    for (i, account) in visible.iter().enumerate() {
+    for account in visible.iter().take(1) {
         let tab = pages::shown_tab(app, account);
         if let Some(wv) = app.get_webview(&webview_label(&tab)) {
-            let bounds = pane_bounds(&window, i, count)?;
-            wv.set_bounds(bounds).map_err(|e| e.to_string())?;
+            wv.set_bounds(content_bounds(&window)?).map_err(|e| e.to_string())?;
             let _ = if covered { wv.hide() } else { wv.show() };
         }
         on_screen.push(tab);
@@ -402,16 +353,9 @@ pub(crate) fn tab_builder(
         })
         .on_page_load(|wv, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
-                tabs::page_loaded(wv.app_handle(), wv.label(), payload.url().as_str());
+                tabs::page_loaded(wv.app_handle(), wv.label());
             }
         });
-    #[cfg(target_os = "linux")]
-    if tab_session::requested() {
-        return Ok(builder
-            .on_navigation(tab_session::permitted)
-            .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-            .on_download(|_, _| false));
-    }
     // Save the tab list after navigations too (debounced; the delay
     // lets the reported URL catch up). Full loads already save via
     // tabs::page_loaded; this covers redirects and history moves.
@@ -448,7 +392,7 @@ pub(crate) fn tab_builder(
         // add_child waits for the main thread, which is running this
         // callback: create the tab from a worker instead.
         tauri::async_runtime::spawn(async move {
-            // A link the bridge clicked opens in the background; a link the
+            // A link Muse clicked opens in the background; a link the
             // user clicked in the tab on screen opens in front.
             let on_screen = actor.is_none()
                 && app
@@ -616,8 +560,8 @@ async fn sync_accounts(app: tauri::AppHandle, accounts: Vec<AccountMeta>) -> Res
     layout_visible(&app)
 }
 
-/// Show the given accounts (1 = single view, 2 = split view) and hide the
-/// rest. Unknown ids are ignored. The first id becomes the active account.
+/// Show one account and hide the rest. Only the first known id is used; it
+/// becomes the active account.
 #[tauri::command]
 async fn set_visible_accounts(app: tauri::AppHandle, ids: Vec<String>) -> Result<(), String> {
     let known = app
@@ -630,6 +574,7 @@ async fn set_visible_accounts(app: tauri::AppHandle, ids: Vec<String>) -> Result
         .into_iter()
         .map(|id| sanitize_id(&id))
         .filter(|id| known.contains(id))
+        .take(1)
         .collect();
     let switched = {
         let state = app.state::<AppState>();
@@ -661,13 +606,6 @@ async fn set_visible_accounts(app: tauri::AppHandle, ids: Vec<String>) -> Result
         }
     }
     layout_visible(&app)
-}
-
-/// Show one account's webview and hide the others. (Kept for compatibility;
-/// the shell now uses `set_visible_accounts`.)
-#[tauri::command]
-async fn set_active_account(app: tauri::AppHandle, id: String) -> Result<(), String> {
-    set_visible_accounts(app, vec![id]).await
 }
 
 /// Hide every pane while the interface shows a screen of its own, or bring
@@ -737,37 +675,6 @@ async fn browser_forward(app: tauri::AppHandle, id: String) -> Result<(), String
     webview_for(&app, &id)?
         .eval("history.forward()")
         .map_err(|e| e.to_string())
-}
-
-/// Run a local program with explicit args (no shell parsing) and return its
-/// stdout. Runs as the user, on this machine. It never blocks the app: the
-/// program runs asynchronously, is stopped after `timeout_secs` (default 60,
-/// max 600), and its output is cut at 1 MiB. A non-zero exit is an error
-/// carrying the command's stderr.
-#[tauri::command]
-async fn run_command(
-    program: String,
-    args: Vec<String>,
-    timeout_secs: Option<u64>,
-) -> Result<String, String> {
-    run_program(program, args, timeout_secs).await
-}
-
-pub(crate) async fn run_program(
-    program: String,
-    args: Vec<String>,
-    timeout_secs: Option<u64>,
-) -> Result<String, String> {
-    run_program_codes(program, args, timeout_secs, &[0]).await
-}
-
-pub(crate) async fn run_program_codes(
-    program: String,
-    args: Vec<String>,
-    timeout_secs: Option<u64>,
-    ok_codes: &[i32],
-) -> Result<String, String> {
-    spawn_program(program, args, timeout_secs, ok_codes, None).await
 }
 
 /// Environment variables a program run for Muse must not see.
@@ -840,44 +747,6 @@ async fn spawn_program(
             stderr
         })
     }
-}
-
-/// Read a text file from the local machine (up to 10 MiB).
-#[tauri::command]
-async fn read_file(path: String) -> Result<String, String> {
-    let meta = tokio::fs::metadata(&path)
-        .await
-        .map_err(|e| format!("failed to read {path}: {e}"))?;
-    if meta.len() > MAX_READ_BYTES {
-        return Err(format!("{path} is larger than 10 MiB"));
-    }
-    tokio::fs::read_to_string(&path)
-        .await
-        .map_err(|e| format!("failed to read {path}: {e}"))
-}
-
-/// Write a text file on the local machine.
-#[tauri::command]
-async fn write_file(path: String, content: String) -> Result<(), String> {
-    tokio::fs::write(&path, content)
-        .await
-        .map_err(|e| format!("failed to write {path}: {e}"))
-}
-
-/// A desktop notification on any OS (tauri-plugin-notification).
-pub(crate) fn notify_user(app: &tauri::AppHandle, title: &str, body: &str) -> Result<(), String> {
-    use tauri_plugin_notification::NotificationExt;
-    app.notification()
-        .builder()
-        .title(title)
-        .body(body)
-        .show()
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn notify(app: tauri::AppHandle, title: String, body: String) -> Result<(), String> {
-    notify_user(&app, &title, &body)
 }
 
 /// Ctrl+Shift+M (Cmd+Shift+M on macOS) shows or hides Muse from anywhere.
@@ -975,26 +844,19 @@ pub fn run() {
         }
     }
     let builder = tauri::Builder::default();
-    #[cfg(target_os = "linux")]
-    let builder = builder.manage(tab_session::Sessions::default());
     // One process only: a second launch must not open the same profile
     // directories (two WebKit contexts on one profile can corrupt or
     // overwrite each other's storage, and the tray-hidden first copy
     // made that easy to hit). A second launch just focuses the
-    // running window. Gadget/tab-session runs are exempt: they are
-    // deliberately separate processes.
+    // running window.
     #[cfg(desktop)]
-    let builder = if std::env::var_os("MUSE_CLIENT_GADGET").is_some() {
-        builder
-    } else {
-        builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        }))
-    };
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        if let Some(window) = app.get_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }));
     builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -1005,29 +867,23 @@ pub fn run() {
         .manage(update::Updater::default())
         .manage(gateway::service::Light::default())
         .manage(gateway::service::Mic::default())
-        .manage(genui::widget_serve::WidgetDocs::default())
+        .manage(widgets::widget_serve::WidgetDocs::default())
         // Widgets load from widget://, not srcdoc: a srcdoc document
         // inherits the window's policy (no inline scripts) and stays
         // blank. Served documents carry their own policy instead.
         .register_uri_scheme_protocol("widget", |ctx, request| {
-            crate::genui::widget_serve::serve(ctx.app_handle(), request)
+            crate::widgets::widget_serve::serve(ctx.app_handle(), request)
         })
         .setup(|app| {
             // Persistent diagnostics first, so startup/login failures land
             // in the log even if everything after this misbehaves.
             debug::init(app.handle());
-            // Localhost bridge (BRIDGE.md). Never blocks startup.
             agents::load(app.handle());
-            bridge::start(app.handle().clone());
             relay::sync_paired(app.handle());
             // Shell jobs that outlived the last run get their timeout watch back.
             shell::resume();
             // Live chat status & Muse identity monitor (tabs.rs).
             tabs::start_monitor(app.handle().clone());
-            #[cfg(target_os = "linux")]
-            if let Err(e) = gadget::start(app.handle().clone()) {
-                crate::debug::error(&format!("Muse Gadget unavailable: {e}"));
-            }
             let handle = app.handle().clone();
             if let Some(window) = app.get_window("main") {
                 #[cfg(target_os = "linux")]
@@ -1079,12 +935,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            #[cfg(target_os = "linux")]
-            tab_session::gadget_session,
-            bridge::bridge_status,
             debug::debug_report,
             debug::debug_export_logs,
-            bridge::call_muse_to_tab,
             tabs::get_tabs_status,
             tabs::take_over_tab,
             tabs::release_tab,
@@ -1095,7 +947,6 @@ pub fn run() {
             pages::close_tab,
             pages::show_tab,
             sync_accounts,
-            set_active_account,
             set_visible_accounts,
             relay::relay_status,
             relay::relay_pair,
@@ -1109,16 +960,10 @@ pub fn run() {
             browser_reload,
             browser_back,
             browser_forward,
-            run_command,
-            read_file,
-            write_file,
-            notify,
             set_covered,
-            bridge::send_to_chat,
             approvals::get_approvals,
             approvals::answer_approval,
             notify::test_notification,
-            agents::get_agent_config,
             agents::reset_permissions,
             update::update_state,
             update::update_run,
@@ -1128,9 +973,6 @@ pub fn run() {
             agents::get_settings,
             agents::set_settings,
             agents::open_agent_folder,
-            agents::get_notes,
-            agents::get_inbox,
-            agents::clear_inbox,
             gateway::service::subscribe,
             gateway::service::send_message,
             gateway::service::get_history,
@@ -1140,21 +982,10 @@ pub fn run() {
             gateway::service::chat_decide,
             gateway::service::chat_approval_mode,
             gateway::service::chat_work_mode,
-            gateway::service::chat_usage_reset,
-            gateway::service::chat_ssh,
-            genui::genui_metrics,
-            genui::genui_state_load,
-            genui::genui_state_save,
-            genui::genui_state_delete,
-            genui::genui_pin,
-            genui::genui_pins,
-            genui::genui_pin_edit,
-            genui::genui_pin_remove,
-            genui::genui_pin_order,
-            genui::genui_open_chat,
-            genui::genui_ref,
-            genui::genui_action,
-            genui::widget_serve::widget_put,
+            widgets::widget_serve::widget_put,
+            widgets::widget_state_load,
+            widgets::widget_state_save,
+            run::code_run,
             gateway::service::chat_file,
             gateway::service::chat_save,
             gateway::service::chat_open,
@@ -1180,7 +1011,6 @@ pub fn run() {
             gateway::service::chat_delete,
             gateway::service::chat_search,
             gateway::service::chat_library,
-            gateway::service::chat_forward,
             gateway::service::chat_local_decide,
             gateway::service::chat_clipboard_image
         ])

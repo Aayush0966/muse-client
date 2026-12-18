@@ -281,7 +281,7 @@ Debugger shows `relay read_tab ok …`. No approval prompt appears, because
 read_tab only reads.
 
 Only after G1 to G5 pass is the relay ready for real work. Computer tools
-also need SSH access on and an allowed folder; leave them for after G5.
+also need an allowed folder; leave them for after G5.
 
 ## 5. Warnings and rollback
 

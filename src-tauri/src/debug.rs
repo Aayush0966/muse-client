@@ -235,7 +235,7 @@ pub(crate) fn safe_url(url: &url::Url) -> String {
     format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or(""), url.path())
 }
 
-/// Something was done on this computer for Muse (computer tools, bridge).
+/// Something was done on this computer for Muse (computer and browser tools).
 pub(crate) fn action(text: &str) {
     push(&ACTIONS, text);
 }
@@ -373,9 +373,7 @@ pub(crate) fn report(app: &AppHandle) -> String {
     if let Some(path) = log_path(app) {
         let _ = writeln!(r, "Log file: {} (rotates at {} MiB, {} older kept)", path.display(), LOG_CAP / 1024 / 1024, LOG_KEEP);
     }
-    let _ = writeln!(r, "Bridge: {}", crate::bridge::bridge_status());
     let settings = crate::agents::settings(app);
-    let _ = writeln!(r, "SSH access: {} (setting; Work chats only)", if settings.ssh_access { "on" } else { "off" });
     let _ = writeln!(r, "Computer access: {} allowed folder(s)", settings.allowed_folders.len());
     let _ = writeln!(r, "Full shell: {} (setting; relay, Work chats only, every command asks)", if settings.shell_access { "on" } else { "off" });
 
@@ -404,21 +402,6 @@ pub(crate) fn report(app: &AppHandle) -> String {
             if let Some(modes) = chat["modes"].as_object().filter(|m| !m.is_empty()) {
                 let list: Vec<String> = modes.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("?"))).collect();
                 let _ = writeln!(r, "  modes: {}", list.join(", "));
-            }
-            for (key, usage) in chat["usage"].as_object().into_iter().flatten() {
-                let t = &usage["total"];
-                let n = |k: &str| t[k].as_u64().unwrap_or(0);
-                let _ = writeln!(
-                    r,
-                    "  usage {key}: {} sent, in {} chars, out {} chars, tool results {} chars, {} tool rounds, intro/footer {} chars (≈{} tokens est.)",
-                    usage["messages"].as_u64().unwrap_or(0),
-                    n("input_chars"),
-                    n("output_chars"),
-                    n("tool_result_chars"),
-                    n("tool_rounds"),
-                    n("overhead_chars"),
-                    (n("input_chars") + n("output_chars")).div_ceil(4),
-                );
             }
         }
     }

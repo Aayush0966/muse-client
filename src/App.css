@@ -167,7 +167,6 @@ select.field {
   position: relative; flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 0 10px;
   background: var(--panel); border-bottom: 1px solid var(--line); container-type: inline-size;
 }
-.toolbar + .toolbar { border-left: 1px solid var(--line); }
 .toolbar > .thread { position: absolute; inset: 0 0 auto; }
 .toolbar-nav { display: flex; }
 .address {
@@ -176,7 +175,6 @@ select.field {
 }
 .address:hover { border-color: var(--line); }
 .address:focus { border-color: var(--focus); color: var(--text); }
-.button.ask .mark { --size: 18px; }
 @container (max-width: 520px) {
   .toolbar .button .label { display: none; }
   .toolbar .button { width: 32px; padding: 0; flex: none; }
