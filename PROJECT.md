@@ -39,12 +39,12 @@ Very, very minimal and very simple. It should not take much RAM or resources. A 
 - Mechanism: the Tauri backend exposes local operations as commands, and optionally runs a local MCP (Model Context Protocol) server so Muse can call tools like file read/write, shell, and app control.
 - If you ever want the cloud Muse to reach the client remotely, that's when you'd need a tunnel (Tailscale/Cloudflare) — but for day-to-day use, the local app handles it.
 
-### 5. Split view
-- Two Muses side by side in one window, not just switching between them. See both at once and use either.
+### 5. Split view (removed 2026-12-19)
+- Two Muses side by side was built in Phase 2 and removed to keep the app small: one Muse on screen, switch with the sidebar or Ctrl+1..9.
 
 ## More ideas
 
-- **Handoff between Muses:** send a task or message from one Muse to the other — the client relays it, so the two can pass work to each other.
+- **Muse to Muse:** one Muse asks the other a question with `ask_muse` and gets the answer back (built 2026-12-19; replaced handoff, inbox, shared notes and tab claims).
 - **Keyboard shortcuts:** quick account switch, new chat, jump to a chat.
 - **Quick launcher (Ctrl+K):** jump to any chat or account instantly.
 - **System tray + notifications:** sit in the tray, notify on replies.
@@ -102,9 +102,9 @@ Built and checked with `cargo check`, `cargo test` and `tsc`:
 - **Desktop:** cross-platform notifications, a tray icon that toggles the
   window and shows a red dot when something is waiting, Ctrl+Shift+M to
   show or hide from anywhere, and a CSP for the shell.
-- **Bridge:** `/events` stream, `/screenshot` (Linux), and the two-agent
-  endpoints: handoff and inbox, shared notes, tab claims, plugins and
-  skills (see BRIDGE.md).
+- **Bridge:** removed 2026-12-19 (the localhost SSH bridge, its two-agent
+  endpoints, plugins and the gadget proof). Muse reaches the app through
+  muse-app blocks in the chat and the relay.
 
 Still open: screenshots on macOS and Windows, auto-update.
 - **Chat:** attachments (pick, paste, drop), in-app PDF viewer, live status and
@@ -123,3 +123,13 @@ It only moves forward: `main` must contain the commit the running app was built
 from, so work that was not pushed is never replaced. A build made from
 uncommitted changes asks before replacing itself. `main` is trusted as is:
 whatever is there gets built and run.
+
+## Cleanup (2026-12-19)
+
+Removed to keep the app small: split view, the localhost SSH bridge, the
+Gadget proof, plugins, the Shared screen (notes, inbox, handoff, tab claims,
+"Send to"), the Ask Muse dialog, the chat usage meter and token estimates,
+and the muse-ui generated-interface engine. Kept and added: HTML widgets with
+saved state, list widgets, file previews that open in the side panel, code
+highlighting with an isolated Run button, `ask_muse` between two Muses, and a
+curated set of bundled skills.

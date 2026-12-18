@@ -101,7 +101,7 @@ fn helper(program: &str, args: &[String]) -> Result<String, String> {
 }
 
 fn confirm(app: &AppHandle, account: &str, tool: &str, title: &str, detail: &str, mode: ApprovalMode) -> Result<(), String> {
-    let preset = mode == ApprovalMode::All;
+    let preset = mode == ApprovalMode::All || crate::agents::always_allowed(app, account, tool);
     match crate::approvals::ask(app, Some(account), title, detail, Some(tool), preset) {
         Ok(true) => Ok(()),
         Ok(false) => Err("the user said no, or did not answer within two minutes".into()),

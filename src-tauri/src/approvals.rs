@@ -1,5 +1,5 @@
 // Things waiting for the user's yes or no: a tool set to "Ask", or an agent
-// calling /ask. The request blocks the agent's bridge call until the user
+// asking with the ask tool. The request blocks the tool call until the user
 // answers in the app or on the notification, and counts as "no" after two
 // minutes. Only the app's own interface and notifications can answer.
 // The light chat adds Muse's own approvals (gateway/service.rs) to the same
@@ -58,7 +58,7 @@ pub(crate) enum Answer {
 
 /// Where an answer goes.
 enum Reply {
-    /// A bridge call waiting on this computer.
+    /// A tool call waiting on this computer.
     Local(mpsc::SyncSender<Answer>),
     /// An approval held by the Muse server.
     Muse(Box<crate::gateway::chat::Approval>),
@@ -157,7 +157,6 @@ pub(crate) fn ask_with(
         inner.pending.push((request.clone(), Reply::Local(tx)));
         request
     };
-    super::bridge::publish("approval", json!({"id": request.id, "account_id": account, "title": title}));
     changed(app);
     super::notify::approval(app, &request, true, true);
     let allowed = rx.recv_timeout(TIMEOUT);

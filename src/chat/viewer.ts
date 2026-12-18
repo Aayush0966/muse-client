@@ -152,6 +152,69 @@ async function draw(file: MuseFile, as: Exclude<How, "outside" | null>): Promise
   return both;
 }
 
+/** Files larger than this get no preview; they still open in the panel. */
+const MOST_PREVIEW = 15 * 1024 * 1024;
+const PREVIEW_LINES = 14;
+
+async function drawPreview(file: MuseFile, as: How, box: HTMLElement) {
+  const bytes = await invoke<ArrayBuffer>("chat_file", { path: file.path });
+  if (as === "pdf") {
+    const { firstPage } = await import("./pdf");
+    const { canvas, pages } = await firstPage(bytes, 300);
+    box.replaceChildren(canvas, el("span", "preview-more", `${pages} ${pages === 1 ? "page" : "pages"}`));
+    return;
+  }
+  const text = new TextDecoder().decode(bytes.slice(0, 60_000));
+  if (as === "markdown") {
+    const body = el("div", "body");
+    body.append(markdown(text.slice(0, 2_500), () => {}));
+    box.replaceChildren(body);
+  } else if (as === "table") {
+    const table = el("table");
+    for (const [i, row] of rows(text, extension(file.name) === "tsv" ? "\t" : ",").slice(0, 7).entries()) {
+      const tr = el("tr");
+      tr.append(...row.slice(0, 6).map((value) => el(i === 0 ? "th" : "td", "", value)));
+      table.append(tr);
+    }
+    box.replaceChildren(table);
+  } else if (as === "page") {
+    // No scripts at all in a preview: a picture made of HTML.
+    const frame = el("iframe");
+    frame.setAttribute("sandbox", "");
+    frame.setAttribute("tabindex", "-1");
+    frame.title = file.name;
+    frame.srcdoc = text;
+    box.replaceChildren(frame);
+  } else {
+    box.replaceChildren(el("pre", "", text.split("\n").slice(0, PREVIEW_LINES).join("\n")));
+  }
+}
+
+const previews = new IntersectionObserver(
+  (entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      previews.unobserve(entry.target);
+      const box = entry.target as HTMLElement & { draw?: () => Promise<void> };
+      box.draw?.().catch(() => box.remove());
+    }
+  },
+  { rootMargin: "300px" },
+);
+
+/** A small look at a document Muse sent, drawn when it scrolls near, or null
+    when there is nothing to show (pictures and media show themselves). */
+export function preview(file: MuseFile): HTMLElement | null {
+  const as = how(file);
+  if (!as || as === "outside" || as === "image" || as === "audio" || as === "video") return null;
+  if (file.bytes !== null && file.bytes > MOST_PREVIEW) return null;
+  const box = el("div", `preview ${as}`) as HTMLElement & { draw?: () => Promise<void> };
+  box.append(el("span", "preview-more", "Loading preview…"));
+  box.draw = () => drawPreview(file, as, box);
+  previews.observe(box);
+  return box;
+}
+
 /** Show a file, or hand it to the program that can. */
 export async function view(file: MuseFile, problem: (e: unknown) => void) {
   const as = how(file);

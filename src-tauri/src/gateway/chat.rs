@@ -160,6 +160,34 @@ fn first(values: &[&Value]) -> Option<String> {
     values.iter().find_map(|v| clean(v))
 }
 
+/// A list widget as Markdown: its title, then one line per row. Rows are
+/// plain strings or objects with a label and an optional detail.
+fn list_markdown(data: &Value) -> Option<String> {
+    let rows = [&data["items"], &data["rows"], &data["entries"], &data["list"]].into_iter().find_map(Value::as_array)?;
+    let lines: Vec<String> = rows
+        .iter()
+        .filter_map(|row| {
+            let label = clean(row).or_else(|| first(&[&row["title"], &row["label"], &row["text"], &row["name"], &row["value"]]))?;
+            let detail = first(&[&row["subtitle"], &row["description"], &row["detail"], &row["note"]]);
+            let done = row["checked"].as_bool().or(row["done"].as_bool());
+            let mark = match done {
+                Some(true) => "[x] ",
+                Some(false) => "[ ] ",
+                None => "",
+            };
+            Some(match detail {
+                Some(d) => format!("- {mark}{label} — {d}"),
+                None => format!("- {mark}{label}"),
+            })
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let title = first(&[&data["title"], &data["heading"]]).map(|t| format!("**{t}**\n\n")).unwrap_or_default();
+    Some(format!("{title}{}", lines.join("\n")))
+}
+
 /// The media route for a sandbox path or media URL, or None if it is neither.
 pub fn media_path(reference: &str) -> Option<String> {
     let relative = if let Some(rest) = reference.strip_prefix("sandbox://") {
@@ -416,6 +444,12 @@ fn presentation(event: &Value, mut message: Message) -> Option<Message> {
         // card below shows instead.
         Some("html") => message.html = data["html"].as_str().filter(|s| !s.trim().is_empty()).map(String::from),
         Some("voice_options") => message.voices = voices(data),
+        Some("list") => {
+            if let Some(list) = list_markdown(data) {
+                message.text = list;
+                return Some(message);
+            }
+        }
         _ => {}
     }
     let fallback = first(&[&payload["fallback_text"], &data["fallback_text"], &payload["display_text"]]);
@@ -474,6 +508,8 @@ pub fn to_message(event: &Value) -> Option<Message> {
             .collect();
         if widget["kind"] == "option" && !options.is_empty() {
             message.choices.push(Choice { options, selected: clean(&widget["state"]["data"]["selectedText"]) });
+        } else if let Some(list) = list_markdown(&widget["data"]) {
+            notes.push(list);
         } else if let Some(note) = clean(&widget["fallback_text"]) {
             notes.push(note);
         }
@@ -744,6 +780,20 @@ mod tests {
         assert_eq!(message.text, "Pick a number from 1 to 5");
         let unknown = shown("hologram", "", json!({"fallback_text": "A hologram"}));
         assert_eq!(unknown.card.unwrap().title, "A hologram");
+    }
+
+    #[test]
+    fn list_widgets_show_their_rows() {
+        let message = to_message(&said("assistant", json!({
+            "display_text": "Plan:\n[[hatch_widget:w3]]",
+            "widgets": [{"widget_id": "w3", "kind": "list", "fallback_text": "A list",
+                         "data": {"title": "Today", "items": ["Buy milk", {"title": "Call Sam", "subtitle": "after 5", "checked": true}]}}],
+        })))
+        .unwrap();
+        assert_eq!(message.text, "Plan:\n\n**Today**\n\n- Buy milk\n- [x] Call Sam — after 5");
+        let shown = shown("list", "", json!({"rows": [{"label": "One"}, {"label": "Two"}]}));
+        assert_eq!(shown.text, "- One\n- Two");
+        assert!(shown.card.is_none());
     }
 
     #[test]

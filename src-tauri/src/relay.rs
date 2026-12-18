@@ -19,18 +19,19 @@ use wreq::ws::message::Message;
 
 /// The only tools the relay runs. Anything else is `unknown_method`.
 pub const METHODS: &[&str] = &[
-    "ping", "open", "read_tab", "list_tabs", "close_tab", "click", "type", "inspect", "screenshot", "note_get", "note_append", "attention",
+    "ping", "open", "read_tab", "list_tabs", "close_tab", "click", "type", "inspect", "screenshot", "attention", "ask_muse",
     "read_file", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff",
     "desktop_help", "desktop_screenshot", "desktop_windows", "desktop_focus", "desktop_click", "desktop_type", "desktop_key",
     "shell_run", "shell_poll", "shell_kill", "shell_list", "ask_cosmo",
 ];
-/// Tools that touch files or programs: they also need the SSH access switch.
+/// Tools that touch files or programs, inside the folders the user allowed.
+#[cfg(test)]
 const COMPUTER: &[&str] = &["read_file", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff"];
 /// Tools that drive the real desktop: they need Desktop access on.
 const DESKTOP: &[&str] = &["desktop_help", "desktop_screenshot", "desktop_windows", "desktop_focus", "desktop_click", "desktop_type", "desktop_key"];
-/// The full shell (shell.rs): needs the Full shell switch, and not SSH
-/// access. They run in shell.rs, never in apptools::run, so no other path
-/// (chat blocks, the localhost bridge) can reach them.
+/// The full shell (shell.rs): needs the Full shell switch. They run in
+/// shell.rs, never in apptools::run, so no other path (chat blocks) can
+/// reach them.
 const SHELL: &[&str] = &["shell_run", "shell_poll", "shell_kill", "shell_list"];
 
 /// Calls running or waiting per account, and per minute.
@@ -163,8 +164,6 @@ pub struct Gates {
     pub enabled: bool,
     /// The account's open chat is in Work mode.
     pub work: bool,
-    /// Settings: SSH access, needed for computer tools only.
-    pub ssh: bool,
     /// Settings: Desktop access, needed for desktop tools only.
     pub desktop: bool,
     /// Settings: Full shell, needed for the shell tools only.
@@ -197,9 +196,6 @@ impl Desk {
         // ask_cosmo is a chat send, not an app tool: no Work mode needed.
         if method != "ask_cosmo" && !gates.work {
             return Err(Refusal::Refused("app tools work in Work mode only: this account's chat is in Chat mode".into()));
-        }
-        if COMPUTER.contains(&method) && !gates.ssh {
-            return Err(Refusal::Refused(crate::bridge::SSH_OFF.into()));
         }
         if DESKTOP.contains(&method) && !gates.desktop {
             return Err(Refusal::Refused("Desktop access is off in the Muse app Settings".into()));
@@ -680,7 +676,6 @@ fn take_call(app: &AppHandle, id: &str, shared: &Arc<Shared>, pairing: &Pairing,
     let gates = Gates {
         enabled: pairing.enabled,
         work: crate::gateway::service::work_mode_now(app, id),
-        ssh: crate::agents::settings(app).ssh_access,
         desktop: crate::agents::settings(app).desktop_access,
         shell: crate::agents::settings(app).shell_access,
     };
@@ -803,14 +798,14 @@ pub(crate) fn skill_section(url: &str, shell: bool) -> String {
         r#"
 ## Calling the app through the relay
 
-When "Asking the app" above does not reach the app, call it over HTTPS instead. Same tools (browser, notes, computer), same Work mode rules:
+When "Asking the app" above does not reach the app, call it over HTTPS instead. Same tools (browser, ask_muse, computer), same Work mode rules:
 
 ```
 curl -sS -H @"$HOME/{HEADERS_FILE}" -H 'Content-Type: application/json'   -d '{{"id":"<new id>","tool":"read_tab","params":{{}}}}' {url}/v1/call
 ```
 
 - id: 8 to 64 letters, digits, - or _, new for every call. A used id is refused.
-- Answer: {{"id","ok":true,"result":{{"text","image"?}}}} or {{"id","ok":false,"error":{{"code","message"}}}}. Codes: refused (with the reason, e.g. SSH access off or Chat mode), busy, timeout, failed, bad_request, unknown_method, duplicate.
+- Answer: {{"id","ok":true,"result":{{"text","image"?}}}} or {{"id","ok":false,"error":{{"code","message"}}}}. Codes: refused (with the reason, e.g. a switch off or Chat mode), busy, timeout, failed, bad_request, unknown_method, duplicate.
 - HTTP 503: the app is offline; tell the user. 401 or 429: stop and tell the user, do not retry.
 - Is the app there: curl -sS -H @"$HOME/{HEADERS_FILE}" {url}/v1/status
 - Start with {{"tool":"ping"}} once per chat. Calls can take up to two minutes when the user is asked to approve.
@@ -901,7 +896,7 @@ pub(crate) fn relay_unpair(app: AppHandle, account: String) -> Result<(), String
 mod tests {
     use super::*;
 
-    const ON: Gates = Gates { enabled: true, work: true, ssh: true, desktop: true, shell: true };
+    const ON: Gates = Gates { enabled: true, work: true, desktop: true, shell: true };
 
     fn admit(desk: &mut Desk, id: &str, tool: &str, gates: Gates, now: Instant) -> Result<(&'static str, Value), Refusal> {
         desk.admit(id, tool, &json!({}), gates, now)
@@ -965,26 +960,22 @@ mod tests {
             Ok(_) => None,
         };
         for tool in SHELL {
-            // Switch off: refused, with the reason, even with SSH access and Work mode on.
+            // Switch off: refused, with the reason, even in Work mode.
             let off = Gates { shell: false, ..ON };
             assert!(why(&mut desk, "shell-0001", tool, off).unwrap().contains("Full shell is off"), "{tool}");
             // Chat mode: refused, even with everything on.
             assert!(why(&mut desk, "shell-0001", tool, Gates { work: false, ..ON }).unwrap().contains("Work mode"), "{tool}");
             // The relay switch off beats both.
             assert!(why(&mut desk, "shell-0001", tool, Gates { enabled: false, ..ON }).unwrap().contains("relay is off"), "{tool}");
-            // Independent of SSH access.
-            assert_eq!(why(&mut desk, "shell-0001", tool, Gates { ssh: false, ..ON }), None, "{tool} must not need SSH access");
             desk.finish("shell-0001");
             desk.answered.clear();
         }
-        // And Full shell does not open the computer tools.
-        assert!(why(&mut desk, "comp-0001", "run_command", Gates { ssh: false, ..ON }).is_some());
         assert_eq!(method("shell_run"), Some("shell_run"));
         assert_eq!(request("shell_run", &json!({"command": "ls", "account_id": "x", "tool": "ping"})).unwrap(), json!({"tool": "shell_run", "command": "ls"}));
     }
 
     #[test]
-    fn gates_refuse_in_order_and_ssh_blocks_computer_tools_only() {
+    fn gates_refuse_in_order() {
         let now = Instant::now();
         let mut desk = Desk::default();
         let code = |desk: &mut Desk, id: &str, tool: &str, g: Gates| admit(desk, id, tool, g, now).err().map(|r| r.code());
@@ -992,13 +983,9 @@ mod tests {
         assert_eq!(code(&mut desk, "short", "read_tab", ON), Some("bad_request"));
         assert_eq!(code(&mut desk, "call-0001", "note_set", ON), Some("unknown_method"));
         assert_eq!(code(&mut desk, "call-0001", "ping", Gates { work: false, ..ON }), Some("refused"), "Chat mode refuses every call");
-        let no_ssh = Gates { ssh: false, ..ON };
-        for tool in COMPUTER {
-            assert_eq!(code(&mut desk, "call-0001", tool, no_ssh), Some("refused"), "{tool}");
-        }
-        for (i, tool) in ["ping", "open", "read_tab", "click", "type", "inspect", "screenshot", "note_get", "note_append", "attention"].iter().enumerate() {
+        for (i, tool) in ["ping", "open", "read_tab", "click", "type", "inspect", "screenshot", "attention", "ask_muse", "read_file"].iter().enumerate() {
             let id = format!("browser-{i:03}");
-            assert_eq!(code(&mut desk, &id, tool, no_ssh), None, "{tool} must work with SSH access off");
+            assert_eq!(code(&mut desk, &id, tool, ON), None, "{tool}");
             desk.finish(&id);
         }
         // Refused calls do not use up their id; admitted ones do.
@@ -1114,7 +1101,7 @@ mod tests {
         loop {
             let Some(Ok(Message::Text(text))) = socket.next().await else { panic!("socket closed") };
             if let Some(Incoming::Call { id, tool, params }) = incoming(text.as_str()) {
-                let gates = Gates { enabled: true, work: true, ssh: false, desktop: false, shell: false };
+                let gates = Gates { enabled: true, work: true, desktop: false, shell: false };
                 let (method, _) = desk.admit(&id, &tool, &params, gates, Instant::now()).unwrap();
                 assert_eq!(method, "ping");
                 desk.finish(&id);
@@ -1137,11 +1124,11 @@ mod tests {
     fn every_method_reaches_a_real_tool() {
         for method in METHODS.iter().filter(|m| **m != "ping" && **m != "ask_cosmo") {
             let action = if *method == "open" { "open_tab" } else { method };
-            assert!(crate::computer::is_tool(method) || crate::desktop::is_tool(method) || crate::shell::is_tool(method) || crate::bridge::is_app_action(action), "{method}");
+            assert!(crate::computer::is_tool(method) || crate::desktop::is_tool(method) || crate::shell::is_tool(method) || (crate::browser::is_app_action(action) || *method == "ask_muse"), "{method}");
             assert_eq!(crate::computer::is_tool(method), COMPUTER.contains(method), "{method}: COMPUTER and computer::TOOLS agree");
             assert_eq!(crate::desktop::is_tool(method), DESKTOP.contains(method), "{method}: DESKTOP and desktop::TOOLS agree");
             assert_eq!(crate::shell::is_tool(method), SHELL.contains(method), "{method}: SHELL and shell::TOOLS agree");
-            assert!(!(crate::shell::is_tool(method) && (crate::bridge::is_app_action(action) || crate::computer::is_tool(method))), "{method}: the shell is reachable only through the relay");
+            assert!(!(crate::shell::is_tool(method) && ((crate::browser::is_app_action(action) || *method == "ask_muse") || crate::computer::is_tool(method))), "{method}: the shell is reachable only through the relay");
         }
     }
 
