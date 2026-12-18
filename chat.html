@@ -13,7 +13,6 @@
         <span id="account"></span>
       </div>
       <span id="state" role="status"></span>
-      <span id="ssh" title="SSH access is on: agents with the bridge token can drive this app over SSH. Type /ssh off to turn it off." hidden>SSH on</span>
       <nav class="tools">
         <div id="chat-picker" class="picker">
           <button id="chats-button" class="picker-button" type="button" aria-haspopup="true" aria-expanded="false" aria-label="Conversation" title="Conversation">
@@ -92,10 +91,10 @@
             <button id="attach" class="icon" type="button" aria-label="Attach files" title="Attach files, or paste or drop them">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5l-7.8 7.8a5 5 0 0 1-7-7l8.5-8.5a3.3 3.3 0 0 1 4.700 4.700L10 16.900a1.700 1.700 0 0 1-2.400-2.400l7.600-7.600" /></svg>
             </button>
-            <button id="use" class="icon" type="button" aria-label="Use a skill or tool" title="Use a skill or tool (type / or @)" aria-expanded="false">
+            <button id="use" class="icon" type="button" aria-label="Use a skill" title="Use a skill (type / or @)" aria-expanded="false">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.200 6.300L20.500 12l-6.300 2.700L12 21l-2.200-6.300L3.500 12l6.300-2.700z" /></svg>
             </button>
-            <button id="work-mode" class="picker-button" type="button" aria-pressed="true" title="Work mode: app browser, shared notes, skills and interactive replies. Chat mode: discussion and research in Muse's own browser, caveman style.">
+            <button id="work-mode" class="picker-button" type="button" aria-pressed="true" title="Work mode: app browser, your other Muse, skills and interactive replies. Chat mode: discussion and research in Muse's own browser, caveman style.">
               <span id="work-dot" class="mode-dot" aria-hidden="true"></span>
               <span id="work-label">Work</span>
             </button>
@@ -118,23 +117,6 @@
                   <b>Approve all in chat</b>
                   <small>Everything in this chat runs without asking.</small>
                 </button>
-              </div>
-            </div>
-            <div id="display" class="picker">
-              <button id="display-button" class="picker-button" type="button" aria-haspopup="true" aria-expanded="false" aria-label="How replies look" title="How replies look: charts, diagrams and interactive widgets">
-                <span id="display-label">Display</span>
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
-              </button>
-              <div id="display-menu" class="picker-menu" role="menu" aria-label="How replies look" hidden></div>
-            </div>
-            <div id="usage" class="picker" hidden>
-              <button id="usage-button" class="picker-button" type="button" aria-haspopup="true" aria-expanded="false" title="Text this chat moved. Estimated: chars ÷ 4, no real token counts.">
-                <span id="usage-label"></span>
-              </button>
-              <div id="usage-menu" class="picker-menu" role="dialog" aria-label="Usage of this chat" hidden>
-                <dl id="usage-list"></dl>
-                <p class="usage-note">Estimates: chars ÷ 4. Muse reports no token counts.</p>
-                <button id="usage-reset" type="button"><b>Reset this chat's meter</b></button>
               </div>
             </div>
             <span class="hint">Enter to send · Shift+Enter for a new line</span>

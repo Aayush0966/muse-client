@@ -119,3 +119,24 @@ export async function openPdf(bytes: ArrayBuffer, scroller: HTMLElement, at: (pa
     },
   };
 }
+
+/** The first page of a PDF as a picture `width` pixels wide, and its page count. */
+export async function firstPage(bytes: ArrayBuffer, width: number): Promise<{ canvas: HTMLCanvasElement; pages: number }> {
+  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+  const task = pdfjs.getDocument({ data: new Uint8Array(bytes), useWasm: false });
+  try {
+    const doc = await task.promise;
+    const page = await doc.getPage(1);
+    const viewport = page.getViewport({ scale: width / page.getViewport({ scale: 1 }).width });
+    const dense = Math.min(window.devicePixelRatio || 1, 2);
+    const canvas = el("canvas");
+    canvas.width = Math.floor(viewport.width * dense);
+    canvas.height = Math.floor(viewport.height * dense);
+    canvas.style.width = `${Math.floor(viewport.width)}px`;
+    await page.render({ canvas, viewport, transform: [dense, 0, 0, dense, 0, 0] }).promise;
+    return { canvas, pages: doc.numPages };
+  } finally {
+    void task.destroy();
+  }
+}

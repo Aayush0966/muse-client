@@ -80,7 +80,7 @@ function link(href: string, open: Open): { wrap: HTMLSpanElement; a: HTMLAnchorE
     event.preventDefault();
     // The press already copied; do not also open.
     if (held) return void (held = false);
-    // A script (a bridge agent) must not open files in the computer's programs.
+    // A script (or a page) must not open files in the computer's programs.
     if (href.startsWith("sandbox://") && !event.isTrusted) return;
     open(href);
   });
@@ -139,16 +139,30 @@ export function copyButton(text: string, label = "Copy"): HTMLButtonElement {
   return copy;
 }
 
-/** Highlighted code, or null when the language is unknown. */
-function highlight(code: string, language: string): HTMLElement | null {
-  if (!language || !hljs.getLanguage(language)) return null;
+/** Highlighted code and the language used, or null when none fits. A block
+    with no language is guessed, when it is short enough to guess quickly. */
+function highlight(code: string, language: string): { node: HTMLElement; language: string } | null {
   try {
+    let result: { value: string; language?: string } | null = null;
+    if (language && hljs.getLanguage(language)) result = hljs.highlight(code, { language });
+    else if (!language && code.length < 20_000) {
+      const guess = hljs.highlightAuto(code);
+      if (guess.language && guess.relevance >= 5) result = guess;
+    }
+    if (!result) return null;
     const node = el("code");
-    node.append(document.createRange().createContextualFragment(hljs.highlight(code, { language }).value));
-    return node;
+    node.append(document.createRange().createContextualFragment(result.value));
+    return { node, language: language || result.language || "" };
   } catch {
     return null;
   }
+}
+
+/** What runs a code block, set by the chat (run.ts). */
+type Runner = { can: (language: string) => boolean; run: (code: string, language: string) => HTMLElement };
+let runner: Runner | null = null;
+export function setRunner(next: Runner) {
+  runner = next;
 }
 
 /** Long blocks fold so a wall of code never swallows the reply. */
@@ -181,10 +195,33 @@ function codeBlock(code: string, language: string): HTMLElement {
     wrapToggle.setAttribute("aria-pressed", String(wrapped));
   });
   actions.append(wrapToggle, copyButton(code));
-  head.append(el("span", "", `${language || "Code"} · ${lines} ${lines === 1 ? "line" : "lines"}`), actions);
+  const lit = highlight(code, language);
+  const shown = language || lit?.language || "";
+  head.append(el("span", "", `${shown || "Code"} · ${lines} ${lines === 1 ? "line" : "lines"}`), actions);
   const pre = el("pre");
-  pre.append(highlight(code, language) ?? el("code", "", code));
+  pre.append(lit?.node ?? el("code", "", code));
   wrap.append(head, pre);
+  if (runner?.can(shown)) {
+    // Only the user's own click runs it, never something the page did.
+    const go = el("button", "run", "Run");
+    go.type = "button";
+    go.title = "Run this code in an isolated sandbox";
+    go.addEventListener("click", (event) => {
+      if (!event.isTrusted || !runner) return;
+      wrap.querySelector(":scope > .run-result")?.remove();
+      const result = el("div", "run-result");
+      const close = el("button", "", "Clear");
+      close.type = "button";
+      close.addEventListener("click", () => {
+        result.remove();
+        go.textContent = "Run";
+      });
+      result.append(runner.run(code, shown), close);
+      wrap.append(result);
+      go.textContent = "Run again";
+    });
+    actions.prepend(go);
+  }
   return wrap;
 }
 
@@ -361,7 +398,7 @@ function build(tokens: Token[], parent: Node, open: Open) {
   }
 }
 
-/** Builds a `muse-ui` block, or returns null to show it as plain code. */
+/** Builds a `widget` block, or returns null to show it as plain code. */
 export type UiHook = (index: number, source: string, complete: boolean) => HTMLElement | null;
 
 /** A fenced block is closed when its last line is a fence of its own. */
@@ -387,7 +424,7 @@ export function markdown(text: string, open: Open, ui?: UiHook): DocumentFragmen
   };
   for (const token of tokens) {
     const lang = token.type === "code" ? ((token as Tokens.Code).lang ?? "").split(/\s/)[0].toLowerCase() : "";
-    if (lang !== "muse-ui") {
+    if (lang !== "widget") {
       plain.push(token);
       continue;
     }

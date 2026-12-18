@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Page, Switch } from "../components/bits";
 import { useCommand } from "../hooks";
 import { Accounts } from "./Accounts";
@@ -15,42 +15,6 @@ function Option({ title, about, on, onChange }: { title: string; about: string; 
       </div>
       <Switch on={on} onChange={onChange} label={title} />
     </article>
-  );
-}
-
-/** Only in the Linux tab-session mode (gadget/README.md). */
-function TabSharing() {
-  const [state, setState] = useState<{ available: boolean; running: boolean; origin?: string }>({ available: false, running: false });
-  const [error, setError] = useState("");
-  async function share(action: "start" | "stop" | "status") {
-    try {
-      setState(await invoke("gadget_session", { action }));
-      if (action !== "status") setError("");
-    } catch (e) {
-      if (action !== "status") setError(String(e));
-    }
-  }
-  useEffect(() => {
-    void share("status");
-    const timer = setInterval(() => void share("status"), 5000);
-    return () => clearInterval(timer);
-  }, []);
-  if (!state.available) return null;
-  return (
-    <section className="group">
-      <h2>Tab sharing</h2>
-      <div className="list">
-        <article className="item">
-          <div className="item-text">
-            <strong>{state.running ? `Sharing ${state.origin}` : "Share the current tab with Muse"}</strong>
-            <span>{error || "One HTTPS site, up to 10 minutes. Clicks and typing need your approval."}</span>
-          </div>
-          <button className="button small" onClick={() => void share(state.running ? "stop" : "start")}>
-            {state.running ? "Stop sharing" : "Share tab"}
-          </button>
-        </article>
-      </div>
-    </section>
   );
 }
 
@@ -114,7 +78,7 @@ function FullShell({ settings, change }: { settings: Settings; change: (patch: P
           <div className="item-text">
             <strong>Let Muse run shell commands, like SSH</strong>
             <span>
-              Off by default, and separate from SSH access and the folders above. Through the relay only, in Work chats only.
+              Off by default, and separate from the folders above. Through the relay only, in Work chats only.
               Every command asks you first and shows exactly what will run; “this session” covers only that exact command.
               The folders only choose where a command starts: once it runs it can do anything you can, and what it prints goes
               to Muse. sudo is never run. Turning this off stops every running command. Each command is listed under Debug,
@@ -317,9 +281,8 @@ function Relay({ accounts }: { accounts: Account[] }) {
           <div className="item-text">
             <strong>Let Muse reach this app through your relay</strong>
             <span>
-              The app dials out to your relay, so Muse needs no SSH tunnel. Work chats only. Browser and notes tools work
-              with SSH access off; computer tools still need it, your allowed folders, and your OK for writes. Each account
-              has its own slot and secrets. Off until you switch it on.
+              The app dials out to your relay, so Muse needs no tunnel. Work chats only. Computer tools only reach your
+              allowed folders and ask before writes. Each account has its own slot and secrets. Off until you switch it on.
             </span>
           </div>
         </article>
@@ -354,7 +317,6 @@ export function SettingsView({
   onRemove: (id: string) => void;
 }) {
   const [settings, refresh] = useCommand<Settings>("get_settings", {}, "settings://changed");
-  const [bridge] = useCommand<string>("bridge_status");
   const [reset, setReset] = useState("");
   const save = (patch: Partial<Settings>) =>
     settings ? invoke("set_settings", { settings: { ...settings, ...patch } }).then(refresh) : Promise.resolve();
@@ -429,12 +391,6 @@ export function SettingsView({
               onChange={(on) => change({ app_tools: on })}
             />
             <Option
-              title="SSH access"
-              about={`Agents reaching this computer over SSH may drive the app through the bridge, only for a Muse whose open chat is in Work mode. Off refuses them with a clear message. Also /ssh on and /ssh off in a chat. Bridge: ${bridge ?? "off"}.`}
-              on={settings.ssh_access}
-              onChange={(on) => change({ ssh_access: on })}
-            />
-            <Option
               title="Desktop access"
               about="In Work chats, Muse may see and drive your real desktop: screenshot, list and focus windows, click, type, press keys. For native apps (Discord/Vesktop, Signal), file pickers and dialogs the app browser cannot reach. Every action asks you first, showing exactly what will happen; you can Always allow a tool per account. Mouse clicks need ydotool installed with its daemon running. Off by default."
               on={settings.desktop_access}
@@ -443,7 +399,7 @@ export function SettingsView({
             <article className="item">
               <div className="item-text">
                 <strong>Tools you always allow</strong>
-                <span>{reset || "Basic checks like disk space run freely; other programs on this computer ask first. This forgets your “Always allow” answers."}</span>
+                <span>{reset || "Desktop tools you told to stop asking. This forgets your “Always allow” answers, so they ask again."}</span>
               </div>
               <button
                 className="button small"
@@ -463,7 +419,6 @@ export function SettingsView({
       {settings && <ComputerAccess folders={settings.allowed_folders} save={(allowed_folders) => save({ allowed_folders })} />}
       {settings && <FullShell settings={settings} change={change} />}
       <Relay accounts={accounts} />
-      <TabSharing />
       <section className="group">
         <h2>Shortcuts</h2>
         <dl className="shortcuts">
@@ -488,12 +443,6 @@ export function SettingsView({
       <section className="group">
         <h2>About</h2>
         <div className="list">
-          <article className="item">
-            <div className="item-text">
-              <strong>Agent bridge</strong>
-              <span>{bridge === "off" ? "Off. Start Muse with a bridge token to let agents drive it (BRIDGE.md)." : bridge}</span>
-            </div>
-          </article>
           <Updates />
         </div>
       </section>

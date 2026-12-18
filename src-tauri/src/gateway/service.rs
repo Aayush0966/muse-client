@@ -25,7 +25,6 @@ use super::chat::{self, Approval, Message};
 use super::conn::{Call, Gateway};
 use super::error::{Error, Kind, Result};
 use super::progress::{self, Activity, Effect};
-use super::tally;
 use super::{login, ops, routes};
 
 const PAGE_SIZE: u32 = 40;
@@ -71,7 +70,7 @@ pub(crate) struct View {
     messages: Vec<Message>,
     approvals: Vec<Approval>,
     approval_mode: ApprovalMode,
-    /// Work mode: app browser, shared notes, skills, interactive replies.
+    /// Work mode: app browser, the other Muse, skills, interactive replies.
     /// Chat mode: discussion and research, caveman style.
     work_mode: bool,
     /// "connecting", "online", "offline", "expired" or "signed_out".
@@ -89,10 +88,6 @@ pub(crate) struct View {
     activity: Vec<Activity>,
     /// Questions from tools on this computer.
     local: Vec<crate::approvals::Request>,
-    /// How much text this chat moved, estimated.
-    usage: Option<tally::Shown>,
-    /// SSH access is on and this chat is in Work mode.
-    ssh: bool,
     /// Every chat open in this account, in the order opened.
     tabs: Vec<ChatTab>,
     /// This chat is temporary: nothing of it is kept, and closing deletes it.
@@ -398,17 +393,10 @@ impl Account {
 
     /// The view with the live extras.
     fn snapshot(&self, app: &AppHandle) -> View {
-        let settings = crate::agents::settings(app);
-        let app_tools = settings.app_tools;
         let mut view = self
             .change(|t| {
                 let mut view = t.view.clone();
                 let key = apptools::key(view.session.as_deref());
-                view.usage = Some(tally::shown(
-                    &t.memory.usage.get(&key).cloned().unwrap_or_default(),
-                    &t.view.messages,
-                    next_overhead(&t.memory, &key, app_tools),
-                ));
                 view.status = t.statuses.get(&key).filter(|s| s.busy && ops::now_ms() - s.at_ms < STATUS_MS).cloned();
                 let mine: Vec<&Activity> = t.log.iter().filter(|a| a.session == view.session).collect();
                 view.activity = mine[mine.len().saturating_sub(SHOWN_ACTIVITY)..].iter().map(|a| (*a).clone()).collect();
@@ -418,7 +406,6 @@ impl Account {
             })
             .unwrap_or_default();
         view.local = crate::approvals::local_for(app, &self.id);
-        view.ssh = settings.ssh_access && view.work_mode;
         view
     }
 
@@ -438,7 +425,6 @@ impl Account {
                 memory.introduced.remove(s);
                 memory.modes.remove(s);
                 memory.footered.remove(s);
-                memory.usage.remove(s);
             }
             (log, memory)
         }) {
@@ -496,26 +482,6 @@ impl Account {
     }
 }
 
-/// The intro and footer the next message of this chat will carry, as
-/// `send_with` decides it. The intro is also re-sent when tools or skills
-/// change; that is not foreseen here.
-fn next_overhead(memory: &Memory, key: &str, app_tools: bool) -> usize {
-    let work = apptools::work_mode(memory, key);
-    let footer_due = memory.footered.get(key).map(String::as_str) != Some(if work { "work" } else { "chat" });
-    let mut chars = 0;
-    if work && app_tools {
-        if !memory.introduced.contains_key(key) {
-            chars += apptools::introduction(&memory.context, memory.context_counts.0, memory.context_counts.1).chars().count();
-        }
-        if footer_due {
-            chars += apptools::work_footer().chars().count();
-        }
-    } else if !work && footer_due {
-        chars += apptools::chat_footer().chars().count();
-    }
-    chars
-}
-
 /// Something shown beside the messages changed.
 pub(crate) fn publish_all(app: &AppHandle) {
     let accounts: Vec<Arc<Account>> =
@@ -547,44 +513,6 @@ pub(crate) fn approval_mode_now(app: &AppHandle, id: &str) -> ApprovalMode {
     }
 }
 
-/// Is one of this account's chats (`None`: the main one) in Work mode? For the
-/// actions a generated interface asks for (src/genui/actions.rs).
-pub(crate) fn work_mode_of(app: &AppHandle, id: &str, session: Option<&str>) -> bool {
-    let key = apptools::key(session);
-    match existing(app, id) {
-        Some(account) => account.change(|t| apptools::work_mode(&t.memory, &key)).unwrap_or(false),
-        None => apptools::work_mode(&kept(id, "app.json"), &key),
-    }
-}
-
-fn ssh_text(on: bool, work: bool) -> &'static str {
-    match (on, work) {
-        (false, _) => "SSH access is off: agents reaching this computer over SSH are refused. /ssh on turns it on (Work chats only).",
-        (true, true) => "SSH access is on for this Work chat: agents with the bridge token can drive this app over SSH. /ssh off turns it off.",
-        (true, false) => "SSH access is on in Settings, but this chat is in Chat mode, so it is off here. Switch to Work to use it.",
-    }
-}
-
-/// /ssh, /ssh on and /ssh off from the message box. Turning it on needs a
-/// Work chat; turning it off always works.
-#[tauri::command]
-pub(crate) fn chat_ssh(app: AppHandle, webview: tauri::Webview, on: Option<bool>) -> std::result::Result<String, String> {
-    let account = account(&app, &own(&webview)?).map_err(text)?;
-    let work = account.change(|t| t.view.work_mode).unwrap_or(false);
-    let mut settings = crate::agents::settings(&app);
-    match on {
-        Some(true) if !work => {
-            return Err("SSH access works in Work mode only. Switch this chat to Work, then type /ssh on.".into());
-        }
-        Some(on) if on != settings.ssh_access => {
-            settings.ssh_access = on;
-            crate::agents::set_settings(app.clone(), settings.clone())?;
-        }
-        _ => {}
-    }
-    Ok(ssh_text(settings.ssh_access, work).into())
-}
-
 /// Each loaded account's chat state for the Debugger (debug.rs). No
 /// message text, no login: connection, open chat, modes, usage.
 pub(crate) fn debug_state(app: &AppHandle) -> Vec<Value> {
@@ -603,7 +531,6 @@ pub(crate) fn debug_state(app: &AppHandle) -> Vec<Value> {
                     "tabs": tabs(t, Instant::now()),
                     "work_mode": t.view.work_mode,
                     "modes": t.memory.modes,
-                    "usage": t.memory.usage,
                 })
             })
         })
@@ -804,11 +731,6 @@ async fn refresh_background(app: &AppHandle, account: &Account) {
                         if fresh.iter().any(|m| m.role == "user" && m.tool_result.is_none()) {
                             state.rounds = 0;
                         }
-                        let key = apptools::key(session.as_deref());
-                        let counted = t.memory.usage.get(&key).cloned().unwrap_or_default();
-                        let tally = t.memory.usage.entry(key).or_default();
-                        tally.replies(&t.chats[&session].messages);
-                        t.memory_dirty |= *tally != counted;
                         fresh
                     })
                     .unwrap_or_default();
@@ -871,11 +793,6 @@ async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
             }
             let before = t.view.clone();
             let fresh = absorb(t, messages, newest, Instant::now());
-            let key = apptools::key(session.as_deref());
-            let tally = t.memory.usage.entry(key).or_default();
-            let counted = tally.clone();
-            tally.replies(&t.view.messages);
-            t.memory_dirty |= *tally != counted;
             if let Some(name) = name {
                 t.view.name = Some(name);
                 t.view.avatar = avatar_revision(&account.id);
@@ -1081,18 +998,12 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
         entry.done_ms = Some(ops::now_ms());
         entry.state = if outcome.ok { "done" } else { "failed" }.into();
         entry.output = progress::short(&outcome.text);
-        let tool = entry.name.clone();
         account.log(&app, entry);
         if let Some(data) = outcome.image {
             if images.len() < 2 {
                 images.push(ops::Upload { name: "screenshot.png".into(), mime: "image/png".into(), data });
             }
         }
-        // A widget may show this result later, by this reference (src/genui/refs.rs).
-        let title = match outcome.ok.then(|| crate::genui::refs::keep(&account.id, session.as_deref(), &tool, &outcome.text)).flatten() {
-            Some(id) => format!("{title} [data ref: {id}]"),
-            None => title,
-        };
         results.push((title, outcome.ok, outcome.text));
     }
     if !results.is_empty() && !stopped(&account) {
@@ -1106,7 +1017,6 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
         match sent {
             Ok(baseline) => {
                 account.change(|t| {
-                    t.memory.usage.entry(apptools::key(session.as_deref())).or_default().tool_round(answer.chars().count());
                     if t.view.session == session {
                         t.baseline = Some(baseline);
                         t.sent = Some(Instant::now());
@@ -1167,13 +1077,12 @@ async fn sync_context(app: &AppHandle, account: &Account) {
             .filter(|(folder, ..)| installed.contains(folder))
             .map(|(folder, _, title, about)| (folder, title, about))
             .collect();
-        let tools = apptools::tools(app, &account.id);
-        let file = apptools::skill_file(&tools, &skills, crate::relay::skill_url(&account.id).as_deref().map(|url| (url, crate::agents::settings(app).shell_access)));
+        let file = apptools::skill_file(&skills, crate::relay::skill_url(&account.id).as_deref().map(|url| (url, crate::agents::settings(app).shell_access)));
         let mark = apptools::fingerprint(&file);
         if had != mark || !installed.iter().any(|n| n == apptools::SKILL) {
             ops::install_skill(&gateway, apptools::SKILL, &[("SKILL.md".to_string(), file)]).await?;
         }
-        Ok::<_, Error>((mark, (tools.len(), skills.len())))
+        Ok::<_, Error>((mark, (apptools::tool_count(), skills.len())))
     }
     .await;
     match result {
@@ -1473,7 +1382,6 @@ async fn send_with(
     let key = apptools::key(session.as_deref());
     let work = account.change(|t| apptools::work_mode(&t.memory, &key)).unwrap_or(false);
     let mut introduced = None;
-    let mut overhead = 0;
     // Footer only when the mode switches (or first message): repeating it
     // on every message grew history by ~300 chars a turn for no new info.
     let mode_name = if work { "work" } else { "chat" };
@@ -1486,24 +1394,20 @@ async fn send_with(
         let note = apptools::introduction(&hash, tools, skills);
         let mark = apptools::fingerprint(&note);
         if account.change(|t| t.memory.introduced.get(&key) != Some(&mark)) == Some(true) {
-            overhead += note.chars().count();
             add(&mut full, &note);
             introduced = Some(mark);
         }
         if footer_due {
             let footer = apptools::work_footer();
-            overhead += footer.chars().count();
             add(&mut full, &footer);
         }
     } else if !work && footer_due {
         let footer = apptools::chat_footer();
-        overhead += footer.chars().count();
         add(&mut full, &footer);
     }
     let items = ops::items(&gateway, &full, uploads).await?;
     let baseline = ops::send(&gateway, &saved(id).node_id, session.as_deref(), items, in_reply_to).await?;
     account.change(|t| {
-        t.memory.usage.entry(key.clone()).or_default().sent(full.chars().count(), overhead, ops::now_ms());
         if let Some(mark) = introduced {
             t.memory.introduced.insert(key.clone(), mark);
         }
@@ -1614,16 +1518,6 @@ pub(crate) fn chat_work_mode(
     Ok(())
 }
 
-/// Zero this chat's usage meter. Replies already counted stay counted.
-#[tauri::command]
-pub(crate) fn chat_usage_reset(app: AppHandle, webview: tauri::Webview, session: Option<String>) -> std::result::Result<(), String> {
-    let account = account(&app, &own(&webview)?).map_err(text)?;
-    account.change(|t| t.memory.usage.entry(apptools::key(session.as_deref())).or_default().reset(ops::now_ms()));
-    account.persist();
-    account.publish(&app);
-    Ok(())
-}
-
 /// ask_cosmo (relay, limited secret): send `text` into the dedicated
 /// Discord side chat for this account and wait for Cosmo's reply.
 /// Session id is kept in the relay pairing file by relay.rs helpers.
@@ -1652,6 +1546,127 @@ pub(crate) async fn ask_cosmo(app: &AppHandle, id: &str, question: &str) -> std:
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
     Err("no reply in time".into())
+}
+
+/// Accounts answering a question from another Muse right now. One of them
+/// may not ask back while it answers, so two Muses can never wait on each
+/// other, and each answers one question at a time.
+static ANSWERING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// How long `ask_muse` waits for the answer. Below the relay's call timeout.
+const ASK_WAIT: Duration = Duration::from_secs(100);
+
+/// The Muse `to` names: an account id, its label or its Muse's name. With
+/// no name, the one other signed-in account, if there is exactly one.
+fn other_muse(app: &AppHandle, from: &str, to: Option<&str>) -> std::result::Result<String, String> {
+    let others: Vec<String> = account_ids(app).into_iter().filter(|id| id != from && signed_in(id)).collect();
+    let name = |id: &str| status(app, id).1.unwrap_or_else(|| crate::account_label(app, id));
+    let wanted = to.map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty());
+    let found: Vec<&String> = others
+        .iter()
+        .filter(|id| match &wanted {
+            Some(w) => **id == *w || crate::account_label(app, id).to_lowercase() == *w || name(id).to_lowercase() == *w,
+            None => true,
+        })
+        .collect();
+    match found.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] if others.is_empty() => Err("the user has no other signed-in Muse in this app".into()),
+        _ => Err(format!(
+            "say which Muse with \"to\": {}",
+            others.iter().map(|id| name(id)).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// The replies after the last question asked in `session`.
+fn answer_in(messages: &[Message]) -> Option<String> {
+    let asked = messages.iter().rposition(|m| m.role == "user")?;
+    let replies: Vec<&str> = messages[asked..].iter().filter(|m| chat::is_reply(m, i64::MIN)).map(|m| m.text.as_str()).collect();
+    (!replies.is_empty() && messages[asked..].iter().all(|m| m.role != "assistant" || m.done)).then(|| replies.join("\n\n"))
+}
+
+/// One Muse asks another (the `ask_muse` tool). The question goes into a
+/// side chat of the other account, "Asked by <name>", and its answer comes
+/// back as the tool result. With `check`, only the latest answer there is
+/// read, for a question that took longer than the wait.
+pub(crate) async fn ask_muse(
+    app: &AppHandle,
+    from: &str,
+    to: Option<&str>,
+    question: &str,
+    check: bool,
+) -> std::result::Result<String, String> {
+    let to = other_muse(app, from, to)?;
+    let from_name = status(app, from).1.unwrap_or_else(|| crate::account_label(app, from));
+    let to_name = status(app, &to).1.unwrap_or_else(|| crate::account_label(app, &to));
+    let gateway = connected(app, &to).await.map_err(text)?;
+    let mut sessions: HashMap<String, String> = kept(&to, "asked.json");
+    if check {
+        let session = sessions.get(from).ok_or_else(|| format!("you have not asked {to_name} anything yet"))?;
+        let (messages, _) = ops::history(&gateway, Some(session), 15).await.map_err(text)?;
+        return answer_in(&messages).ok_or_else(|| format!("{to_name} has not finished answering yet"));
+    }
+    let question = question.trim();
+    if question.is_empty() {
+        return Err("give a \"question\"".into());
+    }
+    {
+        let mut answering = ANSWERING.lock().map_err(|e| e.to_string())?;
+        if answering.iter().any(|a| a == from) {
+            return Err("you are answering a question from another Muse: answer it yourself instead of asking back".into());
+        }
+        if answering.iter().any(|a| *a == to) {
+            return Err(format!("{to_name} is already answering a question; try again in a minute"));
+        }
+        answering.push(to.clone());
+    }
+    let result = async {
+        let session = match sessions.get(from) {
+            Some(session) => session.clone(),
+            None => {
+                let session = ops::new_session(&gateway).await.map_err(text)?;
+                let _ = ops::rename_session(&gateway, &session, &format!("Asked by {from_name}")).await;
+                sessions.insert(from.to_string(), session.clone());
+                keep(&to, "asked.json", &sessions);
+                session
+            }
+        };
+        let full = format!(
+            "[Question from {from_name}, the user's other Muse, through the Muse desktop app]\n{question}\n\n(Answer here. Your reply goes back to {from_name} as written: complete and to the point, plain text or markdown, no option buttons or widgets.)"
+        );
+        let items = ops::items(&gateway, &full, &[]).await.map_err(text)?;
+        let baseline = ops::send(&gateway, &saved(&to).node_id, Some(&session), items, None).await.map_err(text)?;
+        let end = Instant::now() + ASK_WAIT;
+        let mut settled: Option<(usize, Instant)> = None;
+        while Instant::now() < end {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let (messages, _) = ops::history(&gateway, Some(&session), 15).await.map_err(text)?;
+            let replies: Vec<&Message> = messages.iter().filter(|m| chat::is_reply(m, baseline)).collect();
+            let writing = messages.iter().any(|m| m.role == "assistant" && m.seq > baseline && !m.done);
+            if replies.is_empty() || writing {
+                settled = None;
+                continue;
+            }
+            // A reply in several parts: wait until no new part came for a few seconds.
+            match settled {
+                Some((count, since)) if count == replies.len() && since.elapsed() >= Duration::from_secs(4) => {
+                    let answer: Vec<&str> = replies.iter().map(|m| m.text.as_str()).collect();
+                    return Ok(format!("{to_name} answered:\n\n{}", answer.join("\n\n")));
+                }
+                Some((count, _)) if count == replies.len() => {}
+                _ => settled = Some((replies.len(), Instant::now())),
+            }
+        }
+        Err(format!(
+            "{to_name} has not answered within {} s; it is still working in its chat \"Asked by {from_name}\". Call ask_muse again with \"check\": true for the answer.",
+            ASK_WAIT.as_secs()
+        ))
+    }
+    .await;
+    if let Ok(mut answering) = ANSWERING.lock() {
+        answering.retain(|a| *a != to);
+    }
+    result
 }
 
 pub(crate) async fn connected(app: &AppHandle, id: &str) -> Result<Gateway> {
@@ -1807,7 +1822,7 @@ async fn clear_temp(app: AppHandle, account: Arc<Account>) {
         if ops::delete_session(&gateway, &session).await.is_err() {
             failed.push(session);
         } else {
-            crate::genui::forget_chat(&account.id, &session);
+            crate::widgets::forget_chat(&account.id, &session);
         }
     }
     // Chats made since this run began are still open: keep them listed too.
@@ -1849,7 +1864,7 @@ pub(crate) async fn chat_delete(app: AppHandle, webview: tauri::Webview, session
     });
     let list: Vec<String> = account.change(|t| t.temp.iter().cloned().collect()).unwrap_or_default();
     keep(&account.id, "temp.json", &list);
-    crate::genui::forget_chat(&account.id, &session);
+    crate::widgets::forget_chat(&account.id, &session);
     account.persist();
     if account.view().session.as_deref() == Some(session.as_str()) {
         go_to(&app, &account, None);
@@ -1870,32 +1885,11 @@ pub(crate) async fn chat_search(app: AppHandle, webview: tauri::Webview, query: 
 /// The skills and tools that can be mentioned.
 #[tauri::command]
 pub(crate) async fn chat_library(app: AppHandle, webview: tauri::Webview) -> std::result::Result<Vec<Value>, String> {
-    let id = own(&webview)?;
-    let skills = crate::agents::skill_list(&app)
+    own(&webview)?;
+    Ok(crate::agents::skill_list(&app)
         .into_iter()
-        .map(|(_, name, title, about)| json!({"kind": "skill", "name": name, "title": title, "description": about}));
-    let tools = apptools::tools(&app, &id)
-        .into_iter()
-        .map(|t| json!({"kind": "tool", "name": t.name, "title": t.title, "description": t.description}));
-    Ok(skills.chain(tools).collect())
-}
-
-/// Put text in the other Muse's message box, for the user to send.
-#[tauri::command]
-pub(crate) async fn chat_forward(
-    app: AppHandle,
-    webview: tauri::Webview,
-    to: String,
-    message: String,
-) -> std::result::Result<(), String> {
-    let id = own(&webview)?;
-    let to = crate::sanitize_id(&to);
-    if to == id || !account_ids(&app).contains(&to) {
-        return Err("there is no such other Muse".into());
-    }
-    compose(&app, &to, &message).map_err(text)?;
-    crate::notify::select(&app, &to);
-    Ok(())
+        .map(|(_, name, title, about)| json!({"kind": "skill", "name": name, "title": title, "description": about}))
+        .collect())
 }
 
 /// Answer a question from a tool on this computer, from this Muse's chat.
@@ -2012,16 +2006,6 @@ pub(crate) async fn chat_switch(
     let account = account(&app, &own(&webview)?).map_err(text)?;
     account.change(|t| switch(t, session.filter(|s| !s.is_empty())));
     account.publish(&app);
-    account.wake.notify_one();
-    Ok(())
-}
-
-/// Show one of this account's chats in its chat page: "open original chat"
-/// from the workspace (src/genui/mod.rs).
-pub(crate) async fn open_chat(app: &AppHandle, id: &str, session: Option<String>) -> std::result::Result<(), String> {
-    let account = account(app, id).map_err(text)?;
-    account.change(|t| switch(t, session.filter(|s| !s.is_empty())));
-    account.publish(app);
     account.wake.notify_one();
     Ok(())
 }

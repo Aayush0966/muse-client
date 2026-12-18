@@ -21,7 +21,7 @@ Anyone who holds the caller secret for a paired slot, and anyone who can make Mu
 ### Gates, all of which must hold on every call
 
 1. The relay switch for that account is on (existing).
-2. **Full shell** is on in Settings. It is off by default, it is a separate switch from SSH access and from the allowed folders, and turning it on needs a confirmation that names the risk. It is not set by `/ssh on`, by pairing, or by the Approve all preset.
+2. **Full shell** is on in Settings. It is off by default, it is a separate switch from the allowed folders, and turning it on needs a confirmation that names the risk. It is not set by pairing or by the Approve all preset.
 3. The account's open chat is in Work mode. Chat mode refuses.
 4. The slot's account is the account that owns the job. `shell_poll`, `shell_kill` and `shell_list` see only that account's jobs.
 5. The app tools switch is on and Muse is not paused (existing).
@@ -57,15 +57,14 @@ Each has a test in `shell.rs` or `relay.rs`, run with `cargo test --lib`: git st
 
 ## Goal
 
-Muse, the agent on its cloud computer, reaches the app's browser, shared
-notes and computer tools without an inbound SSH tunnel or bridge port. The
+Muse, the agent on its cloud computer, reaches the app's browser, its other
+Muse and computer tools without an inbound tunnel or open port. The
 app dials out to a relay and keeps one WebSocket open per account. Muse calls
 the relay over HTTPS, and the relay passes each call down that socket. The app
 runs the call with the same code and the same checks as every other path, and
 the result goes back the same way.
 
-The localhost bridge (`bridge.rs`) stays for local and debug use, still
-behind the SSH toggle. Pull mode (```` ```muse-app ```` blocks in chat) is
+Pull mode (```` ```muse-app ```` blocks in chat) is
 unchanged.
 
 ## Rejected: the Muse gateway (T1)
@@ -260,7 +259,7 @@ failed, a user denial included).
 Only these, each mapped to an `apptools::run` request `{"tool", ...params}`:
 
 - Browser: `open`, `read_tab`, `click`, `type`, `inspect`, `screenshot`
-- Notes: `note_get`, `note_append`
+- The other Muse: `ask_muse`
 - Computer: `read_file`, `list_dir`, `write_file`, `edit_file`,
   `run_command`, `git_status`, `git_diff`
 - Full shell: `shell_run`, `shell_poll`, `shell_kill`, `shell_list` (see
@@ -275,13 +274,11 @@ The relay checks only that the name is well formed. The app owns the list.
 2. `id` well formed, and not running or among the last 256 answered.
 3. The tool is on the list.
 4. The account's open chat is in Work mode. Chat mode refuses every call.
-5. **Computer tools only:** the SSH access switch is on. Browser, notes,
-   `attention` and `ping` do not depend on it. The bridge's all-or-nothing
-   SSH gate blocked browser work over SSH; the relay keeps the gates split.
+5. **Computer tools only:** they reach only the allowed folders (none by
+   default), as in chat.
 6. At most 2 running and 16 waiting, and 60 a minute (`busy`).
-7. **Shell tools only:** the Full shell switch is on (not SSH access). They run
-   in `shell.rs` and never in `apptools::run`, so chat blocks and the
-   localhost bridge cannot reach them.
+7. **Shell tools only:** the Full shell switch is on. They run in `shell.rs`
+   and never in `apptools::run`, so chat blocks cannot reach them.
 8. Other tools: `apptools::run(app, account, request, approval_mode_now(app, account), true)` — the open chat's approval mode, so "Approve all in chat" covers relay calls too. App-tools
    switch, pause, folder allowlist, secret files refused, `sudo` never,
    approvals follow the chat's mode; destructive commands always ask. Result caps (4 000 chars
@@ -316,8 +313,7 @@ slot runs as Cosmo, and Cosmo's caller secret is refused by Bona's slot.
 What a holder of a slot's caller secret can do:
 
 - Anything Muse can do in a Work chat of that account: act in its page tabs,
-  read and append the shared notes, and, with SSH access on, use computer
-  tools inside the allowed folders. Destructive commands still ask the user;
+  ask its other Muse, and use computer tools inside the allowed folders. Destructive commands still ask the user;
   other writes and commands follow the open chat's approval mode.
 - It cannot act in a chat tab, reach another account, run `sudo`, read secret
   files, leave the allowed folders, skip an approval, call unlisted tools, or
@@ -332,7 +328,7 @@ Limits: 60 calls a minute per slot (relay and app), 2 running and 16 waiting
 in the app, 8 open approval prompts (existing), 2 MiB per call, results at
 most 12 000 characters plus one screenshot.
 
-Off switches: relay switch per account, SSH toggle (computer tools), Pause
+Off switches: relay switch per account, no allowed folders (computer tools), Pause
 Muse, and revoke.
 
 ## Setup the user runs

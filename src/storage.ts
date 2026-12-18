@@ -1,9 +1,7 @@
-import type { Account, AttachedFile } from "./types";
+import type { Account } from "./types";
 
 export const STORAGE_ACCOUNTS = "muse-client.accounts";
 export const STORAGE_ACTIVE = "muse-client.activeId";
-export const STORAGE_SPLIT = "muse-client.split";
-export const STORAGE_ATTACHED = "muse-client.attached";
 // Must match SIDEBAR_WIDTH in src-tauri/src/lib.rs.
 export const SIDEBAR_WIDTH_PX = 256;
 // Must match TABSTRIP_HEIGHT in src-tauri/src/lib.rs.
@@ -28,32 +26,6 @@ export function loadAccounts(): Account[] {
     { id: crypto.randomUUID(), label: "Account 1" },
     { id: crypto.randomUUID(), label: "Account 2" },
   ];
-}
-
-export function loadAttached(): AttachedFile[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_ATTACHED);
-    if (raw) {
-      const parsed = JSON.parse(raw) as unknown;
-      if (Array.isArray(parsed)) {
-        return parsed.filter(
-          (f): f is AttachedFile =>
-            !!f && typeof (f as AttachedFile).path === "string" && typeof (f as AttachedFile).name === "string",
-        );
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return [];
-}
-
-export function loadBool(key: string): boolean {
-  try {
-    return localStorage.getItem(key) === "true";
-  } catch {
-    return false;
-  }
 }
 
 export function isNewTabUrl(url: string): boolean {
@@ -91,12 +63,6 @@ export function faviconFor(url: string): string | null {
     return null;
   }
 }
-
-export function fileName(path: string): string {
-  const parts = path.split("/");
-  return parts[parts.length - 1] || path;
-}
-
 
 /** Each Muse keeps one colour everywhere, so you can tell whose work is whose. */
 const MUSE_HUES = ["#9db4ff", "#f2a7c3", "#86d3b1", "#cdb0f7", "#8fd0e6", "#e6c98f"];

@@ -82,12 +82,10 @@ export function Sidebar({
   tabs,
   approvals,
   view,
-  split,
   badges,
   onShow,
   onNewTab,
   onView,
-  onSplit,
   onPalette,
 }: {
   accounts: Account[];
@@ -96,18 +94,15 @@ export function Sidebar({
   tabs: TabStatus[];
   approvals: Approval[];
   view: View | null;
-  split: boolean;
   badges: Partial<Record<View, number>>;
   onShow: (tabId: string, accountId: string) => void;
   onNewTab: (accountId: string) => void;
   onView: (view: View) => void;
-  onSplit: () => void;
   onPalette: () => void;
 }) {
   const paused = tabs.some((t) => t.takeover);
   const NAV: { view: View; label: string }[] = [
     { view: "skills", label: "Skills" },
-    { view: "shared", label: "Shared" },
     { view: "usage", label: "Usage" },
     { view: "settings", label: "Settings" },
     { view: "debug", label: "Debug" },
@@ -119,16 +114,6 @@ export function Sidebar({
           <Icon name="search" size={14} />
           <span>Search</span>
           <kbd>Ctrl K</kbd>
-        </button>
-        <button
-          className={`icon-button${split ? " on" : ""}`}
-          disabled={accounts.length < 2}
-          onClick={onSplit}
-          title={split ? "Show one Muse" : "Show two Muses side by side"}
-          aria-label="Split view"
-          aria-pressed={split}
-        >
-          <Icon name="split" />
         </button>
         <button
           className={`icon-button${paused ? " warn" : ""}`}
@@ -174,13 +159,12 @@ export function Sidebar({
               {pages.map((t) => {
                 const title = t.title || shortUrl(t.url) || "New tab";
                 const tone = t.attention ? "wait" : t.unseen ? "new" : "";
-                const holder = t.claimed_by && accounts.find((x) => x.id === t.claimed_by)?.label;
                 return (
                   <div key={t.tab_id} className={`tab${onScreen && t.shown ? " shown" : ""}${t.asleep ? " asleep" : ""}`}>
                     <button
                       className="row-main"
                       onClick={() => onShow(t.tab_id, a.id)}
-                      title={[shortUrl(t.url), holder ? `Claimed by ${holder}` : "", t.asleep ? "Asleep" : ""].filter(Boolean).join("\n")}
+                      title={[shortUrl(t.url), t.asleep ? "Asleep" : ""].filter(Boolean).join("\n")}
                     >
                       <Favicon url={t.url} />
                       <span className="tab-text">

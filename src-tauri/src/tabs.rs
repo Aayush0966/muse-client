@@ -1,7 +1,7 @@
 // Per-tab state for the sidebar Tabs panel and the pane tab strips. A tab
 // is an account's chat (id = account id) or a page tab (pages.rs). Kept per
-// tab: when the bridge last acted on it ("Muse is working"), whether the
-// user has taken it over (the bridge then refuses to act on it; BRIDGE.md),
+// tab: when Muse last acted on it ("Muse is working"), whether the
+// user has taken it over (Muse is then refused there; browser.rs),
 // whether Muse opened it and the user has not looked yet, and a "Muse
 // needs you" request. In memory only; it resets when the app restarts.
 //
@@ -15,13 +15,12 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-/// A tab shows "Muse is working" this long after the last bridge action.
+/// A tab shows "Muse is working" this long after Muse's last action there.
 const WORKING_FOR: Duration = Duration::from_secs(5);
 /// How long an idle "Last here" mark stays on a tab.
 const LAST_HERE_FOR: Duration = Duration::from_secs(10 * 60);
 const MONITOR_INTERVAL: Duration = Duration::from_millis(1000);
 pub(crate) const TAKEOVER_ERROR: &str = "tab is in user takeover";
-pub(crate) const CLAIMED_ERROR: &str = "tab is claimed by the other Muse";
 const CHANGED_EVENT: &str = "tabs://changed";
 
 #[derive(Default)]
@@ -47,15 +46,13 @@ struct Tab {
     attention: Option<String>,
     /// A chat's title changed while nobody was looking at it.
     unread: bool,
-    /// The agent (account id) that claimed this tab (agents.rs).
-    claimed_by: Option<String>,
 }
 
 #[derive(Default)]
 struct Inner {
     tabs: HashMap<String, Tab>,
     next_action: u64,
-    /// Per-Muse tab the bridge acted on most recently, and when
+    /// Per-Muse tab Muse acted on most recently, and when
     /// (`muse_account_id -> (tab_id, at)`). Shown as "Last here".
     muse_tabs: HashMap<String, (String, Instant)>,
     /// "Last here" marks from before this moment are hidden: the user
@@ -107,8 +104,6 @@ pub(crate) struct TabStatus {
     asleep: bool,
     /// The chat changed while the user was not looking (tray dot).
     unread: bool,
-    /// The agent (account id) that claimed the tab, if any.
-    claimed_by: Option<String>,
     /// A chat tab's account has a login.
     signed_in: bool,
     /// Changes with the Muse's picture (chat tabs).
@@ -133,33 +128,25 @@ pub(crate) fn needs_user(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-fn event(kind: &str, data: serde_json::Value) {
-    super::bridge::publish(kind, data);
-}
-
 fn with<T>(app: &AppHandle, f: impl FnOnce(&mut Inner) -> T) -> Option<T> {
     let state = app.state::<Tabs>();
     let mut inner = state.0.lock().ok()?;
     Some(f(&mut inner))
 }
 
-/// Called by the bridge before it acts on `id`: refuses while the user has
+/// Called before Muse acts on `id`: refuses while the user has
 /// the tab, otherwise records the action. Check and record happen under
 /// one lock, so a takeover cannot slip in between them.
 pub(crate) fn begin_action(
     app: &AppHandle,
     id: &str,
-    agent: Option<&str>,
     action: &'static str,
 ) -> Result<Action, &'static str> {
-    let actor = actor_for(app, id, agent);
+    let actor = super::pages::account_of(app, id).unwrap_or_else(|| id.to_string());
     let token = with(app, |inner| {
         let tab = inner.tabs.entry(id.to_string()).or_default();
         if tab.takeover {
             return Err(TAKEOVER_ERROR);
-        }
-        if tab.claimed_by.as_deref().is_some_and(|owner| Some(owner) != agent) {
-            return Err(CLAIMED_ERROR);
         }
         inner.next_action += 1;
         tab.active.insert(inner.next_action, (actor.clone(), action));
@@ -170,20 +157,13 @@ pub(crate) fn begin_action(
     .ok_or("could not read tab state")??;
     super::pages::touch(app, &[id.to_string()]);
     changed(app);
-    Ok(Action { app: app.clone(), tab: id.to_string(), actor, token })
-}
-
-pub(crate) fn actor_for(app: &AppHandle, id: &str, agent: Option<&str>) -> String {
-    agent.filter(|actor| super::pages::account_of(app, actor).as_deref() == Some(*actor))
-        .map(String::from)
-        .unwrap_or_else(|| super::pages::account_of(app, id).unwrap_or_else(|| id.to_string()))
+    Ok(Action { app: app.clone(), tab: id.to_string(), token })
 }
 
 /// Keep the action visible while it runs, including slow page loads and waits.
 pub(crate) struct Action {
     app: AppHandle,
     tab: String,
-    pub(crate) actor: String,
     token: u64,
 }
 
@@ -207,66 +187,6 @@ pub(crate) fn muse_name(app: &AppHandle, actor: &str) -> String {
         .unwrap_or_else(|| super::account_label(app, actor))
 }
 
-/// Claim a tab for one agent, so the other Muse's actions on it get 409.
-/// Returns the current owner when someone else holds it.
-pub(crate) fn claim(app: &AppHandle, id: &str, agent: &str) -> Result<(), String> {
-    let result = with(app, |inner| {
-        let tab = inner.tabs.entry(id.to_string()).or_default();
-        match &tab.claimed_by {
-            Some(owner) if owner != agent => Err(owner.clone()),
-            _ => {
-                tab.claimed_by = Some(agent.to_string());
-                Ok(())
-            }
-        }
-    })
-    .ok_or_else(|| "could not read tab state".to_string())?;
-    if result.is_ok() {
-        event("claimed", serde_json::json!({"tab_id": id, "agent": agent}));
-        changed(app);
-    }
-    result.map_err(|owner| format!("tab {id} is claimed by {owner}"))
-}
-
-/// Release a claim. Only its owner can, unless `force` (the user).
-pub(crate) fn unclaim(app: &AppHandle, id: &str, agent: Option<&str>) -> Result<(), String> {
-    let ok = with(app, |inner| match inner.tabs.get_mut(id) {
-        Some(tab) if agent.is_none() || tab.claimed_by.as_deref() == agent => {
-            tab.claimed_by = None;
-            true
-        }
-        Some(tab) => tab.claimed_by.is_none(),
-        None => true,
-    })
-    .unwrap_or(false);
-    if !ok {
-        return Err(format!("tab {id} is claimed by another agent"));
-    }
-    event("released", serde_json::json!({"tab_id": id}));
-    changed(app);
-    Ok(())
-}
-
-/// A page tab went to sleep or woke up (pages.rs).
-pub(crate) fn slept(app: &AppHandle, id: &str, asleep: bool) {
-    event(if asleep { "tab_asleep" } else { "tab_woke" }, serde_json::json!({"tab_id": id}));
-    changed(app);
-}
-
-/// Call a specific Muse (`agent`) to work on tab `id`: clears takeover,
-/// sets `muse_here` and `last_used` on `id`, and touches sleep timer.
-pub(crate) fn summon(app: &AppHandle, id: &str, agent: &str) {
-    with(app, |inner| {
-        let tab = inner.tabs.entry(id.to_string()).or_default();
-        tab.takeover = false;
-        tab.attention = None;
-        tab.last_used = Some(Instant::now());
-        inner.muse_tabs.insert(agent.to_string(), (id.to_string(), Instant::now()));
-    });
-    super::pages::touch(app, &[id.to_string()]);
-    changed(app);
-}
-
 /// Refuses to open a new tab while the user has paused every tab.
 pub(crate) fn may_open(app: &AppHandle) -> Result<(), &'static str> {
     match with(app, |inner| inner.all_paused) {
@@ -277,7 +197,7 @@ pub(crate) fn may_open(app: &AppHandle) -> Result<(), &'static str> {
 }
 
 /// A new page tab: `unseen` marks one opened in the background.
-pub(crate) fn page_opened(app: &AppHandle, id: &str, account: &str, actor: Option<&str>, unseen: bool) {
+pub(crate) fn page_opened(app: &AppHandle, id: &str, actor: Option<&str>, unseen: bool) {
     let by_muse = actor.is_some();
     with(app, |inner| {
         let tab = inner.tabs.entry(id.to_string()).or_default();
@@ -288,10 +208,6 @@ pub(crate) fn page_opened(app: &AppHandle, id: &str, account: &str, actor: Optio
             inner.muse_tabs.insert(actor.to_string(), (id.to_string(), Instant::now()));
         }
     });
-    event(
-        "tab_opened",
-        serde_json::json!({"tab_id": id, "account_id": account, "by_muse": by_muse}),
-    );
     changed(app);
 }
 
@@ -305,7 +221,6 @@ pub(crate) fn mark_unread(app: &AppHandle, id: &str) {
     })
     .unwrap_or(false);
     if newly {
-        event("unread", serde_json::json!({"tab_id": id}));
         changed(app);
     }
 }
@@ -349,7 +264,6 @@ pub(crate) fn forget(app: &AppHandle, id: &str) {
         inner.tabs.remove(id);
         inner.muse_tabs.retain(|_, (tab, _)| tab != id);
     });
-    event("tab_closed", serde_json::json!({"tab_id": id}));
     changed(app);
 }
 
@@ -377,7 +291,6 @@ fn set_web_status(app: &AppHandle, id: &str, web_working: bool, muse_name: Optio
         with(app, |inner| apply_web_status(inner, id, web_working, muse_name))
             .unwrap_or((false, false));
     if working_changed {
-        event("tab_working", serde_json::json!({"tab_id": id, "working": web_working}));
     }
     if did_change {
         changed(app);
@@ -467,7 +380,6 @@ pub(crate) fn request_attention(app: &AppHandle, id: &str, message: String) {
     with(app, |inner| {
         inner.tabs.entry(id.to_string()).or_default().attention = Some(message.clone());
     });
-    event("attention", serde_json::json!({"tab_id": id, "message": message}));
     changed(app);
 }
 
@@ -511,7 +423,7 @@ fn tab_muses(inner: &Inner, id: &str, now: Instant) -> Vec<MuseActivity> {
     muses
 }
 
-/// Of `candidates`, the tab the bridge used most recently, if any.
+/// Of `candidates`, the tab Muse used most recently, if any.
 pub(crate) fn last_used(app: &AppHandle, candidates: &[String]) -> Option<String> {
     with(app, |inner| {
         candidates
@@ -527,32 +439,17 @@ pub(crate) fn in_takeover(app: &AppHandle, id: &str) -> bool {
     with(app, |inner| inner.tabs.get(id).is_some_and(|t| t.takeover)).unwrap_or(false)
 }
 
-pub(crate) fn takeover_ids(app: &AppHandle) -> Vec<String> {
-    let mut ids = with(app, |inner| {
-        inner
-            .tabs
-            .iter()
-            .filter(|(_, t)| t.takeover)
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
-    ids.sort();
-    ids
-}
 
 /// Webview hooks: remember the page title, and refresh the panel on loads.
 pub(crate) fn title_changed(app: &AppHandle, label: &str, title: String) {
     // Labels are "muse-<tab id>" (lib.rs webview_label).
     let Some(id) = label.strip_prefix("muse-") else { return };
     with(app, |inner| inner.tabs.entry(id.to_string()).or_default().title = Some(title.clone()));
-    event("tab_title", serde_json::json!({"tab_id": id, "title": title}));
     changed(app);
 }
 
-pub(crate) fn page_loaded(app: &AppHandle, label: &str, url: &str) {
+pub(crate) fn page_loaded(app: &AppHandle, label: &str) {
     if let Some(id) = label.strip_prefix("muse-") {
-        event("tab_loaded", serde_json::json!({"tab_id": id, "url": url}));
         if super::pages::is_page_id(id) {
             super::pages::save(app);
             // A new document starts without the veil: put it back.
@@ -657,7 +554,6 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
                     attention: tab.and_then(|t| t.attention.clone()),
                     asleep: sleeping.is_some(),
                     unread: tab.is_some_and(|t| t.unread),
-                    claimed_by: tab.and_then(|t| t.claimed_by.clone()),
                 }
             })
             .collect()
@@ -683,17 +579,16 @@ fn set_takeover(app: &AppHandle, ids: &[String], on: bool) {
     });
     for id in ids {
         if on && super::pages::is_page_id(id) {
-            super::bridge::clear_cursor(app, id);
+            super::browser::clear_cursor(app, id);
             with(app, |inner| inner.tabs.entry(id.clone()).or_default().veiled = false);
             run_veil(app, id, false);
         }
-        event(if on { "takeover" } else { "handed_back" }, serde_json::json!({"tab_id": id}));
     }
     changed(app);
 }
 
 /// Fixed scripts (no data in them). The veil sits over a page tab while Muse
-/// works in it: real mouse, touch and key input is swallowed, but the bridge's
+/// works in it: real mouse, touch and key input is swallowed, but Muse's
 /// own synthetic events (isTrusted false) pass. The user's way out is the
 /// "Take over" button in the toolbar, which this page cannot press.
 const VEIL_ON: &str = r#"(()=>{try{
@@ -732,7 +627,7 @@ pub(crate) fn veil_tab(app: AppHandle, tab_id: String, on: bool) {
     }
 }
 
-/// "Take over": the bridge refuses actions on this tab until `release_tab`.
+/// "Take over": Muse is refused on this tab until `release_tab`.
 /// `tab_id` is an account id (its chat) or a page tab id.
 #[tauri::command]
 pub(crate) fn take_over_tab(app: AppHandle, tab_id: String) {
