@@ -16,8 +16,6 @@
     "allow-chat-decide",
     "allow-chat-approval-mode",
     "allow-chat-work-mode",
-    "allow-chat-usage-reset",
-    "allow-chat-ssh",
     "allow-chat-file",
     "allow-chat-save",
     "allow-chat-open",
@@ -34,16 +32,11 @@
     "allow-chat-delete",
     "allow-chat-search",
     "allow-chat-library",
-    "allow-chat-forward",
     "allow-chat-local-decide",
     "allow-chat-clipboard-image",
-    "allow-genui-metrics",
-    "allow-genui-state-load",
-    "allow-genui-state-save",
-    "allow-genui-state-delete",
-    "allow-genui-pin",
-    "allow-genui-ref",
-    "allow-genui-action",
-    "allow-widget-put"
+    "allow-widget-put",
+    "allow-widget-state-load",
+    "allow-widget-state-save",
+    "allow-code-run"
   ]
 }

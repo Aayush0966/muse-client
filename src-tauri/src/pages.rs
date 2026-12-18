@@ -3,7 +3,7 @@
 // Every account has one "chat" tab (its muse.ai webview, id = account id).
 // A page tab is another child webview, id "page-<n>", that belongs to one
 // account and shares that account's profile directory, so it has the same
-// cookies and logins. Muse opening a website (bridge /navigate or /open_tab)
+// cookies and logins. Muse opening a website (the open tool)
 // always creates a NEW page tab directly below the tab the account's pane
 // was showing, and shows it; the tab it was opened from (usually the chat)
 // is never navigated and stays right above it.
@@ -14,7 +14,7 @@
 //
 // SLEEP: a page tab nobody has looked at or used for SLEEP_AFTER gives up
 // its webview (the biggest memory cost) and keeps only its URL. It wakes,
-// at the same URL, when it is shown or the bridge acts on it. Page tabs
+// at the same URL, when it is shown or Muse acts on it. Page tabs
 // are saved to <app_data>/pages.json and come back asleep after a restart.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -36,7 +36,7 @@ pub(crate) struct Page {
     /// Last URL seen while awake, so saving still works after the
     /// webview is closed (exit) or before it reports a URL.
     pub(crate) last_url: Option<String>,
-    /// When the tab was last on screen or used by the bridge.
+    /// When the tab was last on screen or used by Muse.
     pub(crate) last_active: Instant,
 }
 
@@ -174,7 +174,7 @@ pub(crate) fn open_url(
     // Shown in a pane that is not on screen still counts as unseen.
     let on_screen = show
         && state.visible_ids.lock().is_ok_and(|v| v.contains(&account));
-    super::tabs::page_opened(app, &id, &account, actor, !on_screen);
+    super::tabs::page_opened(app, &id, actor, !on_screen);
     if show {
         self::show(app, &id)?;
         if focus {
@@ -201,10 +201,6 @@ pub(crate) fn open(
 /// Open a new built-in New Tab page directly below the tab `account`'s pane
 /// currently shows, show it, and focus it so the user can type right away.
 pub(crate) fn open_blank(app: &AppHandle, account: &str) -> Result<String, String> {
-    #[cfg(target_os = "linux")]
-    if super::tab_session::requested() {
-        return Err("new tabs are disabled in tab-session mode".into());
-    }
     let account = super::sanitize_id(account);
     let below = shown_tab(app, &account);
     open_url(
@@ -223,7 +219,7 @@ fn next_id(app: &AppHandle) -> String {
     format!("{PAGE_PREFIX}{n}")
 }
 
-/// Mark tabs as in use now (on screen, or acted on by the bridge).
+/// Mark tabs as in use now (on screen, or acted on by Muse).
 pub(crate) fn touch(app: &AppHandle, ids: &[String]) {
     if let Ok(mut pages) = app.state::<AppState>().pages.lock() {
         let now = Instant::now();
@@ -259,7 +255,7 @@ pub(crate) fn wake(app: &AppHandle, tab: &str) -> Result<(), String> {
             p.last_active = Instant::now();
         }
     }
-    super::tabs::slept(app, tab, false);
+    super::tabs::changed(app);
     Ok(())
 }
 
@@ -296,7 +292,7 @@ pub(crate) fn sleep_idle(app: &AppHandle) {
             }
         }
         let _ = wv.close();
-        super::tabs::slept(app, &id, true);
+        super::tabs::changed(app);
     }
 }
 

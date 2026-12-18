@@ -1,7 +1,7 @@
 // Letting Muse use this app. Muse is told, in the chat and in a skill file on
 // its own computer, to write a ```muse-app block when it wants something done
-// here. The app runs it with the same checks as a bridge call (a program on
-// the laptop asks the user first) and sends the result back as a message.
+// here. The app runs it (a program on the laptop asks the user first) and
+// sends the result back as a message.
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 use tauri::AppHandle;
 
 use super::chat::{self, Message};
-use crate::agents::Permission;
 
 /// The folder of the instructions on the Muse computer.
 pub const SKILL: &str = "muse-client-app";
@@ -46,13 +45,10 @@ pub struct Memory {
     /// is sent only when the mode switches, not on every message.
     #[serde(default)]
     pub footered: HashMap<String, String>,
-    /// Chat -> how much text it moved (gateway/tally.rs).
-    #[serde(default)]
-    pub usage: HashMap<String, super::tally::Tally>,
 }
 
-/// Is this chat in Work mode? Work chats use the app browser, the shared
-/// notes, the user's skills and tools, and interactive replies. Chat chats
+/// Is this chat in Work mode? Work chats use the app browser, the other
+/// Muse, the user's skills and tools, and interactive replies. Chat chats
 /// are plain discussion and research in Muse's own browser, caveman style.
 pub fn work_mode(memory: &Memory, key: &str) -> bool {
     match memory.modes.get(key).map(String::as_str) {
@@ -92,34 +88,9 @@ pub fn due(mark: Option<i64>, messages: &[Message], newest: i64, now_ms: i64) ->
     (requests, mark.max(settled))
 }
 
-/// A tool of the app as Muse should know it.
-pub struct Tool {
-    pub name: String,
-    pub title: String,
-    pub description: String,
-    pub params: Vec<(String, String)>,
-    pub asks: bool,
-}
-
-/// The saved tools this account may use.
-pub fn tools(app: &AppHandle, account: &str) -> Vec<Tool> {
-    crate::agents::plugins(app)
-        .0
-        .into_iter()
-        .filter_map(|p| {
-            let permission = crate::agents::permission(app, Some(account), &p);
-            if permission == Permission::Off {
-                return None;
-            }
-            Some(Tool {
-                params: p.params.iter().map(|(name, spec)| (name.clone(), spec.label().to_string())).collect(),
-                title: if p.title.is_empty() { p.name.clone() } else { p.title.clone() },
-                description: p.description.clone(),
-                asks: permission == Permission::Ask,
-                name: p.name,
-            })
-        })
-        .collect()
+/// How many tools the skill file lists.
+pub fn tool_count() -> usize {
+    crate::browser::APP_ACTIONS.len() + 1 + crate::computer::TOOLS.len() + crate::desktop::TOOLS.len()
 }
 
 const HOW: &str = r#"Write a fenced code block with the language muse-app in your reply, holding one JSON object (or a list of them):
@@ -137,22 +108,13 @@ const FORMATS: &str = r#"Reply in whatever format fits the answer, not always ma
 
 - Plain text. Short, casual replies need no formatting at all.
 - Markdown: headings, lists, task lists, tables, and callouts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`). Tables scroll inside the reply.
-- Code blocks with a language. They scroll inside the reply, both ways, with Copy and Wrap buttons, so long code is fine. Never shorten code just to fit the chat.
+- Code blocks with a language. They are highlighted and scroll inside the reply, with Copy, Wrap and Run buttons, so long code is fine. Never shorten code just to fit the chat. Run plays HTML, CSS and browser JavaScript in a sandbox, and runs Python, Node, shell and similar scripts on the user's computer in an isolated sandbox with no network and no access to their files, so a runnable example beats a description.
 - Option buttons (MCQ), when the user has to choose between a few clear answers. Asking with buttons beats asking in text.
-- An HTML widget, for anything visual or interactive: a chart, a comparison, a slider, a drawing canvas, a small calculator, a diagram, a form. Scripts run in a sandbox with no access to the app or the chat, so keep it self-contained with no outside requests, and send the height so it fits: parent.postMessage({height: document.body.scrollHeight}, "*"). An HTML widget cannot send an answer back, so when you need the user's choice, use option buttons.
+- An HTML widget, for anything visual or interactive: a chart, a comparison, a slider, a checklist, a drawing canvas, a small calculator, a diagram, a quiz. Send it as a ```html code block holding a whole small page: the app draws it right in the reply. Scripts run in a sandbox with no access to the app or the chat, so keep it self-contained with no outside requests. The height follows the page by itself. To keep state (ticks, inputs, scores) across reloads, read it with `const s = window.hatchWidget.getState({...defaults})` and save it with `window.hatchWidget.setState(s)`; the app keeps it per widget. A widget cannot send an answer back, so when you need the user's choice, use option buttons.
 - Attached files. A long document is better as an attached markdown or PDF file than a wall of chat text: it opens in a wide scrolling sidebar. Images show in the chat; audio and video play there.
 - A voice note, when hearing it beats reading it.
 
 Mix formats in one reply when that helps: a short plain answer, then a table, then option buttons."#;
-
-/// Generated interfaces, in brief. The full guide is the `muse-genui` skill.
-const GENUI: &str = r#"Use a `muse-ui` fenced block for a chart, diagram, calculator, quiz, system monitor or planner that beats words. Simple answers stay plain text. Several blocks may sit between normal Markdown.
-
-```muse-ui
-{"type":"chart","variant":"bar","title":"Sales","data":[["Jan",12],["Feb",18]]}
-```
-
-A document has state and a UI: `{"v":1,"state":{"n":5},"derive":{"d":"n*2"},"ui":{"type":"vstack","children":[{"type":"slider","id":"n","min":0,"max":10},{"type":"metric","label":"Double","value":"{{ d }}"}]}}`. Controls keep their value under their `id`; `{{ expression }}` reads it. Never invent data: use real numbers, label examples, and use `system_monitor` for this computer's live state. Read the `muse-genui` skill for components, expressions, actions and data refs before writing anything beyond a simple chart. Follow the user's reply style note if one is attached."#;
 
 const PAGE_TOOLS: &str = r#"| tool | arguments |
 |---|---|
@@ -169,27 +131,14 @@ const PAGE_TOOLS: &str = r#"| tool | arguments |
 | list_tabs, close_tab, back, forward, reload | tab_id? |
 | attention | message. Asks the user to look, for a sign-in or CAPTCHA |
 | ask | message. A yes or no question to the user |
-| notes; note_get (key, section? — one markdown heading's section only); note_append (key, text); note_set (key, value, if_at?) | notes shared with the user's other Muse; append updates, replace only with if_at from a fresh read |
-| accounts | the user's accounts and their ids |
-| handoff | to_account_id, message, deliver?: "chat". Passes work to the other Muse |"#;
+| ask_muse | question; to? (the other Muse's name, needed only with three or more); check? (true reads an answer that took longer than the wait). Asks the user's other Muse and gives you its answer |"#;
 
 /// The skill file kept on the Muse computer. `skills` are the ones the user
 /// added: (folder, title, description).
-pub fn skill_file(tools: &[Tool], skills: &[(String, String, String)], relay: Option<(&str, bool)>) -> String {
+pub fn skill_file(skills: &[(String, String, String)], relay: Option<(&str, bool)>) -> String {
     let mut out = format!(
-        "---\nname: {SKILL}\ndescription: Work mode in the user's Muse desktop app: their browser, shared notes, skills, tools and interactive replies. Read this before any website visit, check, login or form, before shared work, and whenever a skill or tool might fit.\n---\n\n# The user's Muse desktop app\n\n{RULES}\n\n## Reply formats\n\n{FORMATS}\n\n## Asking the app\n\n{HOW}\n\n## Generated interfaces\n\n{GENUI}\n\n## Browser tools\n\nThese act in tabs of the user's app. They never touch the chat.\n\n{PAGE_TOOLS}\n\n## Tools on the user's computer\n\nPass arguments under \"params\", for example {{\"tool\": \"git-status\", \"params\": {{\"repo\": \"~/project\"}}}}.\n\n"
+        "---\nname: {SKILL}\ndescription: Work mode in the user's Muse desktop app: their browser, their other Muse, skills, tools and interactive replies. Read this before any website visit, check, login or form, and whenever a skill or tool might fit.\n---\n\n# The user's Muse desktop app\n\n{RULES}\n\n## Reply formats\n\n{FORMATS}\n\n## Asking the app\n\n{HOW}\n\n## Browser tools\n\nThese act in tabs of the user's app. They never touch the chat.\n\n{PAGE_TOOLS}\n"
     );
-    for tool in tools {
-        let params: Vec<String> = tool.params.iter().map(|(n, label)| format!("{n} ({label})")).collect();
-        out.push_str(&format!(
-            "- `{}`: {}. {}{}{}\n",
-            tool.name,
-            tool.title,
-            tool.description,
-            if params.is_empty() { String::new() } else { format!(" Params: {}.", params.join(", ")) },
-            if tool.asks { " The user is asked first." } else { "" },
-        ));
-    }
     out.push_str("\n## Computer tools (Work mode)\n\nFiles and commands on the user's computer, inside folders they allowed. Names only here: send {\"tool\": \"computer_help\"} for arguments and the allowed folders before first use.\n\n");
     for (name, about) in crate::computer::TOOLS {
         out.push_str(&format!("- `{name}`: {about}\n"));
@@ -217,7 +166,7 @@ pub fn skill_file(tools: &[Tool], skills: &[(String, String, String)], relay: Op
 const RULES: &str = r#"This chat is in Work mode in the user's Muse desktop app, on their own computer. These rules override your defaults:
 
 1. Websites: any visit, check, login, form, purchase or account page goes through the app browser below, never your own browser, so the user can watch and take over. Your own web search and reading public pages for research are fine. Stuck, a login, or a CAPTCHA: use "attention" and let the user help in the tab.
-2. Shared notes: before work on anything shared with the user's other Muse, read only the part you need with {"tool": "note_get", "key": "shared-context", "section": "<heading>"} (omit section for the whole note). After finishing, deciding, or learning something the other Muse needs, add it the same turn with {"tool": "note_append", "key": "shared-context", "text": "..."}: appends never erase the other Muse's part. Replace the whole note only to tidy it, right after a fresh note_get, with {"tool": "note_set", "key": "shared-context", "value": "...", "if_at": <the at from your read>}; if it changed since your read, the app refuses and you re-read and merge.
+2. The other Muse: the user may run a second Muse in this app. When it knows or owns something you need, ask it with {"tool": "ask_muse", "question": "..."}: one clear, self-contained question. Its answer comes back to you. Do not ask back when it asks you; just answer.
 3. Skills and tools: before building, researching or checking anything, look at the user's skills and app tools listed below. If one fits, use it without being asked. Read a skill's SKILL.md first.
 4. Interactive replies: ask with option buttons, show with HTML widgets, tables, cards and files, not walls of markdown. Formats are below. When you finish a step and there is a clear next choice, end with next-step option buttons so the user can just tap.
 6. Tabs: close every tab you opened once you are done with it (close_tab), unless the user still needs it open (login, CAPTCHA, takeover). Never leave a pile of your tabs behind.
@@ -226,7 +175,7 @@ const RULES: &str = r#"This chat is in Work mode in the user's Muse desktop app,
 /// The short rules attached to every Work message.
 pub fn work_footer() -> String {
     format!(
-        "{open}Work mode. App browser only for websites, never your own. note_get shared-context before shared work, note_append your update after, never overwrite it. Check the user's skills and app tools before starting. Ask with option buttons, show with muse-ui blocks (skill muse-genui) or HTML widgets and files. End with next-step option buttons when there is a clear choice. Close tabs you opened when done with them. Follow your saved app rules.{close}",
+        "{open}Work mode. App browser only for websites, never your own. ask_muse when the other Muse knows something you need. Check the user's skills and app tools before starting. Ask with option buttons, show with ```html widgets and files. End with next-step option buttons when there is a clear choice. Close tabs you opened when done with them. Follow your saved app rules.{close}",
         open = chat::MODE_OPEN,
         close = chat::MODE_CLOSE,
     )
@@ -236,7 +185,7 @@ pub fn work_footer() -> String {
 /// and research: Muse's own browser, no app tools, caveman style.
 pub fn chat_footer() -> String {
     format!(
-        "{open}Chat mode: discussion and research. Use your own browser and tools freely; the app browser, shared notes and app tools are for Work mode. Reply caveman style: terse, answer first, short sentences, no ceremony, facts exact. Normal writing only for text meant for other people.{close}",
+        "{open}Chat mode: discussion and research. Use your own browser and tools freely; the app browser and app tools are for Work mode. Reply caveman style: terse, answer first, short sentences, no ceremony, facts exact. Normal writing only for text meant for other people.{close}",
         open = chat::MODE_OPEN,
         close = chat::MODE_CLOSE,
     )
@@ -252,7 +201,7 @@ pub fn chat_footer() -> String {
 /// so the pointer always names the file Muse will find.
 pub fn introduction(hash: &str, tools: usize, skills: usize) -> String {
     format!(
-        "{open}\nWork start. Environment: .agents/skills/{SKILL}/SKILL.md (hash {hash}, {tools} tools, {skills} skills). Fetch only what you need from it; do not expect it in chat. Core: app browser only for websites, note_get section before shared work, note_append after, attention when stuck.\n{close}",
+        "{open}\nWork start. Environment: .agents/skills/{SKILL}/SKILL.md (hash {hash}, {tools} tools, {skills} skills). Fetch only what you need from it; do not expect it in chat. Core: app browser only for websites, attention when stuck, ask_muse for the other Muse.\n{close}",
         open = chat::CONTEXT_OPEN,
         close = chat::CONTEXT_CLOSE,
     )
@@ -310,10 +259,7 @@ pub fn describe(app: Option<&AppHandle>, request: &Value) -> (String, String) {
         "reload" => "Reload",
         "attention" => "Ask you to look",
         "ask" => "Ask you",
-        "notes" | "note_get" => "Read shared notes",
-        "note_set" => "Save a note",
-        "handoff" => "Hand off to the other Muse",
-        "accounts" => "List accounts",
+        "ask_muse" => "Ask the other Muse",
         "computer_help" => "Computer tools help",
         "read_file" => "Read file",
         "list_dir" => "List folder",
@@ -333,7 +279,7 @@ pub fn describe(app: Option<&AppHandle>, request: &Value) -> (String, String) {
     };
     if !title.is_empty() {
         let argv = request["argv"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "));
-        let detail = ["url", "message", "text", "selector", "key", "direction", "path", "repo", "command"]
+        let detail = ["url", "question", "message", "text", "selector", "key", "direction", "path", "repo", "command"]
             .iter()
             .map(|k| text(k))
             .chain(argv)
@@ -341,15 +287,8 @@ pub fn describe(app: Option<&AppHandle>, request: &Value) -> (String, String) {
             .unwrap_or_default();
         return (title.into(), super::progress::short(&detail));
     }
-    let title = app
-        .and_then(|app| crate::agents::find_plugin(app, &name).ok())
-        .map(|p| if p.title.is_empty() { p.name } else { p.title })
-        .unwrap_or_else(|| if name.is_empty() { "Unreadable request".into() } else { name.clone() });
-    let detail = request["params"]
-        .as_object()
-        .map(|p| p.values().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
-        .unwrap_or_default();
-    (title, super::progress::short(&detail))
+    let _ = app;
+    (if name.is_empty() { "Unreadable request".into() } else { name }, String::new())
 }
 
 pub struct Outcome {
@@ -413,12 +352,15 @@ pub fn run(app: &AppHandle, account: &str, request: &Value, mode: crate::approva
         args.remove("tool");
     }
     let action = if matches!(name, "open" | "navigate") { "open_tab" } else { name };
-    let result = if crate::bridge::is_app_action(action) {
-        crate::bridge::app_call(app, account, action, args, mode)
-    } else {
-        let params = request["params"].as_object().cloned().unwrap_or_default();
-        crate::bridge::app_plugin(app, account, name, params, mode)
-    };
+    if name == "ask_muse" {
+        let question = request["question"].as_str().or_else(|| request["message"].as_str()).unwrap_or_default();
+        let check = request["check"].as_bool() == Some(true);
+        return match tauri::async_runtime::block_on(super::service::ask_muse(app, account, request["to"].as_str(), question, check)) {
+            Ok(text) => Outcome { ok: true, text: clip(&text, MOST_RESULTS), image: None },
+            Err(error) => fail(error),
+        };
+    }
+    let result = crate::browser::app_call(app, account, action, args, mode);
     match result {
         Err(error) => fail(error),
         Ok(mut value) => {
@@ -467,13 +409,12 @@ mod tests {
 
     #[test]
     fn instructions_are_wrapped_so_they_can_be_hidden() {
-        let tool = Tool { name: "git-status".into(), title: "Git status".into(), description: "d".into(), params: vec![("repo".into(), "Repository".into())], asks: true };
-        let file = skill_file(&[tool], &[("muse-client-x".into(), "X".into(), "does x".into())], None);
+        let file = skill_file(&[("muse-client-x".into(), "X".into(), "does x".into())], None);
         let intro = introduction(&fingerprint(&file), 1, 1);
         assert!(intro.starts_with(chat::CONTEXT_OPEN) && intro.ends_with(chat::CONTEXT_CLOSE));
         assert!(intro.contains("Work start") && intro.contains("SKILL.md") && intro.len() < 400, "intro must stay a pointer, got {} chars", intro.len());
         assert!(intro.contains(&format!("hash {}", fingerprint(&file))) && intro.contains("1 tools, 1 skills"));
-        assert!(file.starts_with("---\nname: muse-client-app") && file.contains("muse-client-x/SKILL.md") && file.contains("git-status"));
+        assert!(file.starts_with("---\nname: muse-client-app") && file.contains("muse-client-x/SKILL.md") && file.contains("ask_muse"));
         assert!(file.contains("`run_command`") && file.contains("computer_help") && !file.contains("argv"), "computer tools: names in the file, schema on demand");
         assert!(!file.contains("does x"), "skills: names in the file, the skill itself on demand");
         assert!(answer(&[("Open site".into(), true, "ok".into())]).starts_with(chat::RESULT_MARK));

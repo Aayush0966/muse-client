@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useState, type CSSProperties } from "react";
 import { shortUrl } from "../storage";
 import type { Account, TabStatus } from "../types";
-import { Mark, TabActivity } from "./bits";
+import { TabActivity } from "./bits";
 import { Icon } from "./icons";
 
 /** The bar over one pane: where it is, and who is driving. */
@@ -12,16 +12,12 @@ export function Toolbar({
   tab,
   hue,
   museName,
-  shortName,
-  onAsk,
 }: {
   accountId: string;
   accounts: Account[];
   tab: TabStatus | undefined;
   hue: string;
   museName: string;
-  shortName: string;
-  onAsk: () => void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const page = tab?.kind === "page";
@@ -84,10 +80,6 @@ export function Toolbar({
       >
         <Icon name="hand" size={14} />
         <span className="label">{tab?.takeover ? "Hand back" : "Take over"}</span>
-      </button>
-      <button className="button ask" onClick={onAsk} title="Ask a Muse for help with this tab" aria-label={`Ask ${shortName}`}>
-        <Mark name={shortName} hue={hue} account={accountId} />
-        <span className="label">Ask {shortName}</span>
       </button>
     </div>
   );

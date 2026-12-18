@@ -119,7 +119,7 @@ export function SkillsView({
               {adding || "Add all"}
             </button>
           )}
-          <button className="button quiet" onClick={() => void invoke("open_agent_folder", { kind: "skills" })}>
+          <button className="button quiet" onClick={() => void invoke("open_agent_folder")}>
             Open folder
           </button>
         </>

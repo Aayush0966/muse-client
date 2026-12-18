@@ -4,31 +4,24 @@ import "@fontsource-variable/figtree";
 import "@fontsource-variable/newsreader";
 import "@fontsource-variable/newsreader/wght-italic.css";
 import "./App.css";
-import { AskMuse } from "./components/AskMuse";
 import { Avatars } from "./components/bits";
 import { Palette, type Command } from "./components/Palette";
 import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
 import { useCommand, useTauriEvent } from "./hooks";
 import {
-  fileName,
   hueFor,
   loadAccounts,
-  loadAttached,
-  loadBool,
   museDisplayName,
   shortUrl,
   SIDEBAR_WIDTH_PX,
   STORAGE_ACCOUNTS,
   STORAGE_ACTIVE,
-  STORAGE_ATTACHED,
-  STORAGE_SPLIT,
   TOOLBAR_HEIGHT_PX,
 } from "./storage";
-import type { Account, AgentConfig, Approvals, AttachedFile, TabStatus, View } from "./types";
+import type { Account, Approvals, TabStatus, View } from "./types";
 import { SettingsView } from "./views/SettingsView";
 import { initTheme } from "./theme";
-import { SharedView } from "./views/SharedView";
 import { SkillsView } from "./views/SkillsView";
 import { UsageView } from "./views/UsageView";
 import { DebugView } from "./views/DebugView";
@@ -81,24 +74,18 @@ initTheme();
 export default function App() {
   const [shell, setShell] = useState<ShellState>(initialState);
   const { accounts, activeId } = shell;
-  const [split, setSplit] = useState<boolean>(() => loadBool(STORAGE_SPLIT));
-  const [attached, setAttached] = useState<AttachedFile[]>(loadAttached);
   const [tabs, setTabs] = useState<TabStatus[]>([]);
   const [view, setView] = useState<View | null>(null);
   const [palette, setPalette] = useState(false);
-  const [asking, setAsking] = useState<{ tabId: string; accountId: string } | null>(null);
 
-  const otherId = accounts.find((a) => a.id !== activeId)?.id;
-  // The active account is first (the left pane); the bridge relies on that.
-  const visibleIds = split && otherId ? [activeId, otherId] : [activeId];
+  // One Muse on screen at a time: the active account.
+  const visibleIds = [activeId];
 
   // Persist shell state.
   useEffect(() => {
     localStorage.setItem(STORAGE_ACCOUNTS, JSON.stringify(accounts));
     localStorage.setItem(STORAGE_ACTIVE, activeId);
   }, [accounts, activeId]);
-  useEffect(() => localStorage.setItem(STORAGE_SPLIT, JSON.stringify(split)), [split]);
-  useEffect(() => localStorage.setItem(STORAGE_ATTACHED, JSON.stringify(attached)), [attached]);
 
   // Tab status (src-tauri/src/tabs.rs). No polling: re-read on each
   // tabs://changed event, plus one timer for when a "working" state ends.
@@ -159,11 +146,10 @@ export default function App() {
   }, [accounts, panes, refreshTabs]);
 
   // Panes are drawn above this interface, so hide them under screens and dialogs.
-  const covered = !!view || palette || !!asking;
+  const covered = !!view || palette;
   useEffect(() => void invoke("set_covered", { covered }).catch(console.error), [covered]);
 
   const [approvals] = useCommand<Approvals>("get_approvals", {}, "approvals://changed");
-  const [config] = useCommand<AgentConfig>("get_agent_config", { accounts: accounts.map((a) => a.id) }, "agents://changed");
 
   const avatars = useAvatars(tabs);
   const chatOf = (id: string) => tabs.find((t) => t.kind === "chat" && t.account_id === id);
@@ -194,17 +180,10 @@ export default function App() {
   function openView(next: View) {
     setView((current) => (current === next ? null : next));
   }
-  const backToChat = () => show(activeId, activeId);
 
-  useTauriEvent<string[]>("bridge://visible-accounts", (ids) => {
-    if (!Array.isArray(ids) || ids.length === 0) return;
-    setShell((prev) => (prev.accounts.some((a) => a.id === ids[0]) ? { ...prev, activeId: ids[0] } : prev));
-    setSplit(ids.length > 1);
-  });
   // A notification or Ctrl+Tab wants a tab on screen.
   useTauriEvent<{ tab_id: string; account_id: string | null }>("app://reveal", ({ tab_id, account_id }) => {
     setPalette(false);
-    setAsking(null);
     show(tab_id, account_id ?? tab_id);
   });
   useTauriEvent("app://palette", () => setPalette((open) => !open));
@@ -212,21 +191,10 @@ export default function App() {
     if (accounts[i]) switchTo(accounts[i].id);
   });
 
-  // Files dropped on the sidebar or on a screen.
-  useTauriEvent<{ paths: string[] }>("tauri://drag-drop", (payload) => {
-    const paths = payload?.paths;
-    if (!Array.isArray(paths)) return;
-    setAttached((prev) => {
-      const seen = new Set(prev.map((f) => f.path));
-      return [...prev, ...paths.filter((p) => p && !seen.has(p)).map((p) => ({ path: p, name: fileName(p) }))];
-    });
-    setView("shared");
-  });
-
   // Ctrl+K and Ctrl+1..9 come from Rust on Linux; this covers other systems.
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && view && !palette && !asking) {
+      if (e.key === "Escape" && view && !palette) {
         setView(null);
         return;
       }
@@ -258,23 +226,14 @@ export default function App() {
           run: () => show(t.tab_id, a.id),
         })),
     ),
-    {
-      key: "ask",
-      label: "Ask Muse about this tab",
-      hint: "Action",
-      run: () => setAsking({ tabId: shownTab(activeId)?.tab_id ?? activeId, accountId: activeId }),
-    },
     { key: "new", label: "New tab", hint: "Action", run: () => newTab(activeId) },
-    ...(accounts.length > 1
-      ? [{ key: "split", label: split ? "Show one Muse" : "Show two Muses side by side", hint: "Action", run: () => setSplit(!split) }]
-      : []),
     {
       key: "pause",
       label: paused ? "Let Muse act again" : "Pause Muse everywhere",
       hint: "Action",
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
-    ...(["skills", "shared", "usage", "settings", "debug"] as View[]).map((v) => ({
+    ...(["skills", "usage", "settings", "debug"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
@@ -282,7 +241,6 @@ export default function App() {
     })),
   ];
 
-  const inboxCount = Object.values(config?.inbox ?? {}).reduce((sum, n) => sum + n, 0);
 
   return (
     <Avatars.Provider value={avatars}>
@@ -294,28 +252,15 @@ export default function App() {
         tabs={tabs}
         approvals={approvals?.pending ?? []}
         view={view}
-        split={split}
-        badges={{ shared: inboxCount }}
+        badges={{}}
         onShow={show}
         onNewTab={newTab}
         onView={openView}
-        onSplit={() => setSplit(!split)}
         onPalette={() => setPalette(true)}
       />
 
       <main className="content">
         {view === "skills" && <SkillsView accounts={accounts} activeId={activeId} museNameOf={museNameOf} />}
-        {view === "shared" && (
-          <SharedView
-            accounts={accounts}
-            activeId={activeId}
-            museName={nameOf(activeId)}
-            onAsk={() => setAsking({ tabId: shownTab(activeId)?.tab_id ?? activeId, accountId: activeId })}
-            files={attached}
-            onRemoveFile={(path) => setAttached((prev) => prev.filter((f) => f.path !== path))}
-            onSent={backToChat}
-          />
-        )}
         {view === "usage" && <UsageView accounts={accounts} museNameOf={museNameOf} />}
         {view === "debug" && <DebugView />}
         {view === "settings" && (
@@ -335,32 +280,18 @@ export default function App() {
         )}
         {!view && (
           <div className="toolbars" style={{ height: TOOLBAR_HEIGHT_PX }}>
-            {visibleIds.map((id) => (
-              <Toolbar
-                key={id}
-                accountId={id}
-                accounts={accounts}
-                tab={shownTab(id)}
-                hue={hueFor(accounts, id)}
-                museName={nameOf(id)}
-                shortName={museNameOf(id) || (accounts.find((a) => a.id === id)?.label ?? "Muse")}
-                onAsk={() => setAsking({ tabId: shownTab(id)?.tab_id ?? id, accountId: id })}
-              />
-            ))}
+            <Toolbar
+              accountId={activeId}
+              accounts={accounts}
+              tab={shownTab(activeId)}
+              hue={hueFor(accounts, activeId)}
+              museName={nameOf(activeId)}
+            />
           </div>
         )}
       </main>
 
       {palette && <Palette commands={commands} openUrl={openUrl} onClose={() => setPalette(false)} />}
-      {asking && (
-        <AskMuse
-          accounts={accounts}
-          tab={tabs.find((t) => t.tab_id === asking.tabId)}
-          accountId={asking.accountId}
-          museNameOf={museNameOf}
-          onClose={() => setAsking(null)}
-        />
-      )}
     </div>
     </Avatars.Provider>
   );
