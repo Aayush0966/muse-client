@@ -749,6 +749,19 @@ async fn spawn_program(
     }
 }
 
+/// A desktop notification on any OS (tauri-plugin-notification).
+/// notify.rs uses this off Linux, where notifications carry no buttons.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn notify_user(app: &tauri::AppHandle, title: &str, body: &str) -> Result<(), String> {
+    use tauri_plugin_notification::NotificationExt;
+    app.notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show()
+        .map_err(|e| e.to_string())
+}
+
 /// Ctrl+Shift+M (Cmd+Shift+M on macOS) shows or hides Muse from anywhere.
 #[cfg(desktop)]
 fn register_hotkey(app: &tauri::App) -> Result<(), String> {
