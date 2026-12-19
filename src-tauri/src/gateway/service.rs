@@ -33,7 +33,10 @@ const MAX_PAGE: u32 = 200;
 const SETTLE: Duration = Duration::from_secs(8);
 const MAX_PREVIEW: usize = 25 * 1024 * 1024;
 /// A status not repeated for this long is stale.
-const STATUS_MS: i64 = 10 * 60 * 1000;
+/// A busy status stands until an idle status replaces it; this only
+/// guards a missed idle event. Ten minutes hid long subagent runs:
+/// the status expired, the working bar vanished, work looked stopped.
+const STATUS_MS: i64 = 2 * 60 * 60 * 1000;
 /// Tool entries the page is given.
 const SHOWN_ACTIVITY: usize = 120;
 
@@ -608,7 +611,7 @@ fn tabs(track: &Track, now: Instant) -> Vec<ChatTab> {
                         .cloned()
                         .unwrap_or_else(|| if session.is_none() { "Main chat".into() } else { "New chat".into() })
                 },
-                working: reachable && chat_working(track, &session, now),
+                working: chat_working(track, &session, now),
                 unread: !active && track.chats.get(&session).is_some_and(|c| c.unread),
                 active,
                 session,
@@ -629,7 +632,7 @@ fn working_now(
     let recent = |at: Option<Instant>, span: Duration| at.is_some_and(|at| now.duration_since(at) < span);
     let drafting = messages
         .last()
-        .is_some_and(|m| !m.done && ops::now_ms() - m.at_ms < 10 * 60 * 1000);
+        .is_some_and(|m| !m.done && ops::now_ms() - m.at_ms < STATUS_MS);
     // A send with no reply yet is still working, however long the answer
     // takes: the old five-minute cap flipped the status to "Ready" with no
     // reply and no message, so a stalled run looked finished.
@@ -1158,6 +1161,10 @@ async fn next_live(live: &mut Option<Call>) -> Result<Option<Value>> {
 async fn watch(app: AppHandle, account: Arc<Account>) {
     let mut live: Option<Call> = None;
     let mut failures = 0u32;
+    // Last live record; a working chat silent this long has a stalled
+    // stream, so drop it and let the loop re-subscribe (history polling
+    // already resyncs content every 1.5s while working).
+    let mut last_live = Instant::now();
     while !account.stopped.load(Ordering::Relaxed) {
         let delay = match refresh(&app, &account).await {
             Ok(()) => {
@@ -1166,6 +1173,12 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
                 pick_up(&app, &account);
                 sync_context(&app, &account).await;
                 account.persist_log();
+                if live.is_some()
+                    && account.change(|t| any_working(t, Instant::now())).unwrap_or(false)
+                    && last_live.elapsed() > Duration::from_secs(60)
+                {
+                    live = None;
+                }
                 if live.is_none() {
                     // History has the content; live events say when to read it
                     // and what Muse is doing meanwhile.
@@ -1205,7 +1218,9 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
                         let changed = t.view.error != message;
                         t.view.error = message;
                         t.view.connection = if error.kind == Kind::Auth { "expired" } else { "offline" };
-                        t.view.working = false;
+                        // A failed refresh is a reconnect, not a finish:
+                        // keep the working indicator until real completion.
+                        t.view.working = is_working(t, Instant::now());
                         changed
                     })
                     .unwrap_or(false);
@@ -1226,7 +1241,10 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
                 _ = tokio::time::sleep_until(until) => break,
                 _ = account.wake.notified() => break,
                 record = next_live(&mut live) => match record {
-                    Ok(Some(record)) => read = account.observe(&app, &record) == Effect::Read,
+                    Ok(Some(record)) => {
+                        last_live = Instant::now();
+                        read = account.observe(&app, &record) == Effect::Read;
+                    }
                     _ => {
                         live = None;
                         read = true;
@@ -1241,7 +1259,10 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
                 tokio::select! {
                     _ = tokio::time::sleep_until(until) => break,
                     record = next_live(&mut live) => match record {
-                        Ok(Some(record)) => { account.observe(&app, &record); }
+                        Ok(Some(record)) => {
+                            last_live = Instant::now();
+                            account.observe(&app, &record);
+                        }
                         _ => live = None,
                     },
                 }
@@ -2464,6 +2485,28 @@ mod tests {
         track.baseline = Some(1);
         track.sent = Some(start);
         assert!(is_working(&track, start + Duration::from_secs(301)), "no reply yet: still working");
+    }
+
+    #[test]
+    fn working_survives_a_long_quiet_subagent_run() {
+        // Busy status from 30 minutes ago, no idle event since: still
+        // working. The old 10-minute expiry hid the indicator mid-run.
+        let start = Instant::now();
+        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
+        track.statuses.insert(
+            apptools::key(None),
+            progress::Status {
+                busy: true,
+                text: "Waiting for subagents".into(),
+                emoji: None,
+                at_ms: ops::now_ms() - 30 * 60 * 1000,
+                session: None,
+            },
+        );
+        assert!(is_working(&track, start));
+        // Idle replaces busy: real completion clears it.
+        track.statuses.get_mut(&apptools::key(None)).unwrap().busy = false;
+        assert!(!is_working(&track, start));
     }
 
     #[test]
