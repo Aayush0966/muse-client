@@ -31,6 +31,11 @@ struct Tab {
     last_used: Option<Instant>,
     /// Whether the account's Muse is busy, as its chat reports it.
     web_working: bool,
+    /// Unified phase from the gateway (progress::Phase), the one status
+    /// every surface renders. Empty until first sample = reconnecting.
+    phase: &'static str,
+    working_since_ms: Option<i64>,
+    activity: Option<String>,
     /// When the current stretch of web work began, and how many samples in a
     /// row have been idle since.
     web_since: Option<Instant>,
@@ -83,6 +88,10 @@ pub(crate) struct TabStatus {
     url: String,
     title: Option<String>,
     working: bool,
+    /// Unified phase: idle/working/waiting/reconnecting/error.
+    phase: &'static str,
+    working_since_ms: Option<i64>,
+    activity: Option<String>,
     /// Milliseconds until `working` turns false (0 when not working).
     working_ms_left: u64,
     takeover: bool,
@@ -270,13 +279,19 @@ pub(crate) fn forget(app: &AppHandle, id: &str) {
 fn apply_web_status(
     inner: &mut Inner,
     id: &str,
-    web_working: bool,
+    phase: crate::gateway::progress::Phase,
+    since: Option<i64>,
+    activity: Option<String>,
     muse_name: Option<String>,
 ) -> (bool, bool) {
     let tab = inner.tabs.entry(id.to_string()).or_default();
+    let web_working = phase.active();
     let working_changed = tab.web_working != web_working;
-    let mut diff = working_changed;
+    let mut diff = working_changed || tab.phase != phase.as_str() || tab.activity != activity;
     tab.web_working = web_working;
+    tab.phase = phase.as_str();
+    tab.working_since_ms = since;
+    tab.activity = activity;
     if let Some(name) = muse_name {
         if tab.muse_name.as_deref() != Some(name.as_str()) {
             tab.muse_name = Some(name);
@@ -286,9 +301,16 @@ fn apply_web_status(
     (diff, working_changed)
 }
 
-fn set_web_status(app: &AppHandle, id: &str, web_working: bool, muse_name: Option<String>) {
+fn set_web_status(
+    app: &AppHandle,
+    id: &str,
+    phase: crate::gateway::progress::Phase,
+    since: Option<i64>,
+    activity: Option<String>,
+    muse_name: Option<String>,
+) {
     let (did_change, working_changed) =
-        with(app, |inner| apply_web_status(inner, id, web_working, muse_name))
+        with(app, |inner| apply_web_status(inner, id, phase, since, activity, muse_name))
             .unwrap_or((false, false));
     if working_changed {
     }
@@ -368,9 +390,9 @@ pub(crate) fn start_monitor(app: AppHandle) {
                 continue;
             };
             for id in ids {
-                let (working, name) = super::gateway::service::status(&app, &id);
-                set_web_status(&app, &id, working, name);
-                sample_attention(&app, &id, working);
+                let (phase, since, activity, name) = super::gateway::service::status(&app, &id);
+                set_web_status(&app, &id, phase, since, activity, name);
+                sample_attention(&app, &id, phase.active());
             }
         });
 }
@@ -518,6 +540,17 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
                     .min().unwrap_or_default();
                 let takeover = tab.is_some_and(|t| t.takeover);
                 let web_working = tab.is_some_and(|t| t.web_working);
+                let account_tab = inner.tabs.get(account);
+                let phase = if *kind == "chat" {
+                    match account_tab.map(|t| t.phase) {
+                        Some(p) if !p.is_empty() => p,
+                        _ => "reconnecting",
+                    }
+                } else if web_working {
+                    "working"
+                } else {
+                    "idle"
+                };
                 let muses = tab_muses(inner, id, now);
                 let working = !takeover && (web_working || muses.iter().any(|m| m.action.is_some()));
                 let muse_by = muses.first().map(|m| m.account_id.clone());
@@ -538,6 +571,9 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
                     url,
                     title,
                     working,
+                    phase,
+                    working_since_ms: account_tab.and_then(|t| t.working_since_ms),
+                    activity: account_tab.and_then(|t| t.activity.clone()),
                     working_ms_left: if !takeover && !left.is_zero() {
                         left.as_millis() as u64
                     } else {
@@ -664,12 +700,12 @@ mod tests {
     #[test]
     fn web_status_tracks_changes_and_preserves_muse_name() {
         let mut inner = Inner::default();
-        assert_eq!(apply_web_status(&mut inner, "acct-1", true, Some("Veda".into())), (true, true));
-        assert_eq!(apply_web_status(&mut inner, "acct-1", true, None), (false, false));
+        assert_eq!(apply_web_status(&mut inner, "acct-1", crate::gateway::progress::Phase::Working, Some(1), None, Some("Veda".into())), (true, true));
+        assert_eq!(apply_web_status(&mut inner, "acct-1", crate::gateway::progress::Phase::Working, Some(1), None, None), (false, false));
         assert_eq!(inner.tabs["acct-1"].muse_name.as_deref(), Some("Veda"));
         assert!(inner.tabs["acct-1"].web_working);
 
-        assert_eq!(apply_web_status(&mut inner, "acct-1", false, None), (true, true));
+        assert_eq!(apply_web_status(&mut inner, "acct-1", crate::gateway::progress::Phase::Idle, None, None, None), (true, true));
         assert!(!inner.tabs["acct-1"].web_working);
         assert_eq!(inner.tabs["acct-1"].muse_name.as_deref(), Some("Veda"));
     }
@@ -703,7 +739,7 @@ mod tests {
         let now = Instant::now();
         inner.muse_tabs.insert("acct-1".into(), ("page-1".into(), now));
         inner.muse_tabs.insert("acct-2".into(), ("page-2".into(), now));
-        apply_web_status(&mut inner, "acct-2", true, Some("Scout".into()));
+        apply_web_status(&mut inner, "acct-2", crate::gateway::progress::Phase::Working, Some(1), None, Some("Scout".into()));
         let page = inner.tabs.entry("page-1".into()).or_default();
         page.recent.insert("acct-1".into(), (now, "Clicking"));
         page.active.insert(1, ("acct-2".into(), "Reading page"));

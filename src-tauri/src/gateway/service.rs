@@ -58,6 +58,9 @@ pub(crate) struct ChatTab {
     session: Option<String>,
     title: String,
     working: bool,
+    /// Unified phase (progress::Phase): idle/working/waiting/reconnecting/error.
+    phase: &'static str,
+    working_since_ms: Option<i64>,
     unread: bool,
     active: bool,
     /// A temporary chat: deleted when closed, never saved here.
@@ -83,6 +86,10 @@ pub(crate) struct View {
     /// Changes with the Muse's picture.
     avatar: Option<String>,
     working: bool,
+    /// Unified phase for this chat; every surface renders this, none
+    /// computes its own status.
+    phase: &'static str,
+    working_since_ms: Option<i64>,
     more: bool,
     // Filled in when the view is handed out.
     /// What Muse is doing right now.
@@ -144,6 +151,8 @@ struct Track {
     draft: Option<String>,
     /// Status of each chat.
     statuses: HashMap<String, progress::Status>,
+    /// When each chat's current run started (ms), for elapsed labels.
+    working_since: HashMap<String, i64>,
     log: Vec<Activity>,
     log_dirty: bool,
     memory: Memory,
@@ -404,6 +413,10 @@ impl Account {
                 let mine: Vec<&Activity> = t.log.iter().filter(|a| a.session == view.session).collect();
                 view.activity = mine[mine.len().saturating_sub(SHOWN_ACTIVITY)..].iter().map(|a| (*a).clone()).collect();
                 view.tabs = tabs(t, Instant::now());
+                let (phase, since) = phase_of(t, &view.session.clone(), Instant::now());
+                view.phase = phase.as_str();
+                view.working_since_ms = since;
+                view.working = phase.active();
                 view.temporary = view.session.as_ref().is_some_and(|s| t.temp.contains(s));
                 view
             })
@@ -550,11 +563,58 @@ pub(crate) fn context_changed(app: &AppHandle) {
     }
 }
 
-/// For the tab monitor: is this Muse busy, and what is it called.
-pub(crate) fn status(app: &AppHandle, id: &str) -> (bool, Option<String>) {
+/// For the tab monitor: this account's unified phase (worst chat wins),
+/// when its current run started, activity text, and what it is called.
+/// One derivation feeds sidebar card, header, tab dots and working bar.
+pub(crate) fn status(app: &AppHandle, id: &str) -> (progress::Phase, Option<i64>, Option<String>, Option<String>) {
     existing(app, id)
-        .and_then(|a| a.change(|t| (any_working(t, Instant::now()), t.view.name.clone())))
-        .unwrap_or((false, None))
+        .and_then(|a| {
+            a.change(|t| {
+                let now = Instant::now();
+                let mut sessions = t.open.clone();
+                if !sessions.contains(&t.view.session) {
+                    sessions.push(t.view.session.clone());
+                }
+                // Chats not open here still count while they report busy.
+                let mut phases: Vec<progress::Phase> =
+                    sessions.iter().map(|s| phase_of(t, s, now).0).collect();
+                if t.statuses.values().any(|s| s.busy && ops::now_ms() - s.at_ms < STATUS_MS)
+                    && !phases.contains(&progress::Phase::Working)
+                {
+                    phases.push(progress::Phase::Working);
+                }
+                let phase = progress::Phase::worst(phases);
+                let since = if phase.active() {
+                    t.working_since.values().min().copied()
+                } else {
+                    None
+                };
+                let activity = t
+                    .statuses
+                    .values()
+                    .filter(|s| s.busy)
+                    .max_by_key(|s| s.at_ms)
+                    .map(|s| s.text.clone());
+                (phase, since, activity, t.view.name.clone())
+            })
+        })
+        .unwrap_or((progress::Phase::Reconnecting, None, None, None))
+}
+
+/// One chat's unified phase + run start. Updates working_since on
+/// transitions so elapsed covers the whole run, subagents included.
+fn phase_of(track: &mut Track, session: &Option<String>, now: Instant) -> (progress::Phase, Option<i64>) {
+    let working = chat_working(track, session, now);
+    let waiting = *session == track.view.session && !track.view.approvals.is_empty();
+    let phase = progress::derive(track.view.connection, working, waiting);
+    let key = apptools::key(session.as_deref());
+    if phase.active() {
+        let since = *track.working_since.entry(key).or_insert_with(ops::now_ms);
+        (phase, Some(since))
+    } else {
+        track.working_since.remove(&key);
+        (phase, None)
+    }
 }
 
 pub(crate) fn avatar(id: &str) -> Option<String> {
@@ -589,35 +649,38 @@ fn any_working(track: &Track, now: Instant) -> bool {
         || track.log.iter().any(|a| a.source == "muse" && a.state == "running" && ops::now_ms() - a.at_ms < STATUS_MS)
 }
 
-/// The tab strip: every open chat with its working and unread flags.
-fn tabs(track: &Track, now: Instant) -> Vec<ChatTab> {
+/// The tab strip: every open chat with its unified phase.
+fn tabs(track: &mut Track, now: Instant) -> Vec<ChatTab> {
     let mut sessions = track.open.clone();
     if !sessions.contains(&track.view.session) {
         sessions.push(track.view.session.clone());
     }
-    let reachable = !matches!(track.view.connection, "offline" | "expired" | "signed_out");
-    sessions
-        .into_iter()
-        .map(|session| {
-            let active = session == track.view.session;
-            ChatTab {
-                temporary: session.as_ref().is_some_and(|s| track.temp.contains(s)),
-                title: if session.as_ref().is_some_and(|s| track.temp.contains(s)) {
-                    "Temporary chat".into()
-                } else {
-                    track
-                        .titles
-                        .get(&session)
-                        .cloned()
-                        .unwrap_or_else(|| if session.is_none() { "Main chat".into() } else { "New chat".into() })
-                },
-                working: chat_working(track, &session, now),
-                unread: !active && track.chats.get(&session).is_some_and(|c| c.unread),
-                active,
-                session,
-            }
-        })
-        .collect()
+    let mut out = Vec::new();
+    for session in sessions {
+        let active = session == track.view.session;
+        let temporary = session.as_ref().is_some_and(|s| track.temp.contains(s));
+        let title = if temporary {
+            "Temporary chat".into()
+        } else {
+            track
+                .titles
+                .get(&session)
+                .cloned()
+                .unwrap_or_else(|| if session.is_none() { "Main chat".into() } else { "New chat".into() })
+        };
+        let (phase, since) = phase_of(track, &session, now);
+        out.push(ChatTab {
+            temporary,
+            title,
+            working: phase.active(),
+            phase: phase.as_str(),
+            working_since_ms: since,
+            unread: !active && track.chats.get(&session).is_some_and(|c| c.unread),
+            active,
+            session,
+        });
+    }
+    out
 }
 
 fn working_now(
@@ -1580,7 +1643,7 @@ const ASK_WAIT: Duration = Duration::from_secs(100);
 /// no name, the one other signed-in account, if there is exactly one.
 fn other_muse(app: &AppHandle, from: &str, to: Option<&str>) -> std::result::Result<String, String> {
     let others: Vec<String> = account_ids(app).into_iter().filter(|id| id != from && signed_in(id)).collect();
-    let name = |id: &str| status(app, id).1.unwrap_or_else(|| crate::account_label(app, id));
+    let name = |id: &str| status(app, id).3.unwrap_or_else(|| crate::account_label(app, id));
     let wanted = to.map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty());
     let found: Vec<&String> = others
         .iter()
@@ -1618,8 +1681,8 @@ pub(crate) async fn ask_muse(
     check: bool,
 ) -> std::result::Result<String, String> {
     let to = other_muse(app, from, to)?;
-    let from_name = status(app, from).1.unwrap_or_else(|| crate::account_label(app, from));
-    let to_name = status(app, &to).1.unwrap_or_else(|| crate::account_label(app, &to));
+    let from_name = status(app, from).3.unwrap_or_else(|| crate::account_label(app, from));
+    let to_name = status(app, &to).3.unwrap_or_else(|| crate::account_label(app, &to));
     let gateway = connected(app, &to).await.map_err(text)?;
     let mut sessions: HashMap<String, String> = kept(&to, "asked.json");
     if check {
@@ -1773,21 +1836,52 @@ pub(crate) async fn send_message(
     .map_err(text)
 }
 
-/// Save one widget's state to the backend store the agent reads.
+/// Save one widget's state to the backend store the agent reads, with
+/// optimistic-concurrency base_version (retry once on conflict with the
+/// version the backend reports). On submit, notify the agent with a
+/// structured widget_ref item — never a fake visible user message.
+/// Returns {version, applied} so the page tracks the next base_version.
+/// Failures return Err and the page shows them; nothing is silent.
 #[tauri::command]
 pub(crate) async fn widget_state_backend(
     app: AppHandle,
     webview: tauri::Webview,
     widget_id: String,
     state: Value,
-) -> std::result::Result<(), String> {
+    base_version: i64,
+    submit: bool,
+    in_reply_to: Option<String>,
+) -> std::result::Result<Value, String> {
     if widget_id.is_empty() || widget_id.len() > 200 {
         return Err("bad widget id".into());
     }
     let account = account(&app, &own(&webview)?).map_err(text)?;
     let gateway = account.gateway(&app).await.map_err(text)?;
     let session = account.view().session;
-    ops::widget_state_set(&gateway, session.as_deref(), &widget_id, &state).await.map_err(text)
+    let mut reply = ops::widget_state_set(&gateway, &widget_id, &state, base_version).await.map_err(text)?;
+    if reply["applied"] != true {
+        let current = reply["state"]["version"].as_i64().unwrap_or(0);
+        reply = ops::widget_state_set(&gateway, &widget_id, &state, current).await.map_err(text)?;
+        if reply["applied"] != true {
+            return Err(format!("widget state conflict at version {current}"));
+        }
+    }
+    let version = reply["state"]["version"].as_i64().unwrap_or(base_version + 1);
+    if submit {
+        let node_id = saved(&account.id).node_id;
+        ops::send_widget_ref(&gateway, &node_id, session.as_deref(), &widget_id, in_reply_to.as_deref())
+            .await
+            .map_err(text)?;
+        // The agent is now working on the input: status must say so.
+        account.change(|t| {
+            t.sent = Some(Instant::now());
+            t.replied = None;
+            t.view.working = true;
+        });
+        account.publish(&app);
+        account.wake.notify_one();
+    }
+    Ok(serde_json::json!({"version": version, "applied": true}))
 }
 
 /// Stop EVERYTHING in this chat: the turn, its subagents and browser
@@ -2633,19 +2727,19 @@ mod tests {
         assert_eq!(fresh.iter().map(|m| m.seq).collect::<Vec<_>>(), [2]);
         state.unread = true;
         track.titles.insert(Some("side".into()), "Research".into());
-        let strip = tabs(&track, start);
+        let strip = tabs(&mut track, start);
         assert_eq!(strip.len(), 2);
         assert!(strip[0].active && strip[0].title == "Main chat" && !strip[0].unread);
         assert!(!strip[1].active && strip[1].title == "Research" && strip[1].unread);
         // Opening it clears the unread flag; its messages are already there.
         switch(&mut track, Some("side".into()));
         assert_eq!(track.view.messages.len(), 2);
-        assert!(!tabs(&track, start)[1].unread);
+        assert!(!tabs(&mut track, start)[1].unread);
         // A background chat waiting on a reply counts as working.
         track.sent = Some(start);
         track.replied = None;
         switch(&mut track, None);
-        assert!(tabs(&track, start)[1].working);
+        assert!(tabs(&mut track, start)[1].working);
     }
 
     #[test]

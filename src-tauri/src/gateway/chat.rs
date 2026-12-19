@@ -55,6 +55,8 @@ pub struct Message {
     pub widget_id: Option<String>,
     /// State the backend already holds for that widget.
     pub widget_state: Option<Value>,
+    /// Backend state version, the base_version for the next save.
+    pub widget_version: Option<i64>,
     /// Skills and tools the user asked for with this message.
     pub uses: Vec<String>,
     /// This message also carried the app's instructions to Muse.
@@ -439,14 +441,15 @@ fn reply_relation(event: &Value) -> (Option<String>, bool) {
 }
 
 /// Widget id + saved state, wherever the payload carries them.
-fn widget_identity(payload: &Value, data: &Value) -> (Option<String>, Option<Value>) {
+fn widget_identity(payload: &Value, data: &Value) -> (Option<String>, Option<Value>, Option<i64>) {
     let id = first(&[
         &payload["widget_id"], &data["widget_id"], &payload["id"], &data["id"],
     ]);
     let raw = [&payload["state"], &data["state"], &payload["widget_state"], &data["widget_state"]]
         .into_iter().find(|v| v.is_object());
+    let version = raw.and_then(|v| v["version"].as_i64());
     let state = raw.map(|v| if v.get("data").is_some() { v["data"].clone() } else { v.clone() });
-    (id, state)
+    (id, state, version)
 }
 
 fn presentation(event: &Value, mut message: Message) -> Option<Message> {
@@ -460,9 +463,10 @@ fn presentation(event: &Value, mut message: Message) -> Option<Message> {
         // card below shows instead.
         Some("html") => {
             message.html = data["html"].as_str().filter(|s| !s.trim().is_empty()).map(String::from);
-            let (id, state) = widget_identity(payload, data);
+            let (id, state, version) = widget_identity(payload, data);
             message.widget_id = id;
             message.widget_state = state;
+            message.widget_version = version;
         }
         Some("voice_options") => message.voices = voices(data),
         Some("list") => {
@@ -530,9 +534,10 @@ pub fn to_message(event: &Value) -> Option<Message> {
         if widget["kind"] == "html" {
             if let Some(html) = widget["data"]["html"].as_str().filter(|s| !s.trim().is_empty()) {
                 message.html = Some(html.to_string());
-                let (id, state) = widget_identity(widget, &widget["data"]);
+                let (id, state, version) = widget_identity(widget, &widget["data"]);
                 message.widget_id = id;
                 message.widget_state = state;
+                message.widget_version = version;
             } else if let Some(note) = clean(&widget["fallback_text"]) {
                 notes.push(note);
             }

@@ -4,8 +4,68 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Status codes that mean Muse is busy (from the website).
-const BUSY: &[&str] = &["responding", "composing", "making_something", "working", "waiting_for_subagents", "compacting"];
+/// Status codes that mean Muse is idle. Anything else the backend
+/// reports is work: a new activity code must never read as "Ready"
+/// while Muse is running (that was the sidebar bug).
+const IDLE: &[&str] = &["", "idle", "done", "ready", "complete", "completed", "finished", "stopped", "cancelled", "canceled", "error"];
+
+pub fn code_busy(code: &str) -> bool {
+    !IDLE.contains(&code)
+}
+
+/// The one status every surface shows, per chat and per account.
+/// Derived in exactly one place (service::phase_of); the sidebar card,
+/// header, tab dots, working bar and Stop button only render it.
+#[derive(PartialEq, Debug, Clone, Copy)]
+pub enum Phase {
+    Idle,
+    Working,
+    WaitingInput,
+    Reconnecting,
+    Error,
+}
+
+impl Phase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Phase::Idle => "idle",
+            Phase::Working => "working",
+            Phase::WaitingInput => "waiting",
+            Phase::Reconnecting => "reconnecting",
+            Phase::Error => "error",
+        }
+    }
+    /// Account roll-up: the most urgent chat wins.
+    fn rank(self) -> u8 {
+        match self {
+            Phase::Working => 4,
+            Phase::WaitingInput => 3,
+            Phase::Reconnecting => 2,
+            Phase::Error => 1,
+            Phase::Idle => 0,
+        }
+    }
+    pub fn worst(phases: impl IntoIterator<Item = Phase>) -> Phase {
+        phases.into_iter().max_by_key(|p| p.rank()).unwrap_or(Phase::Idle)
+    }
+    pub fn active(self) -> bool {
+        matches!(self, Phase::Working | Phase::WaitingInput | Phase::Reconnecting)
+    }
+}
+
+/// Derive one chat's phase from backend truth. Unknown/offline is
+/// Reconnecting, never Ready; only a connected, quiet chat is Idle.
+pub fn derive(connection: &str, working: bool, waiting: bool) -> Phase {
+    match connection {
+        "signed_out" | "expired" => Phase::Error,
+        "offline" | "connecting" => {
+            if working || waiting { Phase::Reconnecting } else { Phase::Reconnecting }
+        }
+        _ if waiting => Phase::WaitingInput,
+        _ if working => Phase::Working,
+        _ => Phase::Idle,
+    }
+}
 /// Tool entries kept per account.
 const MOST: usize = 300;
 const MOST_TEXT: usize = 2000;
@@ -157,7 +217,7 @@ pub fn apply(record: &Value, now: i64, status: &mut Option<Status>, log: &mut Ve
             let words = text(&payload["activity_text"]).map(String::from);
             let session = session_of(payload);
             // Keep each new thinking line in the timeline, once.
-            if BUSY.contains(&code) {
+            if code_busy(code) {
                 if let Some(words) = &words {
                     let last = log.iter().rev().find(|a| a.session == session);
                     if last.map(|a| (a.source.as_str(), a.title.as_str())) != Some(("think", words.as_str())) {
@@ -177,7 +237,7 @@ pub fn apply(record: &Value, now: i64, status: &mut Option<Status>, log: &mut Ve
                 }
             }
             *status = Some(Status {
-                busy: BUSY.contains(&code),
+                busy: code_busy(code),
                 text: words.unwrap_or_else(|| pretty(code)),
                 emoji: text(&payload["activity_emoji"]).map(String::from),
                 at_ms: now,
@@ -226,5 +286,37 @@ mod tests {
         assert_eq!((log[1].title.as_str(), log[1].detail.as_str(), log[1].name.as_str()), ("Web search", "hiking", "web_search"));
         assert_eq!((log[1].state.as_str(), log[1].output.as_str(), log[1].at_ms), ("failed", "offline", 5));
         assert_eq!((log[2].detail.as_str(), log[2].output.as_str()), ("Install ffmpeg\napt install ffmpeg", "ok\nwarn"));
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_activity_code_is_working_not_ready() {
+        assert!(code_busy("waiting_for_browser"));
+        assert!(code_busy("thinking"));
+        assert!(!code_busy("idle"));
+        assert!(!code_busy(""));
+    }
+
+    #[test]
+    fn offline_is_reconnecting_never_idle() {
+        assert_eq!(derive("offline", false, false), Phase::Reconnecting);
+        assert_eq!(derive("connecting", true, false), Phase::Reconnecting);
+        assert_eq!(derive("expired", false, false), Phase::Error);
+        assert_eq!(derive("online", false, false), Phase::Idle);
+        assert_eq!(derive("online", true, false), Phase::Working);
+        assert_eq!(derive("online", true, true), Phase::WaitingInput);
+    }
+
+    #[test]
+    fn account_rollup_multi_chat() {
+        // One chat working, one idle: account is Working.
+        assert_eq!(Phase::worst([Phase::Idle, Phase::Working]), Phase::Working);
+        assert_eq!(Phase::worst([Phase::Idle, Phase::Idle]), Phase::Idle);
+        assert_eq!(Phase::worst([Phase::Reconnecting, Phase::Idle]), Phase::Reconnecting);
+        assert_eq!(Phase::worst([]), Phase::Idle);
     }
 }

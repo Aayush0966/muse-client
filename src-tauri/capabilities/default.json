@@ -56,6 +56,7 @@
     "allow-update-state",
     "allow-update-run",
     "allow-update-restart",
-    "allow-shell-stop-all"
+    "allow-shell-stop-all",
+    "allow-debug-export-logs"
   ]
 }

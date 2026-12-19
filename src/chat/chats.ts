@@ -19,6 +19,7 @@ export type ChatTab = {
   session: string | null;
   title: string;
   working: boolean;
+  phase?: "idle" | "working" | "waiting" | "reconnecting" | "error";
   unread: boolean;
   active: boolean;
   temporary?: boolean;
@@ -78,18 +79,21 @@ export function createChats(
   strip.hidden = true;
   document.querySelector("header")?.after(strip);
 
-  function dot(working: boolean, unread: boolean): HTMLSpanElement | null {
-    if (!working && !unread) return null;
+  function dot(tab: ChatTab): HTMLSpanElement | null {
+    const phase = tab.phase ?? (tab.working ? "working" : "idle");
+    if (phase === "idle" && !tab.unread) return null;
     const mark = document.createElement("span");
-    mark.className = working ? "tab-dot working" : "tab-dot unread";
-    mark.title = working ? "Working" : "Unread";
+    mark.className = phase !== "idle" ? "tab-dot working" : "tab-dot unread";
+    mark.title =
+      phase === "working" ? "Working" : phase === "waiting" ? "Waiting for your answer"
+      : phase === "reconnecting" ? "Reconnecting" : phase === "error" ? "Sign-in problem" : "Unread";
     return mark;
   }
 
   function drawTabs(tabs: ChatTab[]) {
     strip.hidden = tabs.length < 2;
     if (strip.hidden) return;
-    const key = JSON.stringify(tabs.map((t) => [t.session, t.title, t.working, t.unread, t.active, t.temporary]));
+    const key = JSON.stringify(tabs.map((t) => [t.session, t.title, t.working, t.phase, t.unread, t.active, t.temporary]));
     if (strip.dataset.key === key) return;
     strip.dataset.key = key;
     strip.replaceChildren(
@@ -101,7 +105,7 @@ export function createChats(
         const name = document.createElement("span");
         name.className = "chat-tab-name";
         name.textContent = tab.title;
-        const mark = dot(tab.working, tab.unread);
+        const mark = dot(tab);
         if (mark) row.append(mark);
         row.append(name);
         const shut = document.createElement("span");
@@ -150,7 +154,7 @@ export function createChats(
           row.dataset.session = item.id;
           const name = document.createElement("b");
           name.textContent = item.temporary ? `🔒 ${item.title}` : item.title;
-          const mark = dot(item.working, item.unread);
+          const mark = dot({ session: item.id, title: item.title, working: item.working, unread: item.unread, active: false });
           if (mark) row.append(mark);
           row.append(name);
           row.addEventListener("click", (event) => {

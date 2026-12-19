@@ -41,6 +41,7 @@ type Message = {
   html: string | null;
   widget_id: string | null;
   widget_state: unknown;
+  widget_version: number | null;
   /** Skills and tools asked for with this message. */
   uses: string[];
   /** The app's instructions went with it. */
@@ -63,6 +64,9 @@ type View = {
   name: string | null;
   avatar: string | null;
   working: boolean;
+  /** Unified phase from Rust; the working bar renders this only. */
+  phase?: "idle" | "working" | "waiting" | "reconnecting" | "error";
+  working_since_ms?: number | null;
   more: boolean;
   status?: { text: string; emoji: string | null } | null;
   activity?: Step[];
@@ -246,7 +250,6 @@ const safeName = (text: string) => text.replace(/[^A-Za-z0-9._:-]/g, "_").slice(
 
 /** Submissions already sent to Muse, so a re-render never re-sends one. */
 const widgetSent = new Set<string>();
-let widgetSendTimer: ReturnType<typeof setTimeout> | undefined;
 
 /** The value a submitted widget carries, in plain words for Muse. */
 function widgetValue(state: unknown): string {
@@ -281,6 +284,7 @@ function keepFor(message: Message, slot: string): Keep {
     return saved;
   };
   let loadedJson: string | null = null;
+  let backendVersion = message.widget_version ?? 0;
   return {
     load: () =>
       all().then((states) => {
@@ -288,8 +292,18 @@ function keepFor(message: Message, slot: string): Keep {
         loadedJson = JSON.stringify(found ?? null);
         return found;
       }),
-    save: (state, submit = false) => {
+    save: (state, submitFlag = false) => {
       void all().then((states) => (states[widget] = state));
+      // A submit notifies the agent via structured widget_ref (Rust
+      // side), deduped per widget + value; re-saving loaded state is
+      // not a new submission. No fake visible user message.
+      let submit = isSubmit(state, submitFlag);
+      if (submit && !submitFlag && loadedJson !== null && JSON.stringify(state) === loadedJson) submit = false;
+      if (submit) {
+        const dedupe = `${backendId ?? widget}|${widgetValue(state)}`;
+        if (widgetSent.has(dedupe)) submit = false;
+        else widgetSent.add(dedupe);
+      }
       const key = `${scope}|${widget}`;
       clearTimeout(stateTimers.get(key));
       stateTimers.set(
@@ -298,24 +312,22 @@ function keepFor(message: Message, slot: string): Keep {
           stateTimers.delete(key);
           invoke("widget_state_save", { scope, widget, data: JSON.stringify({ v: state }) }).catch(problem);
           if (backendId) {
-            invoke("widget_state_backend", { widgetId: backendId, state }).catch(problem);
+            invoke<{ version: number }>("widget_state_backend", {
+              widgetId: backendId,
+              state,
+              baseVersion: backendVersion,
+              submit,
+              inReplyTo: message.id || null,
+            }).then(
+              (reply) => {
+                backendVersion = reply.version;
+                if (submit) notice(`Widget input sent: ${widgetValue(state)}`);
+              },
+              (e) => problem(`Widget input could not be saved: ${String(e)}`),
+            );
           }
-        }, submit || isSubmit(state) ? 0 : 500),
+        }, submit ? 0 : 500),
       );
-      if (!isSubmit(state, submit)) return;
-      // A widget re-saving the state it loaded is not a new submission.
-      if (!submit && loadedJson !== null && JSON.stringify(state) === loadedJson) return;
-      const value = widgetValue(state);
-      const dedupe = `${backendId ?? widget}|${value}`;
-      if (widgetSent.has(dedupe)) return;
-      widgetSent.add(dedupe);
-      clearTimeout(widgetSendTimer);
-      widgetSendTimer = setTimeout(() => {
-        void send(
-          `[Widget input] I submitted this in the widget you sent${backendId ? ` (${backendId})` : ""}: ${value}\nFull widget state: ${JSON.stringify(state)}`,
-          message.id || null,
-        );
-      }, 300);
     },
   };
 }
@@ -843,8 +855,10 @@ function render(toEnd = false) {
   $("older").hidden = !view.more;
   name();
   const muse = museName();
-  const busy = view.working || pending.length > 0;
-  if (busy && work.since === null) work = { ...work, since: Date.now() };
+  const busy =
+    view.phase === "working" || view.phase === "waiting" || view.phase === "reconnecting" ||
+    view.working || pending.length > 0;
+  if (busy && work.since === null) work = { ...work, since: view.working_since_ms ?? Date.now() };
   if (!busy) work = { ...work, since: null, reconnecting: false };
   $("thread").classList.toggle("busy", busy);
   $("temp-banner").hidden = !view.temporary;
@@ -992,7 +1006,13 @@ for (const option of modeMenu.querySelectorAll<HTMLButtonElement>("[data-mode]")
 }
 
 function show(next: View) {
-  work = onEvent(work, next.working || pending.length > 0, Date.now());
+  work = onEvent(
+    work,
+    next.phase === "working" || next.phase === "waiting" || next.phase === "reconnecting" ||
+      next.working || pending.length > 0,
+    Date.now(),
+  );
+  if (next.working_since_ms && work.since !== null) work = { ...work, since: next.working_since_ms };
   const switched = view !== null && view.session !== next.session;
   const opened = view === null || switched;
   if (switched) {

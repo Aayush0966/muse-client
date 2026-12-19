@@ -47,6 +47,8 @@ const COMMANDS: &[&str] = &[
     "widget_put",
     "widget_state_load",
     "widget_state_save",
+    "widget_state_backend",
+    "debug_export_logs",
     "code_run",
     "chat_file",
     "chat_save",
