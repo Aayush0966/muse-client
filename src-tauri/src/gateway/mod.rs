@@ -8,7 +8,7 @@ mod dictation;
 pub mod error;
 pub mod login;
 pub mod ops;
-mod progress;
+pub(crate) mod progress;
 pub mod proto;
 pub mod routes;
 pub mod service;

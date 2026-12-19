@@ -8,6 +8,10 @@ export type TabStatus = {
   url: string;
   title: string | null;
   working: boolean;
+  /** Unified phase from Rust: idle/working/waiting/reconnecting/error. */
+  phase: "idle" | "working" | "waiting" | "reconnecting" | "error";
+  working_since_ms: number | null;
+  activity: string | null;
   working_ms_left: number;
   takeover: boolean;
   muse_here: boolean;

@@ -37,6 +37,7 @@
     "allow-widget-put",
     "allow-widget-state-load",
     "allow-widget-state-save",
-    "allow-code-run"
+    "allow-code-run",
+    "allow-widget-state-backend"
   ]
 }

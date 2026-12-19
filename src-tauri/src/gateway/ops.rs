@@ -145,20 +145,39 @@ pub async fn send(
 }
 
 /// Parameters for saving one widget's state where the agent reads it.
-pub fn widget_state_params(session: Option<&str>, widget_id: &str, state: &Value) -> Value {
-    scope(json!({"widget_id": widget_id, "state": state}), session)
+/// `base_version` is required by the backend (verified live 2026-12-20:
+/// without it, HTTP 400 "missing field `base_version`" — the v0.2.17 bug,
+/// every save was rejected and the agent read version 0 forever).
+pub fn widget_state_params(widget_id: &str, state: &Value, base_version: i64) -> Value {
+    json!({"widget_id": widget_id, "state": state, "base_version": base_version})
 }
 
 /// Save a widget's state to the backend durable store (widget.state).
-/// The app-local copy alone left the agent reading version 0 forever.
+/// Returns the backend reply: {applied, state:{data, version}}.
+/// applied=false means base_version was stale; reply carries the
+/// current version to retry with.
 pub async fn widget_state_set(
     gateway: &Gateway,
-    session: Option<&str>,
     widget_id: &str,
     state: &Value,
-) -> Result<()> {
-    gateway.call("widgets.state.set", widget_state_params(session, widget_id, state)).await?;
-    Ok(())
+    base_version: i64,
+) -> Result<Value> {
+    gateway.call("widgets.state.set", widget_state_params(widget_id, state, base_version)).await
+}
+
+/// Tell the agent a widget was submitted, the proper structured way:
+/// a `widget_ref` item in chat.stream (verified live: accepted, creates
+/// a message referencing the widget + its saved state). No fake visible
+/// user text pretending the user typed the input.
+pub async fn send_widget_ref(
+    gateway: &Gateway,
+    node_id: &str,
+    session: Option<&str>,
+    widget_id: &str,
+    in_reply_to: Option<&str>,
+) -> Result<i64> {
+    let items = vec![json!({"type": "widget_ref", "widget_id": widget_id})];
+    send(gateway, node_id, session, items, in_reply_to).await
 }
 
 /// Stop what Muse is doing in this chat.
@@ -299,11 +318,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn widget_state_params_carry_id_state_and_session() {
-        let p = widget_state_params(Some("s1"), "widget-abc", &json!({"value": "hi", "sent": true}));
-        assert_eq!(p["widget_id"], "widget-abc");
-        assert_eq!(p["state"]["value"], "hi");
-        assert_eq!(p["session_id"], "s1");
+    fn widget_state_params_carry_id_state_and_base_version() {
+        // Exact payload the backend accepts (live-verified): base_version
+        // is required, session_id is not part of it.
+        let p = widget_state_params("widget-abc", &json!({"value": "hi", "sent": true}), 3);
+        assert_eq!(p, json!({"widget_id": "widget-abc", "state": {"value": "hi", "sent": true}, "base_version": 3}));
     }
 
     #[test]

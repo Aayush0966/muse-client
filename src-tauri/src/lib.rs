@@ -1054,6 +1054,41 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::is_muse_url;
+
+    /// Every registered command must be declared in build.rs COMMANDS
+    /// and allowed by some capability, or Tauri ACL silently blocks it
+    /// at runtime ("Command X not allowed by ACL" — widget_state_backend
+    /// and debug_export_logs shipped that way in v0.2.17).
+    #[test]
+    fn every_command_is_declared_and_allowed() {
+        let build = include_str!("../build.rs");
+        let commands: Vec<&str> = build
+            .split("const COMMANDS")
+            .nth(1)
+            .unwrap()
+            .split("];")
+            .next()
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix('"')?.split('"').next())
+            .collect();
+        let lib = include_str!("lib.rs");
+        let handler = lib.split("generate_handler![").nth(1).unwrap().split("])").next().unwrap();
+        let caps = format!(
+            "{}{}",
+            include_str!("../capabilities/default.json"),
+            include_str!("../capabilities/light-chat.json")
+        );
+        for line in handler.lines() {
+            let name = line.trim().trim_end_matches(',').rsplit("::").next().unwrap_or("");
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                continue;
+            }
+            assert!(commands.contains(&name), "{name} missing from build.rs COMMANDS");
+            let perm = format!("allow-{}", name.replace('_', "-"));
+            assert!(caps.contains(&perm), "{name} missing capability {perm}");
+        }
+    }
     use url::Url;
 
     #[test]
