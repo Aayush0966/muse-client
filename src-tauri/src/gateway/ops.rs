@@ -144,6 +144,23 @@ pub async fn send(
     Ok(baseline)
 }
 
+/// Parameters for saving one widget's state where the agent reads it.
+pub fn widget_state_params(session: Option<&str>, widget_id: &str, state: &Value) -> Value {
+    scope(json!({"widget_id": widget_id, "state": state}), session)
+}
+
+/// Save a widget's state to the backend durable store (widget.state).
+/// The app-local copy alone left the agent reading version 0 forever.
+pub async fn widget_state_set(
+    gateway: &Gateway,
+    session: Option<&str>,
+    widget_id: &str,
+    state: &Value,
+) -> Result<()> {
+    gateway.call("widgets.state.set", widget_state_params(session, widget_id, state)).await?;
+    Ok(())
+}
+
 /// Stop what Muse is doing in this chat.
 pub async fn cancel(gateway: &Gateway, session: Option<&str>) -> Result<()> {
     gateway.call("chat.cancel", scope(json!({}), session)).await?;
@@ -280,6 +297,14 @@ pub async fn wait_for_reply(gateway: &Gateway, baseline: i64, wait: Duration) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widget_state_params_carry_id_state_and_session() {
+        let p = widget_state_params(Some("s1"), "widget-abc", &json!({"value": "hi", "sent": true}));
+        assert_eq!(p["widget_id"], "widget-abc");
+        assert_eq!(p["state"]["value"], "hi");
+        assert_eq!(p["session_id"], "s1");
+    }
 
     #[test]
     fn uploads_are_checked_and_named_safely() {

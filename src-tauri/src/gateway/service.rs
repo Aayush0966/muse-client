@@ -1773,22 +1773,59 @@ pub(crate) async fn send_message(
     .map_err(text)
 }
 
-/// Stop what Muse is doing, here and on its computer.
+/// Save one widget's state to the backend store the agent reads.
 #[tauri::command]
-pub(crate) async fn chat_stop(app: AppHandle, webview: tauri::Webview) -> std::result::Result<(), String> {
+pub(crate) async fn widget_state_backend(
+    app: AppHandle,
+    webview: tauri::Webview,
+    widget_id: String,
+    state: Value,
+) -> std::result::Result<(), String> {
+    if widget_id.is_empty() || widget_id.len() > 200 {
+        return Err("bad widget id".into());
+    }
     let account = account(&app, &own(&webview)?).map_err(text)?;
     let gateway = account.gateway(&app).await.map_err(text)?;
     let session = account.view().session;
-    account.change(|t| t.halts += 1);
-    ops::cancel(&gateway, session.as_deref()).await.map_err(text)?;
+    ops::widget_state_set(&gateway, session.as_deref(), &widget_id, &state).await.map_err(text)
+}
+
+/// Stop EVERYTHING in this chat: the turn, its subagents and browser
+/// tasks (backend cancel), app-tool rounds (halts), shell jobs and the
+/// mic on this computer. Status clears even if the cancel call fails,
+/// and halted rounds never send late results.
+#[tauri::command]
+pub(crate) async fn chat_stop(app: AppHandle, webview: tauri::Webview) -> std::result::Result<(), String> {
+    let account = account(&app, &own(&webview)?).map_err(text)?;
+    let session = account.view().session;
     account.change(|t| {
+        t.halts += 1;
+        if let Some(state) = t.chats.get_mut(&session) {
+            state.halts += 1;
+        }
         t.sent = None;
         t.replied = None;
         t.statuses.remove(&apptools::key(session.as_deref()));
         progress::settle(&mut t.log, &session, ops::now_ms());
         t.log_dirty = true;
         t.view.working = false;
+        t.acting = false;
+        if let Some(state) = t.chats.get_mut(&session) {
+            state.acting = false;
+            state.sent = None;
+            state.replied = None;
+        }
     });
+    account.publish(&app);
+    account.wake.notify_one();
+    stop_mic(&app);
+    let shell_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = shell_app;
+        crate::shell::stop_all("stopped from chat");
+    });
+    let gateway = account.gateway(&app).await.map_err(text)?;
+    ops::cancel(&gateway, session.as_deref()).await.map_err(text)?;
     account.publish(&app);
     account.wake.notify_one();
     Ok(())

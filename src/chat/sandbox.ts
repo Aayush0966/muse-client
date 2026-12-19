@@ -23,7 +23,16 @@ function button(label: string, cls: string, onClick: (event: MouseEvent) => void
 }
 
 /** Where a widget's state is kept. */
-export type Keep = { load: () => Promise<unknown>; save: (state: unknown) => void };
+export type Keep = { load: () => Promise<unknown>; save: (state: unknown, submit?: boolean) => void };
+
+/** A state that means "the user submitted this": explicit submit(), or
+    sent/submitted flagged true. Plain setState (ticks, sliders) is not. */
+export function isSubmit(state: unknown, flagged = false): boolean {
+  if (flagged) return true;
+  if (!state || typeof state !== "object") return false;
+  const s = state as Record<string, unknown>;
+  return s.sent === true || s.submitted === true || s.submit === true;
+}
 
 const POLICY = [
   "default-src 'none'",
@@ -58,7 +67,7 @@ const MOST_STATE = 48_000;
     time; setState sends the new state up to the chat, which keeps it. */
 function bridge(saved: unknown): string {
   const json = JSON.stringify(saved ?? null).replace(/</g, "\\u003c");
-  return `<script>(function(){if(window.hatchWidget)return;var state=${json};var seeded=state!==null;function copy(v){try{return JSON.parse(JSON.stringify(v))}catch(e){return v}}window.hatchWidget={getState:function(defaults){if(!seeded){state=copy(defaults===undefined?{}:defaults);seeded=true}return state},setState:function(next){state=copy(next);seeded=true;try{parent.postMessage({widgetState:state},"*")}catch(e){}try{window.dispatchEvent(new CustomEvent("hatch-widget-state",{detail:{state:state}}))}catch(e){}}}})();</script>`;
+  return `<script>(function(){if(window.hatchWidget)return;var state=${json};var seeded=state!==null;function copy(v){try{return JSON.parse(JSON.stringify(v))}catch(e){return v}}window.hatchWidget={getState:function(defaults){if(!seeded){state=copy(defaults===undefined?{}:defaults);seeded=true}return state},setState:function(next){state=copy(next);seeded=true;try{parent.postMessage({widgetState:state},"*")}catch(e){}try{window.dispatchEvent(new CustomEvent("hatch-widget-state",{detail:{state:state}}))}catch(e){}},submit:function(next){if(next!==undefined){state=copy(next);seeded=true}try{parent.postMessage({widgetState:state,widgetSubmit:true},"*")}catch(e){}try{window.dispatchEvent(new CustomEvent("hatch-widget-state",{detail:{state:state}}))}catch(e){}}}})();</script>`;
 }
 
 /** The document with its policy first, so no script of Muse's can run before it.
@@ -117,13 +126,13 @@ const PAGE_POLICY = [
     bridge (pages may use it), and a theme-matched base so a page that paints
     no background shows the app canvas, never a white sheet. The page's own
     styles still win. */
-export function pageDocument(html: string): string {
+export function pageDocument(html: string, preview = false): string {
   const meta = `<meta http-equiv="Content-Security-Policy" content="${PAGE_POLICY}">`;
   const theme = document.documentElement.dataset.theme;
   const light = theme === "paper" || theme === "ivory";
   const cs = getComputedStyle(document.documentElement);
   const canvas = cs.getPropertyValue("--canvas").trim() || (light ? "#f6f6f4" : "#0e0f14");
-  const base = `<style>html{background:${canvas};color-scheme:${light ? "light" : "dark"}}</style>`;
+  const base = `<style>html{background:${canvas};color-scheme:${light ? "light" : "dark"}}${preview ? "html,body{overflow:hidden!important;scrollbar-width:none}::-webkit-scrollbar{display:none}" : ""}</style>`;
   const doctype = /^\s*<!doctype[^>]*>/i.exec(html.slice(0, 200));
   return doctype
     ? `${doctype[0]}${meta}${base}${bridge(null)}${html.slice(doctype[0].length)}`
@@ -131,14 +140,14 @@ export function pageDocument(html: string): string {
 }
 
 /** Load an HTML file into a sandboxed frame via the widget:// scheme. */
-export async function pageFrame(html: string, label: string): Promise<HTMLIFrameElement> {
+export async function pageFrame(html: string, label: string, preview = false): Promise<HTMLIFrameElement> {
   const frame = h("iframe", "", undefined, {
     sandbox: "allow-scripts",
     title: label,
     referrerpolicy: "no-referrer",
     allow: "",
   });
-  frame.src = (await invoke("widget_put", { html: pageDocument(html), page: true })) as string;
+  frame.src = (await invoke("widget_put", { html: pageDocument(html, preview), page: true })) as string;
   return frame;
 }
 
@@ -157,7 +166,7 @@ function listen() {
   window.addEventListener("message", (event) => {
     const source = event.source as Window | null;
     if (!source) return;
-    const data = (event.data ?? null) as { height?: unknown; ready?: unknown; widgetState?: unknown } | null;
+    const data = (event.data ?? null) as { height?: unknown; ready?: unknown; widgetState?: unknown; widgetSubmit?: unknown } | null;
     if (data?.ready === true) {
       readyFrames.add(source);
       return;
@@ -166,7 +175,7 @@ function listen() {
     if (!frame) return;
     if (data && "widgetState" in data) {
       const text = JSON.stringify(data.widgetState ?? null);
-      if (text.length <= MOST_STATE) keepers.get(frame)?.save(JSON.parse(text));
+      if (text.length <= MOST_STATE) keepers.get(frame)?.save(JSON.parse(text), data.widgetSubmit === true);
       return;
     }
     const height = data?.height;
