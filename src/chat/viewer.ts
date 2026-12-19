@@ -3,6 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { el, markdown } from "./markdown";
 import type { Pdf } from "./pdf";
+import { pageFrame } from "./sandbox";
 
 export type MuseFile = { path: string; kind: "image" | "audio" | "video" | "file"; name: string; bytes: number | null };
 
@@ -125,12 +126,9 @@ async function draw(file: MuseFile, as: Exclude<How, "outside" | null>): Promise
   if (cut) text = text.slice(0, MOST_TEXT);
   let node: HTMLElement;
   if (as === "page") {
-    // No scripts, no forms, no navigation: a picture made of HTML.
-    const frame = el("iframe");
-    frame.setAttribute("sandbox", "");
-    frame.title = file.name;
-    frame.srcdoc = text;
-    node = frame;
+    // Scripts run, sandboxed on widget:// (srcdoc inherits the window CSP
+    // and stays blank). No same-origin, forms or navigation.
+    node = await pageFrame(text, file.name);
   } else if (as === "markdown") {
     node = el("div", "body");
     node.append(markdown(text, (link) => void invoke("chat_open", { url: link }).catch(() => {})));
@@ -164,7 +162,9 @@ async function drawPreview(file: MuseFile, as: How, box: HTMLElement) {
     box.replaceChildren(canvas, el("span", "preview-more", `${pages} ${pages === 1 ? "page" : "pages"}`));
     return;
   }
-  const text = new TextDecoder().decode(bytes.slice(0, 60_000));
+  // A page preview needs the whole document: cutting it mid-script leaves
+  // a blank frame. Other kinds only show the first lines.
+  const text = new TextDecoder().decode(bytes.slice(0, as === "page" ? MOST_TEXT : 60_000));
   if (as === "markdown") {
     const body = el("div", "body");
     body.append(markdown(text.slice(0, 2_500), () => {}));
@@ -178,12 +178,9 @@ async function drawPreview(file: MuseFile, as: How, box: HTMLElement) {
     }
     box.replaceChildren(table);
   } else if (as === "page") {
-    // No scripts at all in a preview: a picture made of HTML.
-    const frame = el("iframe");
-    frame.setAttribute("sandbox", "");
+    // Same sandboxed page as the panel, scaled down; clicks open the panel.
+    const frame = await pageFrame(text, file.name);
     frame.setAttribute("tabindex", "-1");
-    frame.title = file.name;
-    frame.srcdoc = text;
     box.replaceChildren(frame);
   } else {
     box.replaceChildren(el("pre", "", text.split("\n").slice(0, PREVIEW_LINES).join("\n")));

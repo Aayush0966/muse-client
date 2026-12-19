@@ -398,20 +398,12 @@ function fileView(file: MuseFile): HTMLElement {
   return wrap;
 }
 
-const host = (url: string) => {
-  try {
-    return new URL(url).host.replace(/^www\./, "");
-  } catch {
-    return url;
-  }
-};
-
 function cardView(card: Card): HTMLElement {
   const node = el(card.url ? "button" : "div", "card");
   const head = el("span", "card-title", card.title);
   node.append(head);
   if (card.subtitle) node.append(el("span", "card-sub", card.subtitle));
-  const facts = [card.status, card.url && host(card.url)].filter((f): f is string => !!f);
+  const facts = [card.status].filter((f): f is string => !!f);
   if (facts.length) {
     const meta = el("span", "card-meta");
     meta.append(...facts.map((f) => el("span", "", f)));
@@ -484,11 +476,6 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   for (const choice of message.choices) {
     const picked = choice.selected ?? (answer && choice.options.includes(answer) ? answer : null);
     node.append(choiceView(message, choice.options, picked, picked !== null || answer !== null));
-  }
-  if (message.intro) {
-    const note = el("span", "note", "Sent with this app's instructions");
-    note.title = `${museName()} was told how to open sites and use tools here. It also shows on muse.ai.`;
-    node.append(note);
   }
   const meta = el("div", "meta");
   if (message.at_ms) {

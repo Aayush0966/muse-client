@@ -94,6 +94,54 @@ export function guarded(html: string, saved: unknown = null): string {
     : `<!doctype html>${meta}${base}${bridge(saved)}${REPORTER}${html}`;
 }
 
+/** Policy for an HTML *file* Muse sent (a page, not a widget): its scripts
+    run and it may load https assets, but it stays in an opaque sandbox with
+    no reach into the app. Served from widget:// like widgets — a srcdoc
+    document inherits the window CSP (script-src 'self'), so its inline
+    scripts never ran and the page sat blank white. */
+const PAGE_POLICY = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline' https:",
+  "style-src 'unsafe-inline' https:",
+  "img-src data: blob: https:",
+  "font-src data: https:",
+  "media-src data: blob: https:",
+  "connect-src https:",
+  "frame-src 'none'",
+  "form-action 'none'",
+  "base-uri 'none'",
+  "object-src 'none'",
+].join("; ");
+
+/** An HTML file as a runnable document: page policy first, the widget state
+    bridge (pages may use it), and a theme-matched base so a page that paints
+    no background shows the app canvas, never a white sheet. The page's own
+    styles still win. */
+export function pageDocument(html: string): string {
+  const meta = `<meta http-equiv="Content-Security-Policy" content="${PAGE_POLICY}">`;
+  const theme = document.documentElement.dataset.theme;
+  const light = theme === "paper" || theme === "ivory";
+  const cs = getComputedStyle(document.documentElement);
+  const canvas = cs.getPropertyValue("--canvas").trim() || (light ? "#f6f6f4" : "#0e0f14");
+  const base = `<style>html{background:${canvas};color-scheme:${light ? "light" : "dark"}}</style>`;
+  const doctype = /^\s*<!doctype[^>]*>/i.exec(html.slice(0, 200));
+  return doctype
+    ? `${doctype[0]}${meta}${base}${bridge(null)}${html.slice(doctype[0].length)}`
+    : `<!doctype html>${meta}${base}${bridge(null)}${html}`;
+}
+
+/** Load an HTML file into a sandboxed frame via the widget:// scheme. */
+export async function pageFrame(html: string, label: string): Promise<HTMLIFrameElement> {
+  const frame = h("iframe", "", undefined, {
+    sandbox: "allow-scripts",
+    title: label,
+    referrerpolicy: "no-referrer",
+    allow: "",
+  });
+  frame.src = (await invoke("widget_put", { html: pageDocument(html), page: true })) as string;
+  return frame;
+}
+
 const frames = new Map<Window, HTMLIFrameElement>();
 /** Where each frame's state goes. */
 const keepers = new WeakMap<HTMLIFrameElement, Keep>();
