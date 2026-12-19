@@ -15,6 +15,7 @@ import { copyButton, el, linksIn, markdown, setRunner } from "./markdown";
 import { createMentions, type Mention } from "./mention";
 import { createPicker } from "./picker";
 import { drawActivity, startClock, tasks } from "./activity";
+import { doingLabel, idleWork, onEvent, onTick, type WorkState } from "./working";
 import { canRun, run } from "./run";
 import { htmlFrame, type Keep } from "./sandbox";
 import { stepsView, type Step } from "./steps";
@@ -86,6 +87,22 @@ const { label } = (window as unknown as { __TAURI_INTERNALS__: { metadata: { cur
   .__TAURI_INTERNALS__.metadata.currentWebview;
 
 let view: View | null = null;
+/** Working-bar state: elapsed time + stall watchdog (working.ts). */
+let work: WorkState = idleWork(Date.now());
+let doingBase = "";
+function paintDoing() {
+  const text = doingLabel(doingBase, work, Date.now());
+  if ($("doing").textContent !== text) $("doing").textContent = text;
+}
+setInterval(() => {
+  if (work.since === null) return;
+  const tick = onTick(work, Date.now());
+  work = tick.state;
+  // Silent stream while working: resync on our own instead of hanging
+  // until the user asks "done?". join() re-subscribes and re-reads state.
+  if (tick.resync) void join().catch(() => {});
+  paintDoing();
+}, 1000);
 /** The name the user gave this account. */
 let account = "";
 const museName = () => view?.name || account || "Muse";
@@ -780,10 +797,13 @@ function render(toEnd = false) {
   $("older").hidden = !view.more;
   name();
   const muse = museName();
-  $("thread").classList.toggle("busy", view.working);
+  const busy = view.working || pending.length > 0;
+  if (busy && work.since === null) work = { ...work, since: Date.now() };
+  if (!busy) work = { ...work, since: null, reconnecting: false };
+  $("thread").classList.toggle("busy", busy);
   $("temp-banner").hidden = !view.temporary;
   document.body.classList.toggle("temporary", !!view.temporary);
-  $("working").hidden = !view.working;
+  $("working").hidden = !busy;
   const running = view.activity?.find((s) => s.state === "running");
   const doing = view.local?.length
     ? `${muse} is waiting for your answer`
@@ -792,8 +812,8 @@ function render(toEnd = false) {
       : running
         ? `${muse} is using ${running.title}…`
         : `${muse} is working…`;
-  // Only when it changes, or a screen reader would repeat it.
-  if ($("doing").textContent !== doing) $("doing").textContent = doing;
+  doingBase = view.connection === "offline" && busy ? `${muse} is working · reconnecting` : doing;
+  paintDoing();
   const asks = view.messages.filter((m) => m.role === "user" && m.tool_result === null && m.at_ms);
   drawActivity($("activity-list"), tasks(asks, view.activity ?? [], view.working), doing);
   const out = view.connection === "signed_out" || view.connection === "expired";
@@ -926,6 +946,7 @@ for (const option of modeMenu.querySelectorAll<HTMLButtonElement>("[data-mode]")
 }
 
 function show(next: View) {
+  work = onEvent(work, next.working || pending.length > 0, Date.now());
   const switched = view !== null && view.session !== next.session;
   const opened = view === null || switched;
   if (switched) {
