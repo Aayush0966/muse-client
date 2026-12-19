@@ -23,7 +23,7 @@ use tauri::Manager;
 /// widgets, but each document is small and the oldest are dropped first.
 #[derive(Default)]
 pub(crate) struct WidgetDocs {
-    docs: Mutex<HashMap<String, String>>,
+    docs: Mutex<HashMap<String, (String, bool)>>,
 }
 
 const MAX_DOCS: usize = 64;
@@ -32,6 +32,16 @@ const MAX_DOCS: usize = 64;
 /// the sandbox's guarded() meta policy: inline scripts and styles only, no
 /// network, no forms, no navigation.
 const WIDGET_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'";
+
+/// An HTML file Muse sent is a page, not a widget: scripts run and https
+/// assets may load, still in an opaque sandbox with no app access. Without
+/// this (the old srcdoc viewer) the window CSP blocked every inline script
+/// and JS-rendered pages showed blank white.
+const PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' https:; style-src 'unsafe-inline' https:; img-src data: blob: https:; font-src data: https:; media-src data: blob: https:; connect-src https:; frame-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'";
+
+fn csp(page: bool) -> &'static str {
+    if page { PAGE_CSP } else { WIDGET_CSP }
+}
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -59,7 +69,7 @@ fn widget_url(id: &str) -> String {
 
 /// Store a widget document and return the URL its frame should load.
 #[tauri::command]
-pub(crate) fn widget_put(app: tauri::AppHandle, html: String) -> Result<String, String> {
+pub(crate) fn widget_put(app: tauri::AppHandle, html: String, page: Option<bool>) -> Result<String, String> {
     if html.trim().is_empty() {
         return Err("empty widget".into());
     }
@@ -72,15 +82,15 @@ pub(crate) fn widget_put(app: tauri::AppHandle, html: String) -> Result<String, 
         docs.clear();
     }
     let id = next_id();
-    docs.insert(id.clone(), html);
+    docs.insert(id.clone(), (html, page.unwrap_or(false)));
     Ok(widget_url(&id))
 }
 
-fn respond(status: u16, body: Vec<u8>) -> tauri::http::Response<Vec<u8>> {
+fn respond(status: u16, body: Vec<u8>, page: bool) -> tauri::http::Response<Vec<u8>> {
     tauri::http::Response::builder()
         .status(status)
         .header(tauri::http::header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header("Content-Security-Policy", WIDGET_CSP)
+        .header("Content-Security-Policy", csp(page))
         .body(body)
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
@@ -98,7 +108,29 @@ pub(crate) fn serve<R: tauri::Runtime>(
         .ok()
         .and_then(|docs| docs.get(id).cloned());
     match body {
-        Some(html) => respond(200, html.into_bytes()),
-        None => respond(404, Vec::new()),
+        Some((html, page)) => respond(200, html.into_bytes(), page),
+        None => respond(404, Vec::new(), false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_documents_may_run_scripts_and_load_https_assets() {
+        // Regression: HTML files rendered blank white because the viewer
+        // used srcdoc (window CSP, no inline scripts) with sandbox="".
+        let page = csp(true);
+        assert!(page.contains("script-src 'unsafe-inline' https:"));
+        assert!(page.contains("img-src data: blob: https:"));
+        assert!(page.contains("frame-src 'none'"));
+    }
+
+    #[test]
+    fn widgets_stay_offline() {
+        let widget = csp(false);
+        assert!(widget.contains("connect-src 'none'"));
+        assert!(!widget.contains("https:"));
     }
 }
