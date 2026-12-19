@@ -1018,6 +1018,7 @@ pub fn run() {
             gateway::service::muse_skill_add,
             gateway::service::muse_skill_remove,
             gateway::service::chat_stop,
+            gateway::service::widget_state_backend,
             gateway::service::chat_new,
             gateway::service::chat_new_temporary,
             gateway::service::chat_rename,

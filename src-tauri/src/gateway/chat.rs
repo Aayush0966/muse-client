@@ -50,6 +50,11 @@ pub struct Message {
     pub card: Option<Card>,
     pub voices: Vec<String>,
     pub html: Option<String>,
+    /// Backend widget id for an HTML widget, so its state can be saved
+    /// where the agent reads it (widget.state), not only on this computer.
+    pub widget_id: Option<String>,
+    /// State the backend already holds for that widget.
+    pub widget_state: Option<Value>,
     /// Skills and tools the user asked for with this message.
     pub uses: Vec<String>,
     /// This message also carried the app's instructions to Muse.
@@ -433,6 +438,17 @@ fn reply_relation(event: &Value) -> (Option<String>, bool) {
     }
 }
 
+/// Widget id + saved state, wherever the payload carries them.
+fn widget_identity(payload: &Value, data: &Value) -> (Option<String>, Option<Value>) {
+    let id = first(&[
+        &payload["widget_id"], &data["widget_id"], &payload["id"], &data["id"],
+    ]);
+    let raw = [&payload["state"], &data["state"], &payload["widget_state"], &data["widget_state"]]
+        .into_iter().find(|v| v.is_object());
+    let state = raw.map(|v| if v.get("data").is_some() { v["data"].clone() } else { v.clone() });
+    (id, state)
+}
+
 fn presentation(event: &Value, mut message: Message) -> Option<Message> {
     let payload = &event["payload"];
     let data = &payload["data"];
@@ -442,7 +458,12 @@ fn presentation(event: &Value, mut message: Message) -> Option<Message> {
         // An empty document renders as a blank frame with a title bar and
         // no error, so it counts as no widget at all: the fallback text or
         // card below shows instead.
-        Some("html") => message.html = data["html"].as_str().filter(|s| !s.trim().is_empty()).map(String::from),
+        Some("html") => {
+            message.html = data["html"].as_str().filter(|s| !s.trim().is_empty()).map(String::from);
+            let (id, state) = widget_identity(payload, data);
+            message.widget_id = id;
+            message.widget_state = state;
+        }
         Some("voice_options") => message.voices = voices(data),
         Some("list") => {
             if let Some(list) = list_markdown(data) {
@@ -506,7 +527,16 @@ pub fn to_message(event: &Value) -> Option<Message> {
             .flatten()
             .filter_map(|o| clean(o).or_else(|| first(&[&o["label"], &o["text"], &o["title"]])))
             .collect();
-        if widget["kind"] == "option" && !options.is_empty() {
+        if widget["kind"] == "html" {
+            if let Some(html) = widget["data"]["html"].as_str().filter(|s| !s.trim().is_empty()) {
+                message.html = Some(html.to_string());
+                let (id, state) = widget_identity(widget, &widget["data"]);
+                message.widget_id = id;
+                message.widget_state = state;
+            } else if let Some(note) = clean(&widget["fallback_text"]) {
+                notes.push(note);
+            }
+        } else if widget["kind"] == "option" && !options.is_empty() {
             message.choices.push(Choice { options, selected: clean(&widget["state"]["data"]["selectedText"]) });
         } else if let Some(list) = list_markdown(&widget["data"]) {
             notes.push(list);
@@ -529,6 +559,7 @@ pub fn to_message(event: &Value) -> Option<Message> {
         message.requests = requests;
     }
     let empty = message.text.is_empty()
+        && message.html.is_none()
         && message.files.is_empty()
         && message.choices.is_empty()
         && message.uses.is_empty()
@@ -768,6 +799,24 @@ mod tests {
         assert_eq!(message.text, "Which one?");
         assert_eq!(message.choices[0].options, ["Red", "Blue"]);
         assert_eq!(message.choices[0].selected.as_deref(), Some("Blue"));
+    }
+
+    #[test]
+    fn html_widgets_keep_id_and_backend_state() {
+        let shown = to_message(&json!({"event_name": "delta.presentation", "seq": 9, "message_id": "m9",
+            "payload": {"kind": "html", "widget_id": "widget-abc", "role": "assistant",
+                        "data": {"html": "<b>hi</b>"}, "state": {"data": {"value": "x", "sent": true}}}}))
+        .unwrap();
+        assert_eq!(shown.widget_id.as_deref(), Some("widget-abc"));
+        assert_eq!(shown.widget_state.unwrap()["value"], "x");
+        let listed = to_message(&said("assistant", json!({
+            "display_text": "[[hatch_widget:w9]]",
+            "widgets": [{"widget_id": "w9", "kind": "html", "data": {"html": "<i>y</i>"},
+                         "state": {"data": {"n": 2}}}],
+        }))).unwrap();
+        assert_eq!(listed.html.as_deref(), Some("<i>y</i>"));
+        assert_eq!(listed.widget_id.as_deref(), Some("w9"));
+        assert_eq!(listed.widget_state.unwrap()["n"], 2);
     }
 
     #[test]

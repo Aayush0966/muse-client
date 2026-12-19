@@ -17,7 +17,7 @@ import { createPicker } from "./picker";
 import { drawActivity, startClock, tasks } from "./activity";
 import { doingLabel, idleWork, onEvent, onTick, type WorkState } from "./working";
 import { canRun, run } from "./run";
-import { htmlFrame, type Keep } from "./sandbox";
+import { htmlFrame, isSubmit, type Keep } from "./sandbox";
 import { stepsView, type Step } from "./steps";
 import { extension, how, preview, view as viewFile, type MuseFile } from "./viewer";
 import "./chat.css";
@@ -39,6 +39,8 @@ type Message = {
   card: Card | null;
   voices: string[];
   html: string | null;
+  widget_id: string | null;
+  widget_state: unknown;
   /** Skills and tools asked for with this message. */
   uses: string[];
   /** The app's instructions went with it. */
@@ -242,10 +244,31 @@ const widgetStates = new Map<string, Promise<Record<string, unknown>>>();
 const stateTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const safeName = (text: string) => text.replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 120) || "_";
 
-/** Where the widget `slot` of `message` keeps its state (window.hatchWidget). */
+/** Submissions already sent to Muse, so a re-render never re-sends one. */
+const widgetSent = new Set<string>();
+let widgetSendTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** The value a submitted widget carries, in plain words for Muse. */
+function widgetValue(state: unknown): string {
+  if (state && typeof state === "object") {
+    const o = state as Record<string, unknown>;
+    for (const key of ["value", "input", "answer", "text", "choice", "selected"]) {
+      if (typeof o[key] === "string" && o[key]) return o[key] as string;
+      if (typeof o[key] === "number") return String(o[key]);
+    }
+  }
+  return JSON.stringify(state);
+}
+
+/** Where the widget `slot` of `message` keeps its state (window.hatchWidget).
+    Saved on this computer AND, for backend widgets, in the durable store
+    the agent reads. A submit (hatchWidget.submit, or sent:true) also
+    sends the input to Muse automatically — the user never has to type
+    "read it". Debounced and deduped per widget + value. */
 function keepFor(message: Message, slot: string): Keep {
   const scope = safeName(view?.session ?? "main").slice(0, 80);
   const widget = `${safeName(message.id || String(message.seq))}#${slot}`;
+  const backendId = slot === "html" ? message.widget_id : null;
   const all = () => {
     let saved = widgetStates.get(scope);
     if (!saved) {
@@ -257,9 +280,15 @@ function keepFor(message: Message, slot: string): Keep {
     }
     return saved;
   };
+  let loadedJson: string | null = null;
   return {
-    load: () => all().then((states) => states[widget] ?? null),
-    save: (state) => {
+    load: () =>
+      all().then((states) => {
+        const found = states[widget] ?? (backendId ? (message.widget_state ?? null) : null);
+        loadedJson = JSON.stringify(found ?? null);
+        return found;
+      }),
+    save: (state, submit = false) => {
       void all().then((states) => (states[widget] = state));
       const key = `${scope}|${widget}`;
       clearTimeout(stateTimers.get(key));
@@ -268,8 +297,25 @@ function keepFor(message: Message, slot: string): Keep {
         setTimeout(() => {
           stateTimers.delete(key);
           invoke("widget_state_save", { scope, widget, data: JSON.stringify({ v: state }) }).catch(problem);
-        }, 500),
+          if (backendId) {
+            invoke("widget_state_backend", { widgetId: backendId, state }).catch(problem);
+          }
+        }, submit || isSubmit(state) ? 0 : 500),
       );
+      if (!isSubmit(state, submit)) return;
+      // A widget re-saving the state it loaded is not a new submission.
+      if (!submit && loadedJson !== null && JSON.stringify(state) === loadedJson) return;
+      const value = widgetValue(state);
+      const dedupe = `${backendId ?? widget}|${value}`;
+      if (widgetSent.has(dedupe)) return;
+      widgetSent.add(dedupe);
+      clearTimeout(widgetSendTimer);
+      widgetSendTimer = setTimeout(() => {
+        void send(
+          `[Widget input] I submitted this in the widget you sent${backendId ? ` (${backendId})` : ""}: ${value}\nFull widget state: ${JSON.stringify(state)}`,
+          message.id || null,
+        );
+      }, 300);
     },
   };
 }

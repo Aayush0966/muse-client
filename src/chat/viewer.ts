@@ -179,7 +179,7 @@ async function drawPreview(file: MuseFile, as: How, box: HTMLElement) {
     box.replaceChildren(table);
   } else if (as === "page") {
     // Same sandboxed page as the panel, scaled down; clicks open the panel.
-    const frame = await pageFrame(text, file.name);
+    const frame = await pageFrame(text, file.name, true);
     frame.setAttribute("tabindex", "-1");
     box.replaceChildren(frame);
   } else {
