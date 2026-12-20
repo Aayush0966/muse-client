@@ -15,10 +15,11 @@ import { copyButton, el, linksIn, markdown, setRunner } from "./markdown";
 import { createMentions, type Mention } from "./mention";
 import { createPicker } from "./picker";
 import { drawActivity, startClock, tasks } from "./activity";
-import { doingLabel, idleWork, onEvent, onTick, type WorkState } from "./working";
+import { idleWork, onEvent, onTick, statusLine, type WorkState } from "./working";
 import { canRun, run } from "./run";
 import { htmlFrame, isSubmit, type Keep } from "./sandbox";
 import { stepsView, type Step } from "./steps";
+import { askCard, isAsk } from "./askcard";
 import { extension, how, preview, view as viewFile, type MuseFile } from "./viewer";
 import "./chat.css";
 
@@ -51,7 +52,7 @@ type Message = {
 };
 type Source = { id: string; label: string };
 type Decision = { kind: string; label: string; scope: string | null };
-type Approval = { id: string; title: string; summary: string; details: [string, string][]; options: Decision[] };
+type Approval = { id: string; title: string; summary: string; details: [string, string][]; options: Decision[]; target: string | null };
 type ApprovalMode = "ask" | "routine" | "all";
 type View = {
   session: string | null;
@@ -95,11 +96,11 @@ const { label } = (window as unknown as { __TAURI_INTERNALS__: { metadata: { cur
 let view: View | null = null;
 /** Working-bar state: elapsed time + stall watchdog (working.ts). */
 let work: WorkState = idleWork(Date.now());
-let doingBase = "";
-function paintDoing() {
-  const text = doingLabel(doingBase, work, Date.now());
-  if ($("doing").textContent !== text) $("doing").textContent = text;
-}
+/** When the user pressed Stop. For a moment after, state that was already
+    on its way here (from before Stop) must not bring the status back. */
+let stoppedAt = 0;
+const STOP_HOLD_MS = 1500;
+const holding = () => Date.now() - stoppedAt < STOP_HOLD_MS;
 setInterval(() => {
   if (work.since === null) return;
   const tick = onTick(work, Date.now());
@@ -107,10 +108,26 @@ setInterval(() => {
   // Silent stream while working: resync on our own instead of hanging
   // until the user asks "done?". join() re-subscribes and re-reads state.
   if (tick.resync) void join().catch(() => {});
-  paintDoing();
 }, 1000);
+
+/** Muse is running something the user can stop: from Rust's unified phase,
+    plus a message still on its way. Offline alone is not work. */
+function busyNow(v: View): boolean {
+  if (holding()) return false;
+  return v.phase === "working" || v.phase === "waiting" || pending.some((p) => !p.stopped);
+}
 /** The name the user gave this account. */
 let account = "";
+/** The other account's name, when there is exactly one other. */
+function otherMuse(): string | null {
+  try {
+    const all = JSON.parse(localStorage.getItem(STORAGE_ACCOUNTS) ?? "[]") as Account[];
+    const others = all.filter((a) => a.id !== label.replace(/^muse-/, ""));
+    return others.length === 1 ? others[0].label : null;
+  } catch {
+    return null;
+  }
+}
 const museName = () => view?.name || account || "Muse";
 
 /** Take this account's colour and name from the interface's account list. */
@@ -171,7 +188,7 @@ let replyTo: Message | null = null;
 /** Words selected in a reply, quoted into the next message. */
 let quoted = "";
 /** Sent but not yet in the history. */
-type Pending = { text: string; after: number; files: Attachment[]; uses: string[] };
+type Pending = { text: string; after: number; files: Attachment[]; uses: string[]; stopped?: boolean };
 let pending: Pending[] = [];
 const drawn = new Map<number, { key: string; node: HTMLElement }>();
 const files = new Map<string, Promise<string>>();
@@ -221,6 +238,7 @@ async function send(
     uses: mentions.map((m) => m.title),
   };
   pending.push(entry);
+  stoppedAt = 0;
   problem(null);
   render(true);
   try {
@@ -664,17 +682,38 @@ function drawLog(messages: Message[], steps: Step[], more: boolean) {
     previous = text;
     speaker = "";
   };
-  const stepsBefore = (ms: number) => {
-    const run: Step[] = [];
-    while (queue.length && queue[0].at_ms <= ms) run.push(queue.shift()!);
+  const group = (run: Step[]) => {
     if (!run.length) return;
-    date(run[0].at_ms);
     const id = run[0].id;
     const key = JSON.stringify(run);
     let entry = stepNodes.get(id);
     if (entry?.key !== key) stepNodes.set(id, (entry = { key, node: stepsView(run, unfolded) }));
     groups.add(id);
     nodes.push(entry.node);
+  };
+  const stepsBefore = (ms: number) => {
+    const run: Step[] = [];
+    while (queue.length && queue[0].at_ms <= ms) run.push(queue.shift()!);
+    if (!run.length) return;
+    date(run[0].at_ms);
+    // A question to the other Muse stands out as its own card, between the
+    // folded runs of other steps.
+    let part: Step[] = [];
+    for (const step of run) {
+      if (!isAsk(step)) {
+        part.push(step);
+        continue;
+      }
+      group(part);
+      part = [];
+      const id = `ask-${step.id}`;
+      const key = JSON.stringify(step);
+      let entry = stepNodes.get(id);
+      if (entry?.key !== key) stepNodes.set(id, (entry = { key, node: askCard(step, otherMuse(), open) }));
+      groups.add(id);
+      nodes.push(entry.node);
+    }
+    group(part);
     speaker = "";
   };
   for (const message of shown) {
@@ -786,6 +825,26 @@ function drawApprovals(approvals: Approval[], questions: LocalQuestion[]) {
         });
         row.append(button);
       }
+      // Remembered across chats and restarts, for this Muse only; Settings
+      // lists and removes them.
+      if (approval.target && approval.options.some((o) => /^(allow|approve|accept|confirm|grant)/i.test(o.kind))) {
+        const what = approval.target === approval.title ? "requests like this" : approval.target;
+        const always = el("button", "chip quiet-chip", `Always allow ${what}`);
+        always.type = "button";
+        always.title = `Allow this now, and from now on let ${museName()} do ${what} without asking. Settings → Always allowed removes it.`;
+        always.addEventListener("click", (event) => {
+          if (!event.isTrusted) return;
+          row.querySelectorAll("button").forEach((b) => (b.disabled = true));
+          invoke<string>("chat_always_allow", { approval: approval.id }).then(
+            (target) => notice(`${museName()} will no longer ask before using ${target}.`),
+            (e) => {
+              row.querySelectorAll("button").forEach((b) => (b.disabled = false));
+              problem(e);
+            },
+          );
+        });
+        row.append(always);
+      }
       node.append(row);
       return node;
     }),
@@ -855,27 +914,26 @@ function render(toEnd = false) {
   $("older").hidden = !view.more;
   name();
   const muse = museName();
-  const busy =
-    view.phase === "working" || view.phase === "waiting" || view.phase === "reconnecting" ||
-    view.working || pending.length > 0;
+  const busy = busyNow(view);
   if (busy && work.since === null) work = { ...work, since: view.working_since_ms ?? Date.now() };
   if (!busy) work = { ...work, since: null, reconnecting: false };
   $("thread").classList.toggle("busy", busy);
   $("temp-banner").hidden = !view.temporary;
   document.body.classList.toggle("temporary", !!view.temporary);
-  $("working").hidden = !busy;
   const running = view.activity?.find((s) => s.state === "running");
-  const doing = view.local?.length
-    ? `${muse} is waiting for your answer`
-    : view.status
-      ? [view.status.emoji, view.status.text].filter(Boolean).join(" ")
-      : running
-        ? `${muse} is using ${running.title}…`
-        : `${muse} is working…`;
-  doingBase = view.connection === "offline" && busy ? `${muse} is working · reconnecting` : doing;
-  paintDoing();
+  const line = statusLine({
+    connection: view.connection,
+    busy,
+    asking: !!view.local?.length || view.approvals.length > 0,
+    status: view.status ? [view.status.emoji, view.status.text].filter(Boolean).join(" ") : null,
+    tool: running?.title ?? null,
+    reconnecting: work.reconnecting,
+  });
+  paintState(line);
+  paintComposer();
+  const doing = line?.text ?? "";
   const asks = view.messages.filter((m) => m.role === "user" && m.tool_result === null && m.at_ms);
-  drawActivity($("activity-list"), tasks(asks, view.activity ?? [], view.working), doing);
+  drawActivity($("activity-list"), tasks(asks, view.activity ?? [], busy), doing);
   const out = view.connection === "signed_out" || view.connection === "expired";
   const empty = $("empty");
   empty.hidden = out || view.messages.length > 0 || pending.length > 0;
@@ -889,9 +947,6 @@ function render(toEnd = false) {
   empty.querySelector("h2")!.textContent = title;
   empty.querySelector("p")!.textContent = about;
   drawSignIn(out, view.connection === "expired");
-  const state = $("state");
-  state.textContent = view.connection === "offline" ? "Offline" : view.connection === "connecting" ? "Connecting…" : "";
-  state.title = view.error ?? "";
   if (view.connection === "offline" && view.error) problem(view.error);
   else if ($("problem").textContent === lastError) problem(null);
   lastError = view.error;
@@ -938,10 +993,16 @@ function keepDraft() {
 }
 let lastError: string | null = null;
 
+/** Short on the pill; the menu says what each one means. */
 const MODE_TEXT: Record<ApprovalMode, string> = {
-  ask: "Ask every time",
-  routine: "Approve routine tools",
-  all: "Approve all in chat",
+  ask: "Ask",
+  routine: "Routine",
+  all: "Approve all",
+};
+const MODE_TITLE: Record<ApprovalMode, string> = {
+  ask: "Approvals: Muse asks before running any tool",
+  routine: "Approvals: everyday tools run without asking",
+  all: "Approvals: everything in this chat runs without asking",
 };
 let currentMode: ApprovalMode = "ask";
 
@@ -952,6 +1013,7 @@ function modeOpen(open: boolean) {
 function setModeUI(mode: ApprovalMode) {
   currentMode = mode;
   modeLabel.textContent = MODE_TEXT[mode];
+  modeButton.title = MODE_TITLE[mode];
   modeButton.dataset.mode = mode;
   for (const option of modeMenu.querySelectorAll<HTMLButtonElement>("[data-mode]")) {
     option.setAttribute("aria-checked", String(option.dataset.mode === mode));
@@ -1006,12 +1068,7 @@ for (const option of modeMenu.querySelectorAll<HTMLButtonElement>("[data-mode]")
 }
 
 function show(next: View) {
-  work = onEvent(
-    work,
-    next.phase === "working" || next.phase === "waiting" || next.phase === "reconnecting" ||
-      next.working || pending.length > 0,
-    Date.now(),
-  );
+  work = onEvent(work, busyNow(next), Date.now());
   if (next.working_since_ms && work.since !== null) work = { ...work, since: next.working_since_ms };
   const switched = view !== null && view.session !== next.session;
   const opened = view === null || switched;
@@ -1063,10 +1120,50 @@ picker.addEventListener("change", () => {
 });
 
 function grow() {
-  $<HTMLButtonElement>("send").disabled =
-    !attachments?.ready || (!box.value.trim() && !attachments.count && !mentions?.count);
+  $<HTMLButtonElement>("send").disabled = !hasDraft();
+  paintComposer();
   box.style.height = "auto";
   box.style.height = `${Math.min(box.scrollHeight, 180)}px`;
+}
+
+function hasDraft(): boolean {
+  return !!attachments?.ready && (!!box.value.trim() || !!attachments.count || !!mentions?.count);
+}
+
+/** While Muse works, Stop sits where Send is; Send comes back beside it as
+    soon as there is something to send. */
+function paintComposer() {
+  const busy = !!view && busyNow(view);
+  $("stop").hidden = !busy;
+  $("send").hidden = busy && !hasDraft();
+  // Muse takes several tasks at once: a message sent now is not lost or
+  // held back, it runs alongside what Muse is already doing.
+  if (!dictating) box.placeholder = busy ? `Add another task — ${museName()} takes it on alongside` : `Message ${museName()}`;
+}
+
+/** The one status line, in the header: what Muse is doing, nothing when ready. */
+function paintState(line: ReturnType<typeof statusLine>) {
+  const node = $("state");
+  node.hidden = !line;
+  if (!line) return;
+  node.className = line.tone;
+  const text = $("state-text");
+  if (text.textContent !== line.text) text.textContent = line.text;
+  node.title = line.detail ?? view?.error ?? "";
+}
+
+/** Stop everything at once: the status clears now, not when Muse agrees. */
+function stopAll() {
+  if (!view || !busyNow(view)) return;
+  stoppedAt = Date.now();
+  for (const entry of pending) entry.stopped = true;
+  work = idleWork(Date.now());
+  render();
+  invoke("chat_stop").catch((e) => {
+    stoppedAt = 0;
+    problem(e);
+    render();
+  });
 }
 
 /** The text that was in the box when dictation began; null when not dictating. */
@@ -1121,7 +1218,16 @@ function heard({ text, done, error }: { text: string; done: boolean; error: stri
 }
 
 box.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") stopDictation(false);
+  if (event.key === "Escape" && dictating) stopDictation(false);
+});
+// Escape in an empty message box stops Muse, when nothing else is open.
+box.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented || dictating || box.value) return;
+  if (!$("mentions").hidden || document.querySelector(".picker-menu:not([hidden])")) return;
+  if (view && busyNow(view)) {
+    event.preventDefault();
+    stopAll();
+  }
 });
 
 const composer = $<HTMLFormElement>("composer");
@@ -1170,11 +1276,8 @@ box.addEventListener("keydown", (event) => {
 });
 $("stop").addEventListener("click", (event) => {
   if (!event.isTrusted) return;
-  const stop = event.currentTarget as HTMLButtonElement;
-  stop.disabled = true;
-  invoke("chat_stop")
-    .catch(problem)
-    .finally(() => (stop.disabled = false));
+  stopAll();
+  box.focus();
 });
 
 $("temp-close").addEventListener("click", (event) => {

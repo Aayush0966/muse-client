@@ -57,6 +57,8 @@
     "allow-update-run",
     "allow-update-restart",
     "allow-shell-stop-all",
-    "allow-debug-export-logs"
+    "allow-debug-export-logs",
+    "allow-approval-rules",
+    "allow-approval-rule-remove"
   ]
 }

@@ -32,9 +32,26 @@ Settings has the same choices, and **Sign out**.
   video, text, code, Markdown, CSV and HTML (with scripts off) open there.
   Office documents open in your computer's program for them. Anything else can
   only be saved.
-- **What Muse is doing** shows above the message box, with **Stop**. The tools
-  it runs are listed between its messages. muse.ai keeps no record of them, so
+- **What Muse is doing** is one short line in the header (nothing when it is
+  ready); while it works, **Stop** takes the Send button's place (Escape in an
+  empty message box does the same). Stop ends the turn, its subagents, app
+  tool rounds, shell jobs and dictation, and the status clears at once. The
+  tools it runs are listed between its messages. muse.ai keeps no record of them, so
   you only see the ones that happened while the app was running.
+- **Several tasks at once:** Muse is an agent that runs many tasks in one
+  conversation, so a message sent while it works is taken on alongside the
+  current task, not queued behind it. The box says so while Muse works.
+- **Approvals:** each chat's preset (Ask, Routine, Approve all) is remembered
+  across restarts. Requests Muse starts in its own threads (a subagent, a
+  connector action such as GitHub) follow the preset of the chat that is
+  working. **Always allow <service>** on an approval card remembers a rule
+  for that Muse (Settings → Always allowed lists and removes them).
+- **Asking the other Muse** shows as a card in the asking chat: the question
+  and the other Muse's answer.
+- **Quick ask:** Ctrl+Shift+Space opens a small window from anywhere: pick a
+  Muse (Tab switches), type, Enter. The question goes to that Muse's open
+  chat and the answer shows in the window; **Open in chat** continues there.
+  On Wayland the global hotkey depends on the compositor allowing it.
 - **Skills:** type `/` or `@` to ask for one. Without that, Muse picks them
   itself. A skill you mention is copied to Muse first if it is not there.
 - **Chats:** start, rename, delete and search them; search is Ctrl+F.
@@ -76,6 +93,8 @@ runs it, shows it as a step, and sends the result back as a message. Limits:
 - **Asking the other Muse:** `ask_muse` sends one question to the user's other
   Muse, in a side chat there called "Asked by <name>", and gives the asking
   Muse the answer (it waits up to 100 seconds; `check` reads a later answer).
+  With two Muses, a `to` name the app does not recognise still reaches the
+  other one, and a deleted side chat is replaced by a new one.
   A Muse that is answering cannot ask back, so two Muses never wait on each
   other.
 - Only replies in the open chat, less than 15 minutes old, each one once. At

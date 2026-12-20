@@ -7,10 +7,27 @@ use serde_json::Value;
 /// Status codes that mean Muse is idle. Anything else the backend
 /// reports is work: a new activity code must never read as "Ready"
 /// while Muse is running (that was the sidebar bug).
-const IDLE: &[&str] = &["", "idle", "done", "ready", "complete", "completed", "finished", "stopped", "cancelled", "canceled", "error"];
+/// Presence codes ("online", "available"…) say the Muse is reachable, not
+/// that it is doing anything: reading them as work kept the sidebar on
+/// "Working — online" with a timer while Muse sat idle.
+const IDLE: &[&str] = &[
+    "", "idle", "done", "ready", "complete", "completed", "finished", "stopped", "cancelled", "canceled", "error",
+    "failed", "aborted", "interrupted", "online", "available", "connected", "offline", "away", "inactive", "asleep",
+    "sleeping", "paused", "none", "null",
+];
+
+fn normal(word: &str) -> String {
+    word.trim().trim_end_matches(['.', '…']).to_lowercase().replace([' ', '-'], "_")
+}
 
 pub fn code_busy(code: &str) -> bool {
-    !IDLE.contains(&code)
+    !IDLE.contains(&normal(code).as_str())
+}
+
+/// A status line whose words are only a presence or idle word ("Online",
+/// "Ready") is not work either, whatever its code says.
+pub fn status_busy(code: &str, words: Option<&str>) -> bool {
+    code_busy(code) && words.is_none_or(code_busy)
 }
 
 /// The one status every surface shows, per chat and per account.
@@ -58,9 +75,7 @@ impl Phase {
 pub fn derive(connection: &str, working: bool, waiting: bool) -> Phase {
     match connection {
         "signed_out" | "expired" => Phase::Error,
-        "offline" | "connecting" => {
-            if working || waiting { Phase::Reconnecting } else { Phase::Reconnecting }
-        }
+        "offline" | "connecting" => Phase::Reconnecting,
         _ if waiting => Phase::WaitingInput,
         _ if working => Phase::Working,
         _ => Phase::Idle,
@@ -111,8 +126,13 @@ pub enum Effect {
 }
 
 pub fn short(text: &str) -> String {
+    short_to(text, MOST_TEXT)
+}
+
+/// `short` with its own limit: an answer from the other Muse is read in full.
+pub fn short_to(text: &str, most: usize) -> String {
     let text = text.trim();
-    match text.char_indices().nth(MOST_TEXT) {
+    match text.char_indices().nth(most) {
         Some((at, _)) => format!("{}…", &text[..at]),
         None => text.to_string(),
     }
@@ -216,8 +236,9 @@ pub fn apply(record: &Value, now: i64, status: &mut Option<Status>, log: &mut Ve
             let code = text(&payload["activity_code"]).unwrap_or_default();
             let words = text(&payload["activity_text"]).map(String::from);
             let session = session_of(payload);
+            let busy = status_busy(code, words.as_deref());
             // Keep each new thinking line in the timeline, once.
-            if code_busy(code) {
+            if busy {
                 if let Some(words) = &words {
                     let last = log.iter().rev().find(|a| a.session == session);
                     if last.map(|a| (a.source.as_str(), a.title.as_str())) != Some(("think", words.as_str())) {
@@ -237,7 +258,7 @@ pub fn apply(record: &Value, now: i64, status: &mut Option<Status>, log: &mut Ve
                 }
             }
             *status = Some(Status {
-                busy: code_busy(code),
+                busy,
                 text: words.unwrap_or_else(|| pretty(code)),
                 emoji: text(&payload["activity_emoji"]).map(String::from),
                 at_ms: now,
@@ -299,6 +320,17 @@ mod phase_tests {
         assert!(code_busy("thinking"));
         assert!(!code_busy("idle"));
         assert!(!code_busy(""));
+    }
+
+    #[test]
+    fn presence_is_not_work() {
+        assert!(!code_busy("online"));
+        assert!(!code_busy("Online"));
+        assert!(!code_busy(" available "));
+        assert!(!status_busy("working", Some("online")));
+        assert!(!status_busy("working", Some("Ready.")));
+        assert!(status_busy("working", Some("Researching trails")));
+        assert!(status_busy("thinking", None));
     }
 
     #[test]

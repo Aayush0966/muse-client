@@ -165,6 +165,10 @@ export default function App() {
     }
     void invoke("show_tab", { tabId }).catch((e) => console.error("show tab failed", e));
   }
+  // Quick ask's "Open in chat" (quick.rs).
+  useTauriEvent<string>("quick://open", (accountId) => {
+    if (accounts.some((a) => a.id === accountId)) show(accountId, accountId);
+  });
   function switchTo(accountId: string) {
     setView(null);
     setShell((prev) => ({ ...prev, activeId: accountId }));

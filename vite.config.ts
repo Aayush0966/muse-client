@@ -7,8 +7,9 @@ const host = process.env.TAURI_DEV_HOST;
 // https://vite.dev/config/
 export default defineConfig(() => ({
   plugins: [react()],
-  // Two pages: the interface, and the light chat shown in an account's tab.
-  build: { rollupOptions: { input: { main: "index.html", chat: "chat.html" } } },
+  // Three pages: the interface, the light chat shown in an account's tab, and
+  // the quick ask window (Ctrl+Shift+Space).
+  build: { rollupOptions: { input: { main: "index.html", chat: "chat.html", quick: "quick.html" } } },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
