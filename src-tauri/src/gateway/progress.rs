@@ -273,6 +273,19 @@ pub fn apply(record: &Value, now: i64, status: &mut Option<Status>, log: &mut Ve
     }
 }
 
+/// Tool names that mean Muse is driving its own browser, not searching.
+fn browser_tool(name: &str) -> bool {
+    let name = name.to_lowercase();
+    !name.contains("search")
+        && (name.contains("browser") || name.contains("browse") || name.starts_with("navigate") || name == "open_url" || name.contains("computer_use"))
+}
+
+/// A record saying Muse started its own browser: the chat it did it in.
+pub fn own_browser(record: &Value) -> Option<Option<String>> {
+    let payload = &record["payload"];
+    (record["event"] == "delta.tool_start" && text(&payload["name"]).is_some_and(browser_tool)).then(|| session_of(payload))
+}
+
 /// Nothing is still running once Muse stopped.
 pub fn settle(log: &mut [Activity], session: &Option<String>, now: i64) -> bool {
     let mut changed = false;
@@ -313,6 +326,7 @@ mod tests {
 #[cfg(test)]
 mod phase_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn unknown_activity_code_is_working_not_ready() {
@@ -320,6 +334,15 @@ mod phase_tests {
         assert!(code_busy("thinking"));
         assert!(!code_busy("idle"));
         assert!(!code_busy(""));
+    }
+
+    #[test]
+    fn own_browser_is_noticed_but_search_is_not() {
+        let start = |name: &str| json!({"event": "delta.tool_start", "payload": {"name": name, "tool_id": "t"}});
+        assert_eq!(own_browser(&start("browser_task")), Some(None));
+        assert_eq!(own_browser(&start("web_browse")), Some(None));
+        assert_eq!(own_browser(&start("web_search")), None);
+        assert_eq!(own_browser(&start("shell")), None);
     }
 
     #[test]

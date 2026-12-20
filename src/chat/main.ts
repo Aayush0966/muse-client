@@ -20,6 +20,9 @@ import { canRun, run } from "./run";
 import { htmlFrame, isSubmit, type Keep } from "./sandbox";
 import { stepsView, type Step } from "./steps";
 import { askCard, isAsk } from "./askcard";
+import { askView, parseAsk } from "./ask";
+import { collectPages, isPage, pageCard, pageTitle, writing } from "./page";
+import { pageShown, pageUpdated, viewPage, type Page } from "./viewer";
 import { extension, how, preview, view as viewFile, type MuseFile } from "./viewer";
 import "./chat.css";
 
@@ -525,6 +528,53 @@ function choiceView(message: Message, options: string[], picked: string | null, 
   return row;
 }
 
+/** A block Muse chose to show instead of code: a question with buttons, a
+    page (card + panel), or an inline widget. Half-written ones show as a
+    quiet placeholder, never as raw code. */
+function liveBlock(message: Message, answer: string | null, index: number, source: string, complete: boolean, lang: string): HTMLElement | null {
+  if (lang === "muse-ask") {
+    if (!complete) return writing("question");
+    const questions = parseAsk(source);
+    return questions ? askView(questions, answer, (text) => void send(text, message.id || null)) : null;
+  }
+  if (!complete) return writing(lang === "page" ? "page" : "widget");
+  if (isPage(lang, source)) {
+    const title = pageTitle(source);
+    const page = pages.get(title);
+    const at = page ? page.versions.indexOf(source) : -1;
+    return pageCard(source, at + 1, () => openPage(title, source));
+  }
+  return htmlFrame(source, { keep: keepFor(message, String(index)), resized: keepScrolled });
+}
+
+/** Pages in this chat, by title (page.ts), and how many versions each had. */
+let pages = new Map<string, Page>();
+let pageCounts: Map<string, number> | null = null;
+
+function openPage(title: string, source: string) {
+  const page = pages.get(title) ?? { title, versions: [source] };
+  const at = page.versions.indexOf(source);
+  void viewPage(page, at >= 0 ? at : page.versions.length - 1, problem);
+}
+
+/** New pages open beside the chat by themselves; a new version of the page
+    on screen replaces it. Only for pages that arrive while you watch. */
+function trackPages(messages: Message[]) {
+  pages = collectPages(messages.filter((m) => m.role === "assistant" && m.done && m.text.includes("```")).map((m) => m.text));
+  const before = pageCounts;
+  // Primed by the first history that arrives: pages already there stay put.
+  if (!messages.length) return;
+  pageCounts = new Map([...pages].map(([title, page]) => [title, page.versions.length]));
+  if (!before) return;
+  const newest = messages[messages.length - 1];
+  if (!newest || Date.now() - newest.at_ms > 5 * 60_000) return;
+  for (const [title, page] of pages) {
+    if ((before.get(title) ?? 0) >= page.versions.length) continue;
+    if (pageShown() === title) pageUpdated(page, problem);
+    else void viewPage(page, page.versions.length - 1, problem);
+  }
+}
+
 function draw(message: Message, answer: string | null, byId: Map<string, Message>): HTMLElement {
   const node = el("article", `${message.role}${message.done ? "" : " draft"}`);
   const quoted = message.reply_to ? byId.get(message.reply_to) : undefined;
@@ -539,11 +589,7 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
       // Only an assistant message may carry widget blocks; a user's message,
       // a quote and a tool result never reach this branch. A block still
       // being written shows as code until it is complete.
-      body.append(
-        markdown(message.text, open, (index, source, complete) =>
-          complete ? htmlFrame(source, { keep: keepFor(message, String(index)), resized: keepScrolled }) : null,
-        ),
-      );
+      body.append(markdown(message.text, open, (index, source, complete, lang) => liveBlock(message, answer, index, source, complete, lang)));
     }
     else body.textContent = message.text;
     links = linksIn(body);
@@ -909,6 +955,7 @@ function render(toEnd = false) {
           (m.text.trim() === p.text || (p.files.length > 0 && m.files.length > 0)),
       ),
   );
+  trackPages(view.messages);
   drawLog(view.messages, view.activity ?? [], view.more);
   drawApprovals(view.approvals, view.local ?? []);
   $("older").hidden = !view.more;
@@ -1074,6 +1121,7 @@ function show(next: View) {
   const opened = view === null || switched;
   if (switched) {
     pending = [];
+    pageCounts = null;
     drawn.clear();
     stepNodes.clear();
     for (const url of files.values()) url.then(URL.revokeObjectURL, () => {});

@@ -81,6 +81,9 @@ function pdfTools(on: boolean) {
 export function closeViewer() {
   if ($("viewer").hidden) return;
   $("viewer").hidden = true;
+  document.body.classList.remove("viewer-open", "viewer-full");
+  pageTools(false);
+  shownPage = null;
   $("view-body").replaceChildren();
   if (url) URL.revokeObjectURL(url);
   url = null;
@@ -213,11 +216,102 @@ export function preview(file: MuseFile): HTMLElement | null {
 }
 
 /** Show a file, or hand it to the program that can. */
+/** A page from a reply (```page): its title and every version of it. */
+export type Page = { title: string; versions: string[] };
+let shownPage: { page: Page; index: number; mode: "preview" | "code" } | null = null;
+
+/** The buttons only a page has. */
+function pageTools(on: boolean) {
+  for (const id of ["view-mode", "view-copy", "view-full"]) $(id).hidden = !on;
+  if (!on) $("view-version").hidden = true;
+}
+
+function openPanel() {
+  $("viewer").hidden = false;
+  document.body.classList.add("viewer-open");
+}
+
+/** Show a page in the panel beside the chat: preview or code, any version. */
+export async function viewPage(page: Page, index: number, problem: (e: unknown) => void, mode: "preview" | "code" = "preview") {
+  before = $("viewer").hidden ? document.activeElement : before;
+  pdf?.close();
+  pdf = null;
+  pdfTools(false);
+  pageTools(true);
+  const key = `page:${page.title}:${index}:${mode}`;
+  showing = key;
+  shownPage = { page, index, mode };
+  const html = page.versions[index] ?? "";
+  $("view-name").textContent = page.title;
+  const versions = $("view-version") as HTMLSelectElement;
+  versions.hidden = page.versions.length < 2;
+  versions.replaceChildren(
+    ...page.versions.map((_, i) => {
+      const option = el("option", "", `Version ${i + 1}${i === page.versions.length - 1 ? " (latest)" : ""}`);
+      option.value = String(i);
+      option.selected = i === index;
+      return option;
+    }),
+  );
+  for (const tab of $("view-mode").querySelectorAll<HTMLButtonElement>("[data-mode]")) {
+    tab.setAttribute("aria-selected", String(tab.dataset.mode === mode));
+  }
+  $("view-open").hidden = true;
+  const save = $("view-save") as HTMLButtonElement;
+  save.hidden = false;
+  save.textContent = "Save";
+  save.onclick = () =>
+    invoke("chat_save_page", { name: page.title, html }).then(() => (save.textContent = "Saved to Downloads"), problem);
+  const copy = $("view-copy") as HTMLButtonElement;
+  copy.textContent = "Copy";
+  copy.onclick = () =>
+    void navigator.clipboard.writeText(html).then(() => {
+      copy.textContent = "Copied";
+      setTimeout(() => (copy.textContent = "Copy"), 1400);
+    }, problem);
+  $("view-body").className = mode === "code" ? "text" : "page";
+  openPanel();
+  if (mode === "code") {
+    $("view-body").replaceChildren(el("pre", "", html));
+    return;
+  }
+  $("view-body").replaceChildren(el("div", "page-loading"));
+  try {
+    const frame = await pageFrame(html, page.title);
+    frame.addEventListener("load", () => frame.classList.add("ready"), { once: true });
+    setTimeout(() => frame.classList.add("ready"), 1500);
+    if (showing === key) $("view-body").replaceChildren(frame);
+  } catch (e) {
+    if (showing === key) $("view-body").replaceChildren(el("p", "note", `Could not show this page: ${e}`));
+  }
+}
+
+/** A new version of the page on screen: show it. */
+export function pageUpdated(page: Page, problem: (e: unknown) => void) {
+  if (shownPage?.page.title === page.title && page.versions.length !== shownPage.page.versions.length) {
+    void viewPage(page, page.versions.length - 1, problem, shownPage.mode);
+  }
+}
+
+export const pageShown = () => shownPage?.page.title ?? null;
+
+$("view-version").addEventListener("change", () => {
+  if (shownPage) void viewPage(shownPage.page, Number(($("view-version") as HTMLSelectElement).value), () => {}, shownPage.mode);
+});
+for (const tab of $("view-mode").querySelectorAll<HTMLButtonElement>("[data-mode]")) {
+  tab.addEventListener("click", () => {
+    if (shownPage) void viewPage(shownPage.page, shownPage.index, () => {}, tab.dataset.mode as "preview" | "code");
+  });
+}
+$("view-full").addEventListener("click", () => document.body.classList.toggle("viewer-full"));
+
 export async function view(file: MuseFile, problem: (e: unknown) => void) {
   const as = how(file);
   if (as === null) return problem("This kind of file can only be saved.");
   if (as === "outside") return invoke("chat_open_file", { path: file.path }).catch(problem);
   before = $("viewer").hidden ? document.activeElement : before;
+  pageTools(false);
+  shownPage = null;
   pdf?.close();
   pdf = null;
   pdfTools(false);
@@ -236,7 +330,7 @@ export async function view(file: MuseFile, problem: (e: unknown) => void) {
   };
   $("view-body").className = as;
   $("view-body").replaceChildren(el("p", "note", "Opening…"));
-  $("viewer").hidden = false;
+  openPanel();
   $("view-body").focus();
   try {
     const node = await draw(file, as);
@@ -280,14 +374,14 @@ $("view-body").addEventListener(
 // remembered; double-clicking the edge resets it.
 const WIDTH_KEY = "muse-viewer-width";
 const savedWidth = Number(localStorage.getItem(WIDTH_KEY));
-if (savedWidth >= 360) $("viewer").style.setProperty("--viewer-width", `${savedWidth}px`);
+if (savedWidth >= 360) document.body.style.setProperty("--viewer-width", `${savedWidth}px`);
 $("view-drag").addEventListener("pointerdown", (event) => {
   const handle = $("view-drag");
   handle.setPointerCapture(event.pointerId);
   document.body.classList.add("viewer-dragging");
   const move = (e: PointerEvent) => {
     const width = Math.min(window.innerWidth * 0.97, Math.max(360, window.innerWidth - e.clientX));
-    $("viewer").style.setProperty("--viewer-width", `${Math.round(width)}px`);
+    document.body.style.setProperty("--viewer-width", `${Math.round(width)}px`);
   };
   const up = () => {
     handle.removeEventListener("pointermove", move);
@@ -302,7 +396,7 @@ $("view-drag").addEventListener("pointerdown", (event) => {
   handle.addEventListener("pointerup", up);
 });
 $("view-drag").addEventListener("dblclick", () => {
-  $("viewer").style.removeProperty("--viewer-width");
+  document.body.style.removeProperty("--viewer-width");
   localStorage.removeItem(WIDTH_KEY);
   requestAnimationFrame(() => pdf?.refit());
 });
