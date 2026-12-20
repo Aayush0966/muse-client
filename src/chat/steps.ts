@@ -67,10 +67,10 @@ export function stepsView(steps: Step[], open: Set<string>): HTMLElement {
   const running = steps.find((s) => s.state === "running");
   const start = steps[0]?.at_ms ?? 0;
   const end = Math.max(...steps.map((s) => s.done_ms ?? s.at_ms), start);
-  const bits = [`${steps.length} ${steps.length === 1 ? "step" : "steps"}`];
+  // One quiet line, like Claude's "Worked for 1m 20s": open it for detail.
+  const count = `${steps.length} ${steps.length === 1 ? "step" : "steps"}`;
+  const bits = running ? [`Working · ${running.title}`, count] : [end > start ? `Worked for ${span(end - start)}` : "Worked", count];
   if (failed) bits.push(`${failed} failed`);
-  if (running) bits.push(`running: ${running.title}`);
-  else if (end > start) bits.push(span(end - start));
   wrap.append(el("summary", "steps-head", bits.join(" · ")));
   const fold = steps.length > SHOWN + 1 ? steps.length - SHOWN : 0;
   if (fold) {

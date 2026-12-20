@@ -49,15 +49,16 @@ article { display: flex; flex-direction: column; align-items: flex-start; gap: 9
 article.follow { margin-top: 10px; }
 article.user { align-items: flex-end; }
 article.user > .body {
-  max-width: min(82%, 60ch); padding: 9px 15px; white-space: pre-wrap; overflow-wrap: anywhere;
+  max-width: min(82%, 60ch); padding: 10px 16px; white-space: pre-wrap; overflow-wrap: anywhere;
   background: color-mix(in srgb, var(--hue) 15%, var(--raised));
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 22%, transparent);
   border-radius: var(--r-xl) var(--r-xl) var(--r-s) var(--r-xl);
   user-select: text;
 }
-article.assistant > .body { max-width: 68ch; padding: 14px 16px; overflow-wrap: anywhere; background: var(--panel); border-radius: var(--r-l); box-shadow: inset 0 0 0 1px var(--line); user-select: text; }
+/* Muse's replies sit on the page like Claude's: no box, just good type. */
+article.assistant > .body { width: 100%; max-width: 70ch; padding: 0; overflow-wrap: anywhere; font-size: 15px; line-height: 1.72; user-select: text; }
 article.follow .msg-head { display: none; }
-.msg-head { display: flex; align-items: center; gap: 8px; color: var(--faint); font-size: 12.5px; font-weight: 600; }
+.msg-head { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; color: var(--soft); font: 500 14px/1.3 var(--serif); }
 .msg-head .mark { --size: 22px; }
 article.draft > .body, article.sending { opacity: 0.6; }
 .quoted { margin: 0; max-width: 80%; padding: 5px 11px; border-radius: var(--r); background: var(--panel); color: var(--faint); font-size: 12.5px; }
@@ -245,12 +246,13 @@ textarea::placeholder { color: var(--faint); }
 img.going { max-width: 200px; max-height: 160px; border-radius: var(--r-l); }
 
 /* Tools Muse ran, between its messages. */
-.steps { display: flex; flex-direction: column; gap: 2px; margin-top: 8px; opacity: 0.75; min-width: 0; font-size: 12.5px; color: var(--soft); border-left: 2px solid var(--line); padding-left: 10px; }
-.steps-head { padding: 2px 8px 4px; color: var(--faint); font-size: 11.5px; font-weight: 600; letter-spacing: 0.02em; cursor: pointer; list-style: none; }
+.steps { display: flex; flex-direction: column; gap: 2px; margin-top: 14px; min-width: 0; font-size: 12.5px; color: var(--soft); }
+.steps-head { align-self: flex-start; padding: 3px 10px 3px 6px; border-radius: var(--r); color: var(--faint); font-size: 12.5px; font-weight: 500; cursor: pointer; list-style: none; transition: background var(--move), color var(--move); }
+.steps-head:hover { background: var(--panel); }
+details.steps[open] { padding: 4px 0 6px; border-radius: var(--r-l); background: color-mix(in srgb, var(--panel) 60%, transparent); }
 .steps-head::-webkit-details-marker { display: none; }
 .steps-head::before { content: "›"; display: inline-block; margin-right: 6px; transition: transform var(--move); }
 details.steps[open] > .steps-head::before { transform: rotate(90deg); }
-.steps:hover, details.steps[open] { opacity: 1; }
 .steps-head:hover { color: var(--soft); }
 .step-clock { flex: none; color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
 .step-name { flex: none; font: 11px var(--mono); color: var(--faint); background: var(--panel); padding: 1px 6px; border-radius: var(--r-s); }
@@ -492,3 +494,73 @@ figure.openable:hover .preview { box-shadow: inset 0 0 0 1px var(--edge); }
 .ask-more { align-self: flex-start; padding: 2px 8px; border-radius: var(--r-s); color: var(--faint); font-size: 12px; }
 .ask-more:hover { background: var(--raised); color: var(--text); }
 .ask-error { color: var(--wait); font-size: 12.5px; overflow-wrap: anywhere; }
+
+/* Questions Muse asks with buttons (ask.ts), like Claude's. */
+.question { align-self: stretch; display: flex; flex-direction: column; gap: 16px; max-width: 62ch; margin-top: 14px; padding: 16px; border-radius: var(--r-l); background: var(--panel); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 30%, var(--line)); }
+.body > .question:first-child { margin-top: 0; }
+.q-block { display: flex; flex-direction: column; gap: 8px; }
+.q-chip { align-self: flex-start; padding: 1px 8px; border-radius: var(--r-s); background: color-mix(in srgb, var(--hue) 16%, var(--raised)); color: var(--soft); font-size: 11.5px; font-weight: 600; }
+.q-text { font: 500 16px/1.4 var(--serif); color: var(--text); }
+.q-options { display: flex; flex-direction: column; gap: 6px; }
+.q-option { display: flex; align-items: flex-start; gap: 11px; padding: 9px 12px; border-radius: var(--r); background: var(--canvas); box-shadow: inset 0 0 0 1px var(--line); transition: box-shadow var(--move), background var(--move), transform var(--move); }
+.q-option:hover:not(:disabled) { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 60%, var(--edge)); }
+.q-option:active:not(:disabled) { transform: translateY(1px); }
+.q-option[aria-checked="true"] { background: color-mix(in srgb, var(--hue) 14%, var(--canvas)); box-shadow: inset 0 0 0 1px var(--hue); }
+.q-option:disabled { cursor: default; opacity: 1; }
+.question.answered .q-option[aria-checked="false"] { opacity: 0.45; }
+.q-key { flex: none; display: grid; place-items: center; width: 20px; height: 20px; margin-top: 1px; border-radius: 6px; background: var(--raised); color: var(--faint); font-size: 11px; font-weight: 700; }
+.q-option[aria-checked="true"] .q-key { background: var(--hue); color: var(--ink-on-hue); }
+.q-words { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.q-words b { font-weight: 600; font-size: 14px; }
+.q-words small { color: var(--faint); font-size: 12.5px; }
+.q-other { height: 36px; padding: 0 12px; border: 1px dashed var(--edge); border-radius: var(--r); background: transparent; color: var(--text); outline: none; font: inherit; font-size: 13.5px; }
+.q-other:focus { border-style: solid; border-color: var(--hue); }
+.question.answered .q-other { display: none; }
+.q-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.q-hint { color: var(--faint); font-size: 12px; }
+.q-send { height: 32px; padding: 0 16px; border-radius: var(--r); background: var(--hue); color: var(--ink-on-hue); font-weight: 650; font-size: 13px; }
+.q-send:disabled { background: var(--high); color: var(--faint); opacity: 1; }
+.q-done { color: var(--faint); font-size: 12.5px; }
+
+/* A page in a reply (page.ts): a card; it opens in the panel. */
+.page-card { display: flex; align-items: center; gap: 14px; width: min(100%, 520px); margin-top: 14px; padding: 10px 14px 10px 10px; border-radius: var(--r-l); background: var(--panel); box-shadow: inset 0 0 0 1px var(--line); text-align: left; transition: box-shadow var(--move), transform var(--move), background var(--move); }
+.body > .page-card:first-child { margin-top: 0; }
+.page-card:hover { background: var(--raised); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 50%, var(--edge)); transform: translateY(-1px); }
+.page-thumb { flex: none; position: relative; width: 112px; height: 72px; overflow: hidden; border-radius: var(--r); background: var(--canvas); box-shadow: inset 0 0 0 1px var(--line); }
+.page-thumb iframe { position: absolute; inset: 0; width: 400%; height: 400%; border: 0; border-radius: 0; box-shadow: none; transform: scale(0.25); transform-origin: 0 0; pointer-events: none; opacity: 0; transition: opacity 260ms ease; }
+.page-thumb iframe.ready { opacity: 1; }
+.page-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.page-text b { font: 500 16px/1.3 var(--serif); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.page-about { color: var(--soft); font-size: 12.5px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.page-kind { color: var(--faint); font-size: 11.5px; }
+.page-open { flex: none; padding: 5px 12px; border-radius: var(--r); box-shadow: inset 0 0 0 1px var(--edge); color: var(--soft); font-size: 12.5px; font-weight: 600; }
+.page-card:hover .page-open { background: var(--hue); box-shadow: none; color: var(--ink-on-hue); }
+
+/* Half-written pages, widgets and questions: a quiet shimmer, never raw code. */
+.writing { display: flex; flex-direction: column; gap: 8px; max-width: 520px; margin-top: 14px; padding: 14px 16px; border-radius: var(--r-l); background: var(--panel); box-shadow: inset 0 0 0 1px var(--line); }
+.writing-bar { height: 8px; width: 60%; border-radius: 4px; background: linear-gradient(90deg, var(--raised), color-mix(in srgb, var(--hue) 30%, var(--raised)), var(--raised)); background-size: 200% 100%; animation: shimmer 1.4s linear infinite; }
+.writing-text { color: var(--faint); font-size: 12.5px; }
+@keyframes shimmer { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .writing-bar { animation: none; } }
+
+/* Widgets drawn inline: no frame, fade in once they have their height. */
+.body .widget { background: transparent; box-shadow: none; border-radius: var(--r); animation: fade-in 220ms ease both; }
+@keyframes fade-in { from { opacity: 0; transform: translateY(4px); } }
+
+/* The panel opens beside the chat, not over it, where there is room. */
+#viewer { animation: panel-in 220ms cubic-bezier(0.2, 0.7, 0.3, 1); }
+@keyframes panel-in { from { transform: translateX(24px); opacity: 0; } }
+@media (min-width: 1000px) {
+  body.viewer-open { padding-right: var(--viewer-width, min(900px, 52vw)); }
+  body.viewer-open #viewer { width: var(--viewer-width, min(900px, 52vw)); box-shadow: none; }
+  body.viewer-open #activity { display: none; }
+}
+body.viewer-full #viewer { width: 100vw !important; }
+.view-seg { display: flex; gap: 2px; padding: 2px; border-radius: var(--r); box-shadow: inset 0 0 0 1px var(--line); }
+.view-seg button { height: 26px; padding: 0 10px; border-radius: var(--r-s); box-shadow: none; color: var(--faint); font-size: 12px; }
+.view-seg button[aria-selected="true"] { background: var(--high); color: var(--text); }
+#view-version { height: 30px; padding: 0 8px; border: 1px solid var(--edge); border-radius: var(--r); background: var(--panel); color: var(--soft); font: inherit; font-size: 12px; }
+#view-body.page iframe { opacity: 0; transition: opacity 240ms ease; }
+#view-body.page iframe.ready { opacity: 1; }
+.page-loading { height: 100%; background: linear-gradient(90deg, var(--canvas), var(--panel), var(--canvas)); background-size: 200% 100%; animation: shimmer 1.6s linear infinite; }
+.body .widget iframe { box-shadow: none; border-radius: 0; background: transparent; }

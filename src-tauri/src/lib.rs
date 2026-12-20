@@ -43,6 +43,7 @@ mod debug;
 mod gateway;
 mod widgets;
 mod library;
+mod muse_tabs;
 mod notify;
 mod pages;
 mod quick;
@@ -1010,6 +1011,7 @@ pub fn run() {
             gateway::service::chat_close,
             gateway::service::chat_decide,
             gateway::service::chat_always_allow,
+            gateway::service::chat_save_page,
             gateway::rules::approval_rules,
             gateway::rules::approval_rule_remove,
             quick::quick_accounts,

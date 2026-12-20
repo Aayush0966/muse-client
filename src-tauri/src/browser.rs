@@ -264,7 +264,12 @@ pub(crate) fn app_call(app: &AppHandle, account: &str, action: &str, mut args: V
 fn dispatch(app: &AppHandle, own: &str, action: &str, args: &Value, mode: ApprovalMode) -> Result<Value, Error> {
     if action == "open_tab" {
         let url = super::pages::web_url(str_arg(args, "url")?)?;
-        return open_below(app, own, url, args);
+        let opened = open_below(app, own, url, args)?;
+        // Closed again once Muse's task is done (muse_tabs.rs).
+        if let Some(tab) = opened["tab_id"].as_str() {
+            super::muse_tabs::opened(own, tab);
+        }
+        return Ok(opened);
     }
     if TAB_ACTIONS.contains(&action) {
         // Resolve the tab once and act on exactly that id, so the takeover
