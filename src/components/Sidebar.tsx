@@ -1,29 +1,32 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState, type CSSProperties } from "react";
+import type { CSSProperties } from "react";
 import { hueFor, shortUrl } from "../storage";
 import type { Account, Approval, TabStatus, View } from "../types";
 import { Favicon, Mark, TabActivity } from "./bits";
 import { Icon } from "./icons";
 
 /** Render the unified phase from Rust — never compute status here.
-    Ready only when the backend says idle; unknown is Reconnecting. */
-function museStatus(chat: TabStatus | undefined, busy: boolean, asking: boolean, now: number) {
-  if (asking) return { tone: "wait", text: "Waiting for your OK" };
+    Ready only when the backend says idle; unknown is Reconnecting. One short
+    phrase, no timer: what Muse is doing, or simply "Working". */
+function museStatus(chat: TabStatus | undefined, busy: boolean, asking: boolean) {
+  if (asking) return { tone: "wait", text: "Needs your OK" };
   if (chat && !chat.signed_in) return { tone: "", text: "Not signed in" };
   if (chat?.takeover) return { tone: "wait", text: "Paused by you" };
   const phase = busy && chat?.phase === "idle" ? "working" : chat?.phase;
-  if (phase === "working" || phase === "waiting" || phase === "reconnecting") {
-    const since = chat?.working_since_ms;
-    const elapsed = since ? ` · ${Math.max(0, Math.floor((now - since) / 1000))}s` : "";
-    const label =
-      phase === "waiting" ? "Waiting for your answer" : phase === "reconnecting" ? "Reconnecting" : "Working";
-    const detail = phase === "working" && chat?.activity ? ` — ${chat.activity}` : "";
-    return { tone: phase === "waiting" ? "wait" : "work", text: `${label}${detail}${elapsed}` };
-  }
+  if (phase === "waiting") return { tone: "wait", text: "Waiting for you" };
+  if (phase === "reconnecting") return { tone: "", text: "Reconnecting…" };
+  if (phase === "working") return { tone: "work", text: activityPhrase(chat?.activity) ?? "Working" };
   if (phase === "error") return { tone: "wait", text: "Sign-in problem" };
   if (chat?.unread) return { tone: "new", text: "New reply" };
-  if (!chat || phase === undefined) return { tone: "work", text: "Reconnecting" };
+  if (!chat || phase === undefined) return { tone: "", text: "Reconnecting…" };
   return { tone: "", text: "Ready" };
+}
+
+/** A status line worth showing: real words, not a code or presence word. */
+function activityPhrase(text: string | null | undefined): string | null {
+  const words = text?.trim().replace(/[.…]+$/, "");
+  if (!words || words.length < 3 || /^(working|online|busy|active|thinking)$/i.test(words)) return null;
+  return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
 /** The things only you can unblock. */
@@ -112,13 +115,6 @@ export function Sidebar({
   onPalette: () => void;
 }) {
   const paused = tabs.some((t) => t.takeover);
-  const [now, setNow] = useState(Date.now());
-  const anyActive = tabs.some((t) => t.phase === "working" || t.phase === "waiting" || t.phase === "reconnecting");
-  useEffect(() => {
-    if (!anyActive) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [anyActive]);
   const NAV: { view: View; label: string }[] = [
     { view: "skills", label: "Skills" },
     { view: "usage", label: "Usage" },
@@ -152,7 +148,7 @@ export function Sidebar({
           const pages = tabs.filter((t) => t.kind === "page" && t.account_id === a.id);
           const hue = hueFor(accounts, a.id);
           const busy = tabs.some((t) => t.kind === "page" && t.muses.some((m) => m.account_id === a.id && m.action));
-          const status = museStatus(chat, busy, approvals.some((r) => r.account === a.id), now);
+          const status = museStatus(chat, busy, approvals.some((r) => r.account === a.id));
           const onScreen = !view && visibleIds.includes(a.id);
           const chatShown = onScreen && (chat?.shown ?? true);
           return (
@@ -167,7 +163,10 @@ export function Sidebar({
                         <span className="muse-account">{a.label}</span>
                       )}
                     </span>
-                    <span className={`muse-status ${status.tone}`}>{status.text}</span>
+                    <span className={`muse-status ${status.tone}`} title={chat?.activity ?? undefined}>
+                      {status.tone === "work" && <span className="live-dot" aria-hidden="true" />}
+                      <span className="muse-status-text">{status.text}</span>
+                    </span>
                   </span>
                 </button>
                 <button className="row-tool" onClick={() => onNewTab(a.id)} title="New tab (Ctrl+Tab)" aria-label={`New tab for ${a.label}`}>

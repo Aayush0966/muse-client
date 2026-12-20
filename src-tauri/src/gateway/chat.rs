@@ -646,11 +646,17 @@ impl Approval {
     /// server offers one, else the first allow/approve option — including a
     /// scoped `allow_always`, whose scope bounds the grant.
     pub fn allow_option(&self) -> Option<&Decision> {
-        self.once().or_else(|| {
-            self.options
-                .iter()
-                .find(|d| d.kind.starts_with("allow") || d.kind.starts_with("approve"))
-        })
+        // Connector actions (GitHub and the like) name their yes differently:
+        // "approve", "accept", "confirm", "grant", "continue"… Missing those
+        // left the card up even in "Approve all in chat".
+        const YES: &[&str] = &["allow", "approve", "accept", "confirm", "grant", "continue", "proceed", "yes", "authorize", "authorise"];
+        let yes = |d: &&Decision| {
+            let kind = d.kind.to_lowercase();
+            YES.iter().any(|w| kind.starts_with(w))
+        };
+        self.once()
+            .or_else(|| self.options.iter().filter(yes).find(|d| d.scope.is_none()))
+            .or_else(|| self.options.iter().find(yes))
     }
 
     /// The option behind a plain Allow, "always allow", or Deny.

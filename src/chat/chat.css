@@ -20,8 +20,16 @@ header .thread { position: absolute; inset: auto 0 0; height: 1px; }
 .who { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 9px; }
 .who h1 { font: 500 22px/1.2 var(--serif); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .who span { color: var(--faint); font-size: 12px; white-space: nowrap; }
-#state { color: var(--wait); font-size: 12px; white-space: nowrap; }
-/* Amber: SSH access is something the user should keep an eye on. */
+/* The one status line: what Muse is doing, in the header, nothing when ready. */
+#state { display: flex; align-items: center; gap: 7px; flex: 0 1 auto; min-width: 0; max-width: 34%; height: 26px; padding: 0 10px; border-radius: var(--r); background: color-mix(in srgb, var(--panel) 80%, transparent); box-shadow: inset 0 0 0 1px var(--line); color: var(--soft); font-size: 12px; font-weight: 550; }
+#state-text { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.state-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
+#state.work { color: var(--text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 40%, var(--line)); }
+#state.work .state-dot { background: var(--hue); animation: pulse 1.4s ease-in-out infinite; }
+#state.wait { color: var(--wait); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--wait) 40%, transparent); }
+#state.wait .state-dot { background: var(--wait); }
+@keyframes pulse { 50% { opacity: 0.3; transform: scale(0.75); } }
+@media (prefers-reduced-motion: reduce) { #state.work .state-dot { animation: none; } }
 #problem.info { color: var(--soft); }
 
 main { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; padding: 6px 22px 20px; }
@@ -133,13 +141,6 @@ iframe { display: block; width: 100%; height: 340px; border: 0; border-radius: v
 .chip.allow { background: var(--text); box-shadow: none; color: var(--ink-on-hue); }
 .chip.allow:hover:not(:disabled) { background: #fff; box-shadow: none; }
 
-/* What Muse is doing, always in view above the message box. */
-#working { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; padding: 8px 12px; border-radius: var(--r-l); background: var(--panel); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 45%, var(--line)); color: var(--text); font: 600 13.5px/1.4 var(--sans); }
-#doing { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.pulse { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--hue); animation: pulse 1.4s ease-in-out infinite; }
-@keyframes pulse { 50% { opacity: 0.3; transform: scale(0.75); } }
-#stop { flex: none; padding: 3px 12px; border-radius: var(--r); box-shadow: inset 0 0 0 1px var(--edge); color: var(--soft); font: 600 12px var(--sans); }
-#stop:hover:not(:disabled) { background: var(--raised); color: var(--text); }
 
 .dock { position: relative; flex: none; padding: 0 22px 16px; }
 #jump { position: absolute; left: 50%; bottom: calc(100% + 10px); transform: translateX(-50%); padding: 6px 14px; border-radius: var(--r); background: var(--high); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); font-size: 12px; font-weight: 600; white-space: nowrap; z-index: 1; }
@@ -172,7 +173,7 @@ textarea::placeholder { color: var(--faint); }
 .picker-button { display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); color: var(--soft); font-size: 12px; white-space: nowrap; transition: border-color var(--move), color var(--move); }
 .picker-button:hover:not(:disabled) { border-color: var(--edge); color: var(--text); }
 .picker-button svg { flex: none; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-#work-mode .mode-dot { background: var(--good); }
+#work-mode .mode-dot { background: var(--hue); }
 #work-mode.chat .mode-dot { background: var(--faint); }
 .picker-menu { position: absolute; z-index: 5; width: 284px; max-width: 80vw; padding: 6px; border-radius: var(--r-l); background: var(--raised); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); }
 .picker-menu button { display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 8px 10px; border-radius: var(--r); text-align: left; }
@@ -183,7 +184,8 @@ textarea::placeholder { color: var(--faint); }
 .picker-menu button[aria-checked="true"] b::after { content: " \2713"; color: var(--hue); }
 /* Approvals: the pill in the composer; its menu opens upwards. */
 #approval-mode { margin-left: 4px; }
-.mode-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--wait); }
+/* Amber means "needs you" (DESIGN.md), so "Ask" is a quiet grey, not amber. */
+.mode-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
 #mode-button[data-mode="routine"] .mode-dot { background: var(--focus); }
 #mode-button[data-mode="all"] .mode-dot { background: var(--good); }
 #mode-menu { bottom: calc(100% + 8px); left: 0; }
@@ -205,14 +207,17 @@ textarea::placeholder { color: var(--faint); }
 .tab-dot.working { animation: tab-pulse 1.2s ease-in-out infinite; }
 @keyframes tab-pulse { 50% { opacity: 0.25; } }
 #chats-menu button { flex-direction: row; align-items: center; gap: 8px; }
-.hint { flex: 1; min-width: 0; padding: 0 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: right; color: var(--faint); font-size: 11.5px; opacity: 0; transition: opacity var(--move); }
-#composer:focus-within .hint { opacity: 0.75; }
+.spacer { flex: 1; min-width: 0; }
 #mic[aria-pressed="true"] { background: color-mix(in srgb, var(--bad) 18%, var(--raised)); color: var(--bad); box-shadow: inset 0 0 0 1px var(--bad); }
 #send { flex: none; display: grid; place-items: center; width: 36px; height: 36px; margin-left: 4px; border-radius: var(--r-l); background: var(--hue); color: var(--ink-on-hue); transition: opacity var(--move), transform var(--move), filter var(--move); }
 #send svg { stroke-width: 2.2; }
 #send:hover:not(:disabled) { filter: brightness(1.08); }
 #send:active:not(:disabled) { transform: translateY(1px); }
 #send:disabled { background: var(--high); color: var(--faint); opacity: 1; }
+/* Stop takes Send's place while Muse works: same size, quiet until pointed at. */
+#stop { flex: none; display: grid; place-items: center; width: 36px; height: 36px; margin-left: 4px; border-radius: var(--r-l); background: var(--high); color: var(--text); box-shadow: inset 0 0 0 1px var(--edge); transition: background var(--move), color var(--move); }
+#stop svg { width: 16px; height: 16px; fill: currentColor; stroke: none; }
+#stop:hover { background: color-mix(in srgb, var(--bad) 18%, var(--high)); color: var(--bad); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bad) 50%, transparent); }
 
 /* Going with the next message. */
 #attachments, #uses { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 2px 4px; max-height: 132px; overflow-y: auto; }
@@ -381,7 +386,8 @@ body.viewer-dragging iframe { pointer-events: none; }
 .code .hljs-deletion { color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
 
 @media (max-width: 560px) {
-  .who span, .hint { visibility: hidden; }
+  .who span { visibility: hidden; }
+  #state { max-width: 42%; }
   .step-where { display: none; }
 }
 @media (max-width: 460px) {
