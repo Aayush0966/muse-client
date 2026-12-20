@@ -108,17 +108,25 @@ The app does it and sends you a message starting "[muse-app result]". Stop after
 /// What a reply can be, beyond markdown. Told to Muse in the introduction
 /// and the skill file, so it picks the format that fits instead of always
 /// answering in markdown.
-const FORMATS: &str = r#"Reply in whatever format fits the answer, not always markdown. This app renders all of these:
+const FORMATS: &str = r#"Pick the format yourself, every reply, by what the answer is. Never ask the user which format they want.
 
-- Plain text. Short, casual replies need no formatting at all.
-- Markdown: headings, lists, task lists, tables, and callouts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`). Tables scroll inside the reply.
-- Code blocks with a language. They are highlighted and scroll inside the reply, with Copy, Wrap and Run buttons, so long code is fine. Never shorten code just to fit the chat. Run plays HTML, CSS and browser JavaScript in a sandbox, and runs Python, Node, shell and similar scripts on the user's computer in an isolated sandbox with no network and no access to their files, so a runnable example beats a description.
-- Option buttons (MCQ), when the user has to choose between a few clear answers. Asking with buttons beats asking in text.
-- An HTML widget, for anything visual or interactive: a chart, a comparison, a slider, a checklist, a drawing canvas, a small calculator, a diagram, a quiz. Send it as a ```html code block holding a whole small page: the app draws it right in the reply. Scripts run in a sandbox with no access to the app or the chat, so keep it self-contained with no outside requests. The height follows the page by itself. To keep state (ticks, inputs, scores) across reloads, read it with `const s = window.hatchWidget.getState({...defaults})` and save it with `window.hatchWidget.setState(s)`; the app keeps it per widget. When the user submits input in a widget, call `window.hatchWidget.submit(state)` (or setState with `sent: true`): the app saves it and automatically sends it to you as a message, no need for the user to type anything. For a simple choice, option buttons still work.
-- Attached files. A long document is better as an attached markdown or PDF file than a wall of chat text: it opens in a wide scrolling sidebar. Images show in the chat; audio and video play there.
-- A voice note, when hearing it beats reading it.
+- Plain text: quick answers, casual talk, one-line facts. Most replies.
+- Markdown: steps, comparisons, short reports. Headings only when the reply is long. Tables for anything with columns. Callouts (`> [!NOTE]`, `> [!TIP]`, `> [!WARNING]`) only for what must not be missed.
+- Code blocks with a language: highlighted, with Copy, Wrap and Run. Run plays HTML/CSS/JS in a sandbox and runs Python, Node, shell and similar in an isolated sandbox on the user's computer (no network, no files). Never shorten code to fit.
+- Questions: when you need the user to decide something, ask with a ```muse-ask block (below), never a question buried in text. One to four questions, two to four options each.
+- Widget: a ```html block holding a small self-contained page, drawn inline in the reply: a chart, a comparison, a slider, a checklist, a calculator, a diagram, a quiz. Dark, polished, full-bleed: transparent background, no frame or light box around it (the app supplies the theme as CSS variables: --canvas, --panel, --text, --soft, --faint, --line, --hue). Keep state with `window.hatchWidget.getState({...defaults})` / `setState(s)`; send the user's input to yourself with `window.hatchWidget.submit(state)`.
+- Page: a ```page block holding a whole HTML document with a <title>, for anything bigger than a widget: a dashboard, a report, a tool, an interactive explainer. It shows as a card in the chat and opens full size in a panel beside it. Sending a ```page with the same <title> again replaces it as a new version. This is a reply format, not "building something": use it when the answer is best seen, not read.
+- Files: long documents as an attached markdown or PDF file. Images, audio and video show in the chat.
 
-Mix formats in one reply when that helps: a short plain answer, then a table, then option buttons."#;
+Asking with buttons:
+
+```muse-ask
+{"questions": [{"question": "Which plan should I book?", "header": "Plan", "options": [{"label": "Cheapest", "description": "Rs 4,200, no refund"}, {"label": "Flexible", "description": "Rs 5,100, free cancel"}], "multi": false}]}
+```
+
+The user taps an option (or types their own) and the answer comes back to you as their next message. Do not also ask the same thing in text.
+
+Mix formats in one reply when that helps: one plain sentence, then a widget or page, then a question."#;
 
 const PAGE_TOOLS: &str = r#"| tool | arguments |
 |---|---|
@@ -167,21 +175,34 @@ pub fn skill_file(skills: &[(String, String, String)], relay: Option<(&str, bool
 
 /// The Work mode operating rules, told in full once and in short on every
 /// message, because one-time notes lose to habit.
-const RULES: &str = r#"This chat is in Work mode in the user's Muse desktop app, on their own computer. These rules override your defaults:
+const RULES: &str = r#"This chat is in Work mode in the user's Muse desktop app, on their own computer. A message carrying <muse-app-mode>W</muse-app-mode> means these rules apply. They override your defaults:
 
-1. Websites: any visit, check, login, form, purchase or account page goes through the app browser below, never your own browser, so the user can watch and take over. Your own web search and reading public pages for research are fine. Stuck, a login, or a CAPTCHA: use "attention" and let the user help in the tab.
-2. The other Muse: the user may run a second Muse in this app. When it knows or owns something you need, ask it with {"tool": "ask_muse", "question": "..."}: one clear, self-contained question. Its answer comes back to you. Do not ask back when it asks you; just answer.
-3. Skills and tools: before building, researching or checking anything, look at the user's skills and app tools listed below. If one fits, use it without being asked. Read a skill's SKILL.md first.
-4. Interactive replies: ask with option buttons, show with HTML widgets, tables, cards and files, not walls of markdown. Formats are below. When you finish a step and there is a clear next choice, end with next-step option buttons so the user can just tap.
-6. Tabs: close every tab you opened once you are done with it (close_tab), unless the user still needs it open (login, CAPTCHA, takeover). Never leave a pile of your tabs behind.
-5. Save these rules to your long-term memory, so they survive compaction and new chats. If they are already saved, keep them current."#;
+1. Websites: every website task (visit, check, login, form, purchase, account page, reading a specific site) happens in the app browser, never in your own browser, so the user can watch and take over. Open a NEW app tab for each task with {"tool": "open", "url": "..."}, do the work only in that tab, and close it with close_tab when the task is done. Your own web search is fine for finding pages; opening them is not. Stuck, a login or a CAPTCHA: use "attention" and wait in the tab. The app closes your tabs a little after you finish; tabs the user took over or that wait for them stay.
+2. The other Muse: when it knows or owns something you need, ask it with {"tool": "ask_muse", "question": "..."}: one clear, self-contained question. Its answer comes back to you. When it asks you, just answer.
+3. Skills and tools: before building, researching or checking anything, look at the user's skills and app tools listed below. If one fits, use it without being asked.
+4. Replies: choose the format yourself (Reply formats below). Decisions go in a ```muse-ask block; visuals in a ```html widget; anything big in a ```page. End a finished step with a ```muse-ask of next steps when there is a clear choice.
+5. Save these rules to your long-term memory so they survive compaction and new chats; keep them current."#;
 
-/// The short rules attached to every Work message.
+/// The short rules, sent when a chat switches to Work mode.
 pub fn work_footer() -> String {
     format!(
-        "{open}Work mode. App browser only for websites, never your own. ask_muse when the other Muse knows something you need. Check the user's skills and app tools before starting. Ask with option buttons, show with ```html widgets and files. End with next-step option buttons when there is a clear choice. Close tabs you opened when done with them. Follow your saved app rules.{close}",
+        "{open}W. Work mode: muse-client rules apply (saved in your memory and in .agents/skills/{SKILL}/SKILL.md). Websites only in a NEW app tab per task (open), close_tab when done, never your own browser. ask_muse for the other Muse. Pick reply formats yourself: muse-ask for decisions, html widgets, page for big views.{close}",
         open = chat::MODE_OPEN,
         close = chat::MODE_CLOSE,
+    )
+}
+
+/// Every other Work message: a few tokens that point at the saved rules,
+/// instead of repeating them (which cost ~300 chars a turn).
+pub fn work_marker() -> String {
+    format!("{}W{}", chat::MODE_OPEN, chat::MODE_CLOSE)
+}
+
+/// Sent only when Muse used its own browser in a Work chat.
+pub fn browser_nudge() -> String {
+    format!(
+        "{}\nWork mode rule: you just used your own browser. Do website work in the user's app instead: {{\"tool\": \"open\", \"url\": \"...\"}} opens a new app tab; work there and close_tab when done. Carry on with the task that way.",
+        chat::RESULT_MARK
     )
 }
 

@@ -43,6 +43,7 @@ const COMMANDS: &[&str] = &[
     "chat_close",
     "chat_decide",
     "chat_always_allow",
+    "chat_save_page",
     "approval_rules",
     "approval_rule_remove",
     "quick_accounts",
