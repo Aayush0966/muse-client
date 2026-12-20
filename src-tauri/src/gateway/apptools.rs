@@ -45,6 +45,10 @@ pub struct Memory {
     /// is sent only when the mode switches, not on every message.
     #[serde(default)]
     pub footered: HashMap<String, String>,
+    /// Chat -> its approvals preset ("Ask", "Routine", "Approve all"), kept
+    /// across restarts. Temporary chats are never written.
+    #[serde(default)]
+    pub approvals: HashMap<String, crate::approvals::ApprovalMode>,
 }
 
 /// Is this chat in Work mode? Work chats use the app browser, the other

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Ask Muse</title>
+  </head>
+  <body>
+    <main class="quick">
+      <div class="top" data-tauri-drag-region>
+        <div id="muses" role="radiogroup" aria-label="Ask which Muse"></div>
+        <span class="keys" data-tauri-drag-region><kbd>Tab</kbd> switch <kbd>Esc</kbd> close</span>
+      </div>
+      <textarea id="q" rows="2" aria-label="Your question" placeholder="Ask Muse anything"></textarea>
+      <section id="answer" aria-live="polite" hidden></section>
+      <footer>
+        <span id="status" role="status"></span>
+        <button id="open" type="button" hidden>Open in chat</button>
+        <button id="ask" type="button" disabled>Ask <kbd>Enter</kbd></button>
+      </footer>
+    </main>
+    <script type="module" src="/src/quick/main.ts"></script>
+  </body>
+</html>

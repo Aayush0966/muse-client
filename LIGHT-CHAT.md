@@ -38,6 +38,20 @@ Settings has the same choices, and **Sign out**.
   tool rounds, shell jobs and dictation, and the status clears at once. The
   tools it runs are listed between its messages. muse.ai keeps no record of them, so
   you only see the ones that happened while the app was running.
+- **Several tasks at once:** Muse is an agent that runs many tasks in one
+  conversation, so a message sent while it works is taken on alongside the
+  current task, not queued behind it. The box says so while Muse works.
+- **Approvals:** each chat's preset (Ask, Routine, Approve all) is remembered
+  across restarts. Requests Muse starts in its own threads (a subagent, a
+  connector action such as GitHub) follow the preset of the chat that is
+  working. **Always allow <service>** on an approval card remembers a rule
+  for that Muse (Settings → Always allowed lists and removes them).
+- **Asking the other Muse** shows as a card in the asking chat: the question
+  and the other Muse's answer.
+- **Quick ask:** Ctrl+Shift+Space opens a small window from anywhere: pick a
+  Muse (Tab switches), type, Enter. The question goes to that Muse's open
+  chat and the answer shows in the window; **Open in chat** continues there.
+  On Wayland the global hotkey depends on the compositor allowing it.
 - **Skills:** type `/` or `@` to ask for one. Without that, Muse picks them
   itself. A skill you mention is copied to Muse first if it is not there.
 - **Chats:** start, rename, delete and search them; search is Ctrl+F.

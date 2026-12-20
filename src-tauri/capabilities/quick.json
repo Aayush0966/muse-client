@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "quick-ask",
+  "description": "The quick ask window (quick.rs): pick a Muse, ask, read the answer. Nothing else.",
+  "webviews": [
+    "quick"
+  ],
+  "permissions": [
+    "core:event:default",
+    "allow-quick-accounts",
+    "allow-quick-ask",
+    "allow-quick-status",
+    "allow-quick-open",
+    "allow-quick-hide",
+    "opener:default",
+    "core:window:allow-start-dragging"
+  ]
+}

@@ -19,6 +19,7 @@ import { idleWork, onEvent, onTick, statusLine, type WorkState } from "./working
 import { canRun, run } from "./run";
 import { htmlFrame, isSubmit, type Keep } from "./sandbox";
 import { stepsView, type Step } from "./steps";
+import { askCard, isAsk } from "./askcard";
 import { extension, how, preview, view as viewFile, type MuseFile } from "./viewer";
 import "./chat.css";
 
@@ -51,7 +52,7 @@ type Message = {
 };
 type Source = { id: string; label: string };
 type Decision = { kind: string; label: string; scope: string | null };
-type Approval = { id: string; title: string; summary: string; details: [string, string][]; options: Decision[] };
+type Approval = { id: string; title: string; summary: string; details: [string, string][]; options: Decision[]; target: string | null };
 type ApprovalMode = "ask" | "routine" | "all";
 type View = {
   session: string | null;
@@ -117,6 +118,16 @@ function busyNow(v: View): boolean {
 }
 /** The name the user gave this account. */
 let account = "";
+/** The other account's name, when there is exactly one other. */
+function otherMuse(): string | null {
+  try {
+    const all = JSON.parse(localStorage.getItem(STORAGE_ACCOUNTS) ?? "[]") as Account[];
+    const others = all.filter((a) => a.id !== label.replace(/^muse-/, ""));
+    return others.length === 1 ? others[0].label : null;
+  } catch {
+    return null;
+  }
+}
 const museName = () => view?.name || account || "Muse";
 
 /** Take this account's colour and name from the interface's account list. */
@@ -671,17 +682,38 @@ function drawLog(messages: Message[], steps: Step[], more: boolean) {
     previous = text;
     speaker = "";
   };
-  const stepsBefore = (ms: number) => {
-    const run: Step[] = [];
-    while (queue.length && queue[0].at_ms <= ms) run.push(queue.shift()!);
+  const group = (run: Step[]) => {
     if (!run.length) return;
-    date(run[0].at_ms);
     const id = run[0].id;
     const key = JSON.stringify(run);
     let entry = stepNodes.get(id);
     if (entry?.key !== key) stepNodes.set(id, (entry = { key, node: stepsView(run, unfolded) }));
     groups.add(id);
     nodes.push(entry.node);
+  };
+  const stepsBefore = (ms: number) => {
+    const run: Step[] = [];
+    while (queue.length && queue[0].at_ms <= ms) run.push(queue.shift()!);
+    if (!run.length) return;
+    date(run[0].at_ms);
+    // A question to the other Muse stands out as its own card, between the
+    // folded runs of other steps.
+    let part: Step[] = [];
+    for (const step of run) {
+      if (!isAsk(step)) {
+        part.push(step);
+        continue;
+      }
+      group(part);
+      part = [];
+      const id = `ask-${step.id}`;
+      const key = JSON.stringify(step);
+      let entry = stepNodes.get(id);
+      if (entry?.key !== key) stepNodes.set(id, (entry = { key, node: askCard(step, otherMuse(), open) }));
+      groups.add(id);
+      nodes.push(entry.node);
+    }
+    group(part);
     speaker = "";
   };
   for (const message of shown) {
@@ -792,6 +824,26 @@ function drawApprovals(approvals: Approval[], questions: LocalQuestion[]) {
           });
         });
         row.append(button);
+      }
+      // Remembered across chats and restarts, for this Muse only; Settings
+      // lists and removes them.
+      if (approval.target && approval.options.some((o) => /^(allow|approve|accept|confirm|grant)/i.test(o.kind))) {
+        const what = approval.target === approval.title ? "requests like this" : approval.target;
+        const always = el("button", "chip quiet-chip", `Always allow ${what}`);
+        always.type = "button";
+        always.title = `Allow this now, and from now on let ${museName()} do ${what} without asking. Settings → Always allowed removes it.`;
+        always.addEventListener("click", (event) => {
+          if (!event.isTrusted) return;
+          row.querySelectorAll("button").forEach((b) => (b.disabled = true));
+          invoke<string>("chat_always_allow", { approval: approval.id }).then(
+            (target) => notice(`${museName()} will no longer ask before using ${target}.`),
+            (e) => {
+              row.querySelectorAll("button").forEach((b) => (b.disabled = false));
+              problem(e);
+            },
+          );
+        });
+        row.append(always);
       }
       node.append(row);
       return node;
@@ -1084,6 +1136,9 @@ function paintComposer() {
   const busy = !!view && busyNow(view);
   $("stop").hidden = !busy;
   $("send").hidden = busy && !hasDraft();
+  // Muse takes several tasks at once: a message sent now is not lost or
+  // held back, it runs alongside what Muse is already doing.
+  if (!dictating) box.placeholder = busy ? `Add another task — ${museName()} takes it on alongside` : `Message ${museName()}`;
 }
 
 /** The one status line, in the header: what Muse is doing, nothing when ready. */
