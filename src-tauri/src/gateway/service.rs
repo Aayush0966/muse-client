@@ -160,6 +160,9 @@ struct Track {
     /// When the user last pressed Stop in each chat (ms), until they send
     /// again. Work reported from before it (and its short wind-down) is over.
     stopped: HashMap<String, i64>,
+    /// When Muse was last told to use an app tab instead of its own
+    /// browser, per chat (ms). At most once every few minutes.
+    nudged: HashMap<String, i64>,
     log: Vec<Activity>,
     log_dirty: bool,
     memory: Memory,
@@ -484,6 +487,7 @@ impl Account {
 
     /// A record from the live subscription.
     fn observe(&self, app: &AppHandle, record: &Value) -> Effect {
+        let mut own_browser = None;
         let (effect, show) = self
             .change(|t| {
                 if record["event"].as_str().is_some_and(|e| e.starts_with("approvals.")) {
@@ -491,6 +495,7 @@ impl Account {
                 }
                 let mut status = None;
                 let effect = progress::apply(record, ops::now_ms(), &mut status, &mut t.log);
+                own_browser = progress::own_browser(record);
                 // A background chat starting or stopping moves its tab dot,
                 // even when nothing on screen changed.
                 let mut show = false;
@@ -510,8 +515,60 @@ impl Account {
         if effect == Effect::Show || show {
             self.publish(app);
         }
+        if let Some(session) = own_browser {
+            nudge_browser(app, self, session);
+        }
         effect
     }
+}
+
+/// How long one reminder to use the app browser holds, per chat.
+const NUDGE_EVERY_MS: i64 = 5 * 60 * 1000;
+
+/// Muse started its own browser in a Work chat. The rules live in its memory
+/// and skill file (no tokens per message); this is the enforcement: one short
+/// correction, sent only when it slips, at most every few minutes per chat.
+fn nudge_browser(app: &AppHandle, account: &Account, session: Option<String>) {
+    if !crate::agents::settings(app).app_tools {
+        return;
+    }
+    let key = apptools::key(session.as_deref());
+    let now = ops::now_ms();
+    let due = account.change(|t| {
+        if !apptools::work_mode(&t.memory, &key) || t.nudged.get(&key).is_some_and(|at| now - at < NUDGE_EVERY_MS) {
+            return false;
+        }
+        t.nudged.insert(key.clone(), now);
+        true
+    });
+    if due != Some(true) {
+        return;
+    }
+    account.log(app, Activity {
+        id: format!("app-{}", &super::conn::request_id()[..12]),
+        session: session.clone(),
+        at_ms: now,
+        done_ms: Some(now),
+        source: "app".into(),
+        name: "browser_rule".into(),
+        title: "Reminded Muse to use an app tab".into(),
+        detail: "Muse opened its own browser in a Work chat".into(),
+        state: "done".into(),
+        ..Activity::default()
+    });
+    let (app, id) = (app.clone(), account.id.clone());
+    tauri::async_runtime::spawn(async move {
+        let Some(account) = existing(&app, &id) else { return };
+        let Ok(gateway) = account.gateway(&app).await else { return };
+        let sent = async {
+            let items = ops::items(&gateway, &apptools::browser_nudge(), &[]).await?;
+            ops::send(&gateway, &saved(&id).node_id, session.as_deref(), items, None).await
+        }
+        .await;
+        if let Err(e) = sent {
+            crate::debug::error(&format!("browser reminder not sent: {e}"));
+        }
+    });
 }
 
 /// Something shown beside the messages changed.
@@ -905,6 +962,9 @@ async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
         account.persist();
     }
     announce(app, account, &fresh);
+    if fresh.iter().any(|m| m.role == "assistant" && m.card.as_ref().is_some_and(|c| c.kind == "browser_task")) {
+        nudge_browser(app, account, session.clone());
+    }
     if fresh.iter().any(|m| m.role == "user" && m.tool_result.is_none()) {
         account.change(|t| t.rounds = 0);
     }
@@ -1561,10 +1621,9 @@ async fn send_with(
             add(&mut full, &note);
             introduced = Some(mark);
         }
-        if footer_due {
-            let footer = apptools::work_footer();
-            add(&mut full, &footer);
-        }
+        // The full rules live in Muse's memory and skill file; every other
+        // Work message carries only a few-token marker pointing at them.
+        add(&mut full, &if footer_due { apptools::work_footer() } else { apptools::work_marker() });
     } else if !work && footer_due {
         let footer = apptools::chat_footer();
         add(&mut full, &footer);
@@ -2404,6 +2463,23 @@ pub(crate) async fn chat_save(
     let bytes = fetch(&app, &own(&webview)?, &path).await?;
     let folder = app.path().download_dir().map_err(|e| e.to_string())?;
     let saved = create_new(&folder, &safe_name(&chat::file_name(&path)), &bytes).map_err(|e| e.to_string())?;
+    let _ = tauri_plugin_opener::reveal_item_in_dir(&saved);
+    Ok(saved.display().to_string())
+}
+
+/// Save a page Muse sent in a reply (a ```page block) to Downloads as an
+/// .html file. Never opened from here: outside the app's sandbox its
+/// scripts would run with no limits.
+#[tauri::command]
+pub(crate) fn chat_save_page(app: AppHandle, webview: tauri::Webview, name: String, html: String) -> std::result::Result<String, String> {
+    own(&webview)?;
+    if html.len() > 8 * 1024 * 1024 {
+        return Err("that page is too large to save".into());
+    }
+    let stem: String = name.chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')).take(60).collect();
+    let stem = if stem.trim().is_empty() { "page".to_string() } else { stem.trim().to_string() };
+    let folder = app.path().download_dir().map_err(|e| e.to_string())?;
+    let saved = create_new(&folder, &safe_name(&format!("{stem}.html")), html.as_bytes()).map_err(|e| e.to_string())?;
     let _ = tauri_plugin_opener::reveal_item_in_dir(&saved);
     Ok(saved.display().to_string())
 }

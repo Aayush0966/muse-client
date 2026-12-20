@@ -393,6 +393,7 @@ pub(crate) fn start_monitor(app: AppHandle) {
                 let (phase, since, activity, name) = super::gateway::service::status(&app, &id);
                 set_web_status(&app, &id, phase, since, activity, name);
                 sample_attention(&app, &id, phase.active());
+                super::muse_tabs::tick(&app, &id, phase.active());
             }
         });
 }
@@ -459,6 +460,11 @@ pub(crate) fn last_used(app: &AppHandle, candidates: &[String]) -> Option<String
 
 pub(crate) fn in_takeover(app: &AppHandle, id: &str) -> bool {
     with(app, |inner| inner.tabs.get(id).is_some_and(|t| t.takeover)).unwrap_or(false)
+}
+
+/// Muse asked the user to look at this tab and the user has not yet.
+pub(crate) fn wants_attention(app: &AppHandle, id: &str) -> bool {
+    with(app, |inner| inner.tabs.get(id).is_some_and(|t| t.attention.is_some())).unwrap_or(false)
 }
 
 

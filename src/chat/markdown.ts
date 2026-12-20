@@ -398,8 +398,12 @@ function build(tokens: Token[], parent: Node, open: Open) {
   }
 }
 
-/** Builds a `widget` block, or returns null to show it as plain code. */
-export type UiHook = (index: number, source: string, complete: boolean) => HTMLElement | null;
+/** Builds a live block (a widget, an html widget, a page, a question), or
+    returns null to show it as plain code. `lang` is the fence's language. */
+export type UiHook = (index: number, source: string, complete: boolean, lang: string) => HTMLElement | null;
+
+/** Fence languages a reply may draw instead of showing as code. */
+export const LIVE = new Set(["widget", "html", "page", "muse-ask"]);
 
 /** A fenced block is closed when its last line is a fence of its own. */
 function fenceClosed(raw: string): boolean {
@@ -424,11 +428,11 @@ export function markdown(text: string, open: Open, ui?: UiHook): DocumentFragmen
   };
   for (const token of tokens) {
     const lang = token.type === "code" ? ((token as Tokens.Code).lang ?? "").split(/\s/)[0].toLowerCase() : "";
-    if (lang !== "widget") {
+    if (!LIVE.has(lang)) {
       plain.push(token);
       continue;
     }
-    const node = ui(index, (token as Tokens.Code).text, fenceClosed(token.raw));
+    const node = ui(index, (token as Tokens.Code).text, fenceClosed(token.raw), lang);
     if (!node) {
       plain.push(token);
       continue;
