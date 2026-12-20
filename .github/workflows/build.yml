@@ -90,7 +90,13 @@ jobs:
           name: muse-client-ubuntu-22.04
           path: bundle
 
-      - name: publish Linux assets to GitHub Release
+      - name: download windows bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: muse-client-windows-latest
+          path: bundle-windows
+
+      - name: publish Linux and Windows assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.tag }}
@@ -110,6 +116,13 @@ jobs:
             echo "No Linux release assets found under bundle/" >&2
             exit 1
           fi
+
+          mapfile -t windows_assets < <(find bundle-windows -type f \( -name '*.exe' -o -name '*.msi' \))
+          if [ "${#windows_assets[@]}" -eq 0 ]; then
+            echo "No Windows release assets found under bundle-windows/" >&2
+            exit 1
+          fi
+          assets+=("${windows_assets[@]}")
 
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
           gh release upload "$TAG" "${assets[@]}" --clobber
