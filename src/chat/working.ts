@@ -2,9 +2,9 @@
 //
 // Boss report: Muse looked stopped — no status said it was working, and he
 // had to ask "done?" before the finished reply appeared. Two halves:
-// the indicator must stay up for the whole run (elapsed time ticking, so
-// quiet work still looks alive), and a silent stream must resync on its
-// own instead of hanging until the user pokes it.
+// the indicator must stay up for the whole run, and a silent stream must
+// resync on its own instead of hanging until the user pokes it. The status
+// itself is one short line in the header (statusLine), never a timer.
 
 /** No state event for this long while working: resync (re-subscribe). */
 export const STALL_MS = 30_000;
@@ -54,18 +54,30 @@ export function onTick(state: WorkState, now: number): { state: WorkState; resyn
   };
 }
 
-export function elapsedLabel(since: number, now: number): string {
-  const seconds = Math.max(0, Math.floor((now - since) / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
-  return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
-}
+/** Words that say "reachable" or "busy" without saying what: not worth a line. */
+const EMPTY = /^(working|busy|active|online|available|thinking|ready|idle)$/i;
 
-/** The one line in the working bar: activity, elapsed, reconnecting note. */
-export function doingLabel(base: string, state: WorkState, now: number): string {
-  if (state.since === null) return base;
-  const bits = [base.replace(/…$/, ""), elapsedLabel(state.since, now)];
-  if (state.reconnecting) bits.push("reconnecting…");
-  return bits.join(" · ");
+export type StatusLine = { tone: "work" | "wait" | "quiet"; text: string; detail?: string } | null;
+
+/** The one status line in the chat header. No timer and no stacked labels:
+    what Muse is doing in a few words, or nothing at all when it is ready. */
+export function statusLine(input: {
+  connection: string;
+  busy: boolean;
+  asking: boolean;
+  status: string | null;
+  tool: string | null;
+  reconnecting: boolean;
+}): StatusLine {
+  const { connection, busy, asking, status, tool, reconnecting } = input;
+  if (connection === "signed_out" || connection === "expired") return null;
+  if (connection === "offline") return { tone: "quiet", text: busy ? "Reconnecting…" : "Offline", detail: "Trying again on its own" };
+  if (connection === "connecting") return { tone: "quiet", text: "Connecting…" };
+  if (asking) return { tone: "wait", text: "Needs your OK" };
+  if (!busy) return null;
+  if (reconnecting) return { tone: "work", text: "Catching up…", detail: "No news from Muse for a while; checking in" };
+  const said = status?.trim().replace(/[.…]+$/, "") ?? "";
+  if (said && !EMPTY.test(said)) return { tone: "work", text: said, detail: said };
+  if (tool) return { tone: "work", text: tool, detail: `Using ${tool}` };
+  return { tone: "work", text: "Working" };
 }

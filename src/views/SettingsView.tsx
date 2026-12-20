@@ -59,6 +59,52 @@ function Updates() {
   );
 }
 
+type Rule = { id: string; account: string; target: string; added_ms: number };
+
+/** "Always allow" rules made from approval cards: per Muse, kept across
+    restarts. Removing one makes those requests ask again. */
+function AlwaysAllowed({ accounts, museNameOf }: { accounts: Account[]; museNameOf: (id: string) => string | null | undefined }) {
+  const [rules, refresh] = useCommand<Rule[]>("approval_rules");
+  const [error, setError] = useState("");
+  const nameOf = (id: string) => museNameOf(id) || accounts.find((a) => a.id === id)?.label || id;
+  const remove = (id: string) => {
+    setError("");
+    void invoke("approval_rule_remove", { id }).then(() => refresh(), (e) => setError(String(e)));
+  };
+  return (
+    <section className="group">
+      <h2>Always allowed</h2>
+      <p className="group-note">
+        Requests Muse makes that you told to stop asking about, from the “Always allow” button on an approval. Each one
+        covers one Muse. “Approve all” in a chat is separate and is set per chat.
+      </p>
+      <div className="list">
+        {!rules?.length && (
+          <article className="item">
+            <div className="item-text">
+              <span>Nothing yet. Every request asks, unless its chat is set to approve them.</span>
+            </div>
+          </article>
+        )}
+        {rules?.map((rule) => (
+          <article key={rule.id} className="item">
+            <div className="item-text">
+              <strong>{rule.target}</strong>
+              <em>
+                {nameOf(rule.account)} · since {new Date(rule.added_ms).toLocaleDateString()}
+              </em>
+            </div>
+            <button className="button small" onClick={() => remove(rule.id)}>
+              Remove
+            </button>
+          </article>
+        ))}
+      </div>
+      {error && <em className="error">{error}</em>}
+    </section>
+  );
+}
+
 /** Folders Muse's computer tools may use. The Rust side checks each new one
  * is a real folder (not /) and stores its full path. */
 /** The full shell (shell.rs): off by default, its own switch, confirmed before it turns on. */
@@ -416,6 +462,7 @@ export function SettingsView({
           </div>
         </section>
       )}
+      <AlwaysAllowed accounts={accounts} museNameOf={museNameOf} />
       {settings && <ComputerAccess folders={settings.allowed_folders} save={(allowed_folders) => save({ allowed_folders })} />}
       {settings && <FullShell settings={settings} change={change} />}
       <Relay accounts={accounts} />
@@ -438,6 +485,10 @@ export function SettingsView({
             <kbd>Ctrl Shift M</kbd>
           </dt>
           <dd>Show or hide Muse from anywhere</dd>
+          <dt>
+            <kbd>Ctrl Shift Space</kbd>
+          </dt>
+          <dd>Quick ask: a question to either Muse from anywhere</dd>
         </dl>
       </section>
       <section className="group">

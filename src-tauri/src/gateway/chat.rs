@@ -613,6 +613,9 @@ pub struct Approval {
     pub expires_at_ms: Option<i64>,
     pub revision: Option<i64>,
     pub options: Vec<Decision>,
+    /// What an "always allow" rule for this request would name: the service
+    /// or host it reaches (e.g. "api.github.com"), else its question.
+    pub target: Option<String>,
     #[serde(skip)]
     pub session: Option<Option<String>>,
     #[serde(skip)]
@@ -646,11 +649,17 @@ impl Approval {
     /// server offers one, else the first allow/approve option — including a
     /// scoped `allow_always`, whose scope bounds the grant.
     pub fn allow_option(&self) -> Option<&Decision> {
-        self.once().or_else(|| {
-            self.options
-                .iter()
-                .find(|d| d.kind.starts_with("allow") || d.kind.starts_with("approve"))
-        })
+        // Connector actions (GitHub and the like) name their yes differently:
+        // "approve", "accept", "confirm", "grant", "continue"… Missing those
+        // left the card up even in "Approve all in chat".
+        const YES: &[&str] = &["allow", "approve", "accept", "confirm", "grant", "continue", "proceed", "yes", "authorize", "authorise"];
+        let yes = |d: &&Decision| {
+            let kind = d.kind.to_lowercase();
+            YES.iter().any(|w| kind.starts_with(w))
+        };
+        self.once()
+            .or_else(|| self.options.iter().filter(yes).find(|d| d.scope.is_none()))
+            .or_else(|| self.options.iter().find(yes))
     }
 
     /// The option behind a plain Allow, "always allow", or Deny.
@@ -751,6 +760,7 @@ fn approval(a: &Value, now_ms: i64) -> Option<Approval> {
     } else {
         first(&[&a["session_id"], &a["session_scope_id"]]).map(Some)
     };
+    let target = target_of(&details, a, &title);
     Some(Approval {
         id,
         title,
@@ -759,9 +769,33 @@ fn approval(a: &Value, now_ms: i64) -> Option<Approval> {
         expires_at_ms: expires,
         revision: a["message_revision"].as_i64().filter(|v| *v >= 0),
         options,
+        target,
         session,
         message_id: clean(&a["message_id"]),
     })
+}
+
+/// The service or host an approval reaches, for "always allow" rules. Named
+/// rows first ("Host: api.github.com", "Service: GitHub"), then the raw
+/// fields, then the request line, and at last the question itself.
+fn target_of(details: &[(String, String)], a: &Value, title: &str) -> Option<String> {
+    const NAMED: &[&str] = &["host", "domain", "destination", "service", "connector", "integration", "app", "site"];
+    let named = details.iter().find_map(|(label, value)| {
+        let label = label.to_lowercase();
+        (NAMED.iter().any(|k| label.contains(k)) && !value.trim().is_empty()).then(|| value.trim().to_string())
+    });
+    let raw = || first(&[&a["host"], &a["connector_name"], &a["connector"], &a["display"]["connector_name"], &a["display"]["service_name"]]);
+    let request = || {
+        details.iter().find(|(label, _)| label == "Request").and_then(|(_, line)| {
+            let host = line.split_whitespace().last()?.split('/').next()?.to_string();
+            (!host.is_empty()).then_some(host)
+        })
+    };
+    named
+        .or_else(raw)
+        .or_else(request)
+        .or_else(|| (!title.trim().is_empty()).then(|| title.trim().to_string()))
+        .map(|t| t.chars().take(120).collect())
 }
 
 /// The approvals still waiting for an answer, from egress.approvals.

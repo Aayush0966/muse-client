@@ -37,6 +37,10 @@ const MAX_PREVIEW: usize = 25 * 1024 * 1024;
 /// guards a missed idle event. Ten minutes hid long subagent runs:
 /// the status expired, the working bar vanished, work looked stopped.
 const STATUS_MS: i64 = 2 * 60 * 60 * 1000;
+/// After Stop, Muse's own wind-down can still report "busy" or start a tool
+/// for a few seconds. None of that is work the user asked for: Stop means
+/// the status clears at once and stays clear.
+const STOP_GRACE_MS: i64 = 20_000;
 /// Tool entries the page is given.
 const SHOWN_ACTIVITY: usize = 120;
 
@@ -153,6 +157,9 @@ struct Track {
     statuses: HashMap<String, progress::Status>,
     /// When each chat's current run started (ms), for elapsed labels.
     working_since: HashMap<String, i64>,
+    /// When the user last pressed Stop in each chat (ms), until they send
+    /// again. Work reported from before it (and its short wind-down) is over.
+    stopped: HashMap<String, i64>,
     log: Vec<Activity>,
     log_dirty: bool,
     memory: Memory,
@@ -289,16 +296,24 @@ fn account(app: &AppHandle, id: &str) -> Result<Arc<Account>> {
     }
     let memory: Memory = kept(id, "app.json");
     let work_mode = apptools::work_mode(&memory, "main");
+    // Presets picked before the last restart still hold.
+    let approval_modes: HashMap<Option<String>, ApprovalMode> = memory
+        .approvals
+        .iter()
+        .map(|(key, mode)| ((key != "main").then(|| key.clone()), *mode))
+        .collect();
+    let approval_mode = approval_modes.get(&None).copied().unwrap_or_default();
     let created = Arc::new(Account {
         id: id.to_string(),
         gateway: Default::default(),
         deciding: Default::default(),
         track: Mutex::new(Track {
-            view: View { account: id.to_string(), connection: "connecting", work_mode, ..View::default() },
+            view: View { account: id.to_string(), connection: "connecting", work_mode, approval_mode, ..View::default() },
             open: vec![None],
             limit: PAGE_SIZE,
             log: saved_activity(id),
             memory,
+            approval_modes,
             ..Track::default()
         }),
         wake: Notify::new(),
@@ -409,7 +424,7 @@ impl Account {
             .change(|t| {
                 let mut view = t.view.clone();
                 let key = apptools::key(view.session.as_deref());
-                view.status = t.statuses.get(&key).filter(|s| s.busy && ops::now_ms() - s.at_ms < STATUS_MS).cloned();
+                view.status = t.statuses.get(&key).filter(|s| live_busy(t, &key, s)).cloned();
                 let mine: Vec<&Activity> = t.log.iter().filter(|a| a.session == view.session).collect();
                 view.activity = mine[mine.len().saturating_sub(SHOWN_ACTIVITY)..].iter().map(|a| (*a).clone()).collect();
                 view.tabs = tabs(t, Instant::now());
@@ -441,6 +456,7 @@ impl Account {
                 memory.introduced.remove(s);
                 memory.modes.remove(s);
                 memory.footered.remove(s);
+                memory.approvals.remove(s);
             }
             (log, memory)
         }) {
@@ -578,7 +594,7 @@ pub(crate) fn status(app: &AppHandle, id: &str) -> (progress::Phase, Option<i64>
                 // Chats not open here still count while they report busy.
                 let mut phases: Vec<progress::Phase> =
                     sessions.iter().map(|s| phase_of(t, s, now).0).collect();
-                if t.statuses.values().any(|s| s.busy && ops::now_ms() - s.at_ms < STATUS_MS)
+                if t.statuses.iter().any(|(k, s)| live_busy(t, k, s))
                     && !phases.contains(&progress::Phase::Working)
                 {
                     phases.push(progress::Phase::Working);
@@ -591,8 +607,9 @@ pub(crate) fn status(app: &AppHandle, id: &str) -> (progress::Phase, Option<i64>
                 };
                 let activity = t
                     .statuses
-                    .values()
-                    .filter(|s| s.busy)
+                    .iter()
+                    .filter(|(k, s)| live_busy(t, k, s))
+                    .map(|(_, s)| s)
                     .max_by_key(|s| s.at_ms)
                     .map(|s| s.text.clone());
                 (phase, since, activity, t.view.name.clone())
@@ -621,6 +638,24 @@ pub(crate) fn avatar(id: &str) -> Option<String> {
     avatar_revision(id)
 }
 
+/// Stopped at `stop_ms`: anything from then until the wind-down ends is over.
+fn before_stop(track: &Track, key: &str, at_ms: i64) -> bool {
+    track.stopped.get(key).is_some_and(|stop| at_ms <= stop + STOP_GRACE_MS)
+}
+
+/// A live "busy" status that still means work: recent, and not from a run
+/// the user stopped.
+fn live_busy(track: &Track, key: &str, status: &progress::Status) -> bool {
+    status.busy && ops::now_ms() - status.at_ms < STATUS_MS && !before_stop(track, key, status.at_ms)
+}
+
+/// A Muse tool still running, not one the user stopped.
+fn tool_live(track: &Track, entry: &Activity) -> bool {
+    entry.source == "muse"
+        && entry.state == "running"
+        && !before_stop(track, &apptools::key(entry.session.as_deref()), entry.at_ms)
+}
+
 fn is_working(track: &Track, now: Instant) -> bool {
     working_now(track, &track.view.session, &track.view.messages, track.sent, track.replied, track.acting, now)
 }
@@ -633,10 +668,10 @@ fn chat_working(track: &Track, session: &Option<String>, now: Instant) -> bool {
     match track.chats.get(session) {
         Some(state) => working_now(track, session, &state.messages, state.sent, state.replied, state.acting, now),
         // Not opened yet: only a live status can say.
-        None => track
-            .statuses
-            .get(&apptools::key(session.as_deref()))
-            .is_some_and(|s| s.busy && ops::now_ms() - s.at_ms < STATUS_MS),
+        None => {
+            let key = apptools::key(session.as_deref());
+            track.statuses.get(&key).is_some_and(|s| live_busy(track, &key, s))
+        }
     }
 }
 
@@ -645,8 +680,8 @@ fn any_working(track: &Track, now: Instant) -> bool {
     is_working(track, now)
         || track.open.iter().any(|s| chat_working(track, s, now))
         // A chat not open here (a second task) still counts while it reports busy or runs a tool.
-        || track.statuses.values().any(|s| s.busy && ops::now_ms() - s.at_ms < STATUS_MS)
-        || track.log.iter().any(|a| a.source == "muse" && a.state == "running" && ops::now_ms() - a.at_ms < STATUS_MS)
+        || track.statuses.iter().any(|(k, s)| live_busy(track, k, s))
+        || track.log.iter().any(|a| tool_live(track, a) && ops::now_ms() - a.at_ms < STATUS_MS)
 }
 
 /// The tab strip: every open chat with its unified phase.
@@ -693,25 +728,24 @@ fn working_now(
     now: Instant,
 ) -> bool {
     let recent = |at: Option<Instant>, span: Duration| at.is_some_and(|at| now.duration_since(at) < span);
+    let key = apptools::key(session.as_deref());
+    // A draft cut off by Stop never finishes in the history: not work.
     let drafting = messages
         .last()
-        .is_some_and(|m| !m.done && ops::now_ms() - m.at_ms < STATUS_MS);
+        .is_some_and(|m| !m.done && ops::now_ms() - m.at_ms < STATUS_MS && !before_stop(track, &key, m.at_ms));
     // A send with no reply yet is still working, however long the answer
     // takes: the old five-minute cap flipped the status to "Ready" with no
     // reply and no message, so a stalled run looked finished.
     let awaiting = replied.is_none() && sent.is_some();
-    let busy = track
-        .statuses
-        .get(&apptools::key(session.as_deref()))
-        .is_some_and(|s| s.busy && ops::now_ms() - s.at_ms < STATUS_MS);
+    let status = track.statuses.get(&key);
+    let busy = status.is_some_and(|s| live_busy(track, &key, s));
+    // Muse said it is idle: the reply is complete, so no settle time.
+    let said_idle = status.is_some_and(|s| !s.busy);
     // A Muse tool started but not finished yet: the reply may already be
     // done (or old), so this is the only thing saying work is still going.
     // `settle` marks it done when Muse goes idle or the run is stopped.
-    let tool_running = track
-        .log
-        .iter()
-        .any(|a| a.source == "muse" && a.state == "running" && &a.session == session);
-    drafting || awaiting || busy || tool_running || acting || recent(replied, SETTLE)
+    let tool_running = track.log.iter().any(|a| &a.session == session && tool_live(track, a));
+    drafting || awaiting || busy || tool_running || acting || (recent(replied, SETTLE) && !said_idle)
 }
 
 /// The messages in a history read that are news.
@@ -892,6 +926,7 @@ async fn refresh_approvals(app: &AppHandle, account: &Account, gateway: &Gateway
         return;
     }
     let Ok(waiting) = ops::approvals(gateway).await else { return };
+    let rules = super::rules::all();
     account.change(|t| t.approval_attempts.retain(|id, _| waiting.iter().any(|a| &a.id == id)));
     let mut manual = Vec::new();
     for approval in waiting {
@@ -903,9 +938,11 @@ async fn refresh_approvals(app: &AppHandle, account: &Account, gateway: &Gateway
             continue;
         }
         let mode = account.change(|t| approval_mode_for(t, &approval)).unwrap_or_default();
-        // "Approve all in chat" uses any allow the server offers, and a
-        // failed auto-decide is retried instead of leaving the card up.
-        if let Some(option) = approval.allow_option().filter(|_| attempt != Some(true) && mode == ApprovalMode::All) {
+        // "Approve all in chat", or an "always allow" rule for what it
+        // reaches, uses any allow the server offers; a failed auto-decide is
+        // retried instead of leaving the card up.
+        let ruled = super::rules::covers(&rules, &account.id, &approval);
+        if let Some(option) = approval.allow_option().filter(|_| attempt != Some(true) && (mode == ApprovalMode::All || ruled)) {
             let result = ops::decide(gateway, &approval, &option.kind, option.scope.as_deref()).await;
             account.change(|t| t.approval_attempts.insert(approval.id.clone(), result.is_ok()));
             match result {
@@ -939,13 +976,48 @@ fn approval_mode_for(track: &Track, approval: &Approval) -> ApprovalMode {
     // A question with no session anywhere is shown in the open chat, so the
     // open chat's preset decides — it is not "Ask" by default.
     let Some(session) = session else { return track.view.approval_mode };
-    if session.is_some() && session == &track.main_session_id {
-        track.approval_modes.get(&None)
-    } else {
-        track.approval_modes.get(session)
+    let main = session.is_some() && session == &track.main_session_id;
+    let session: &Option<String> = if main { &None } else { session };
+    if let Some(mode) = track.approval_modes.get(session) {
+        return *mode;
     }
-    .copied()
-    .unwrap_or_default()
+    let known = session.is_none()
+        || track.open.contains(session)
+        || track.chats.contains_key(session)
+        || track.titles.contains_key(session)
+        || session.as_ref().is_some_and(|s| track.temp.contains(s));
+    if known {
+        return ApprovalMode::Ask;
+    }
+    // A session this app has never seen is a thread Muse started itself (a
+    // subagent, a connector action such as GitHub) for one of its chats.
+    // Reading it as "Ask" made "Approve all in chat" ask anyway. It belongs to
+    // the chat that is working; with several working, the strictest preset
+    // wins, so one chat's "Approve all" never covers another's work.
+    let now = Instant::now();
+    let mut chats = track.open.clone();
+    if !chats.contains(&track.view.session) {
+        chats.push(track.view.session.clone());
+    }
+    let working: Vec<ApprovalMode> = chats
+        .iter()
+        .filter(|s| chat_working(track, s, now))
+        .map(|s| track.approval_modes.get(s).copied().unwrap_or_default())
+        .collect();
+    if working.is_empty() {
+        return track.view.approval_mode;
+    }
+    strictest(&working)
+}
+
+fn strictest(modes: &[ApprovalMode]) -> ApprovalMode {
+    if modes.contains(&ApprovalMode::Ask) {
+        ApprovalMode::Ask
+    } else if modes.contains(&ApprovalMode::Routine) {
+        ApprovalMode::Routine
+    } else {
+        ApprovalMode::All
+    }
 }
 
 /// Start whatever Muse newly asked the app to do, in every open chat: a
@@ -1062,8 +1134,16 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
             crate::debug::error(&format!("Muse app tool {}: {}", entry.name, progress::short(&outcome.text)));
         }
         entry.done_ms = Some(ops::now_ms());
+        if stopped(&account) {
+            // Stop already closed this step; a late result must not reopen it.
+            entry.state = "failed".into();
+            entry.output = "Stopped by you".into();
+            account.log(&app, entry);
+            break;
+        }
         entry.state = if outcome.ok { "done" } else { "failed" }.into();
-        entry.output = progress::short(&outcome.text);
+        // The other Muse's answer is shown as a card in the chat: keep it whole.
+        entry.output = progress::short_to(&outcome.text, if entry.name == "ask_muse" { 12_000 } else { 2000 });
         account.log(&app, entry);
         if let Some(data) = outcome.image {
             if images.len() < 2 {
@@ -1502,6 +1582,7 @@ async fn send_with(
         t.baseline = Some(baseline);
         t.sent = Some(Instant::now());
         t.replied = None;
+        t.stopped.remove(&apptools::key(session.as_deref()));
         t.view.working = true;
     });
     account.persist();
@@ -1563,6 +1644,7 @@ pub(crate) fn chat_approval_mode(
         if t.view.session != session {
             return false;
         }
+        t.memory.approvals.insert(apptools::key(session.as_deref()), mode);
         t.approval_modes.insert(session, mode);
         t.view.approval_mode = mode;
         t.approvals_read = None;
@@ -1571,6 +1653,7 @@ pub(crate) fn chat_approval_mode(
     if saved != Some(true) {
         return Err("The active chat changed. Choose a preset in the current chat.".into());
     }
+    account.persist();
     account.publish(&app);
     account.wake.notify_one();
     Ok(())
@@ -1640,21 +1723,29 @@ static ANSWERING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new
 const ASK_WAIT: Duration = Duration::from_secs(100);
 
 /// The Muse `to` names: an account id, its label or its Muse's name. With
-/// no name, the one other signed-in account, if there is exactly one.
+/// no name, the one other signed-in account, if there is exactly one. A name
+/// that matches nobody still reaches the only other Muse: Muse often names
+/// it by a name this app has not loaded yet (the other account asleep), and
+/// refusing that was the main reason "ask the other Muse" failed.
 fn other_muse(app: &AppHandle, from: &str, to: Option<&str>) -> std::result::Result<String, String> {
     let others: Vec<String> = account_ids(app).into_iter().filter(|id| id != from && signed_in(id)).collect();
     let name = |id: &str| status(app, id).3.unwrap_or_else(|| crate::account_label(app, id));
-    let wanted = to.map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty());
-    let found: Vec<&String> = others
-        .iter()
-        .filter(|id| match &wanted {
-            Some(w) => **id == *w || crate::account_label(app, id).to_lowercase() == *w || name(id).to_lowercase() == *w,
-            None => true,
+    let squash = |t: &str| t.trim().trim_start_matches('@').to_lowercase().replace([' ', '_', '-'], "");
+    let wanted = to.map(squash).filter(|t| !t.is_empty());
+    let matches = |id: &String, w: &str| {
+        [id.clone(), crate::account_label(app, id), name(id)].iter().any(|candidate| {
+            let c = squash(candidate);
+            !c.is_empty() && (c == w || c.starts_with(w) || w.starts_with(&c))
         })
-        .collect();
-    match found.as_slice() {
-        [one] => Ok((*one).clone()),
-        [] if others.is_empty() => Err("the user has no other signed-in Muse in this app".into()),
+    };
+    let found: Vec<&String> = match &wanted {
+        Some(w) => others.iter().filter(|id| matches(id, w)).collect(),
+        None => others.iter().collect(),
+    };
+    match (found.as_slice(), others.as_slice()) {
+        ([one], _) => Ok((*one).clone()),
+        (_, []) => Err("the user has no other signed-in Muse in this app".into()),
+        ([], [only]) => Ok(only.clone()),
         _ => Err(format!(
             "say which Muse with \"to\": {}",
             others.iter().map(|id| name(id)).collect::<Vec<_>>().join(", ")
@@ -1704,29 +1795,62 @@ pub(crate) async fn ask_muse(
         }
         answering.push(to.clone());
     }
+    // Stop in the asking Muse's chats ends the wait too (and frees the
+    // other Muse for the next question).
+    let asked_at = ops::now_ms();
+    let halted = || {
+        existing(app, from)
+            .and_then(|a| a.change(|t| t.stopped.values().any(|at| *at >= asked_at)))
+            .unwrap_or(false)
+    };
     let result = async {
-        let session = match sessions.get(from) {
-            Some(session) => session.clone(),
-            None => {
-                let session = ops::new_session(&gateway).await.map_err(text)?;
-                let _ = ops::rename_session(&gateway, &session, &format!("Asked by {from_name}")).await;
-                sessions.insert(from.to_string(), session.clone());
-                keep(&to, "asked.json", &sessions);
-                session
-            }
-        };
         let full = format!(
-            "[Question from {from_name}, the user's other Muse, through the Muse desktop app]\n{question}\n\n(Answer here. Your reply goes back to {from_name} as written: complete and to the point, plain text or markdown, no option buttons or widgets.)"
+            "[Question from {from_name}, the user's other Muse, through the Muse desktop app]\n{question}\n\n(Answer here. Your reply goes back to {from_name} as written: complete and to the point, plain text or markdown, no option buttons, widgets or muse-app tool blocks.)"
         );
         let items = ops::items(&gateway, &full, &[]).await.map_err(text)?;
-        let baseline = ops::send(&gateway, &saved(&to).node_id, Some(&session), items, None).await.map_err(text)?;
+        let node = saved(&to).node_id;
+        // The side chat is reused; if it was deleted on the other side, start
+        // a new one instead of failing every time from then on.
+        let mut session = sessions.get(from).cloned();
+        let mut sent = None;
+        for _ in 0..2 {
+            let current = match session.clone() {
+                Some(session) => session,
+                None => {
+                    let fresh = ops::new_session(&gateway).await.map_err(text)?;
+                    let _ = ops::rename_session(&gateway, &fresh, &format!("Asked by {from_name}")).await;
+                    sessions.insert(from.to_string(), fresh.clone());
+                    keep(&to, "asked.json", &sessions);
+                    fresh
+                }
+            };
+            match ops::send(&gateway, &node, Some(&current), items.clone(), None).await {
+                Ok(baseline) => {
+                    sent = Some((current, baseline));
+                    break;
+                }
+                Err(error) if session.is_some() => {
+                    crate::debug::error(&format!("ask_muse: side chat refused ({error}); starting a new one"));
+                    sessions.remove(from);
+                    session = None;
+                }
+                Err(error) => return Err(text(error)),
+            }
+        }
+        let (session, baseline) = sent.ok_or_else(|| format!("could not reach {to_name}"))?;
         let end = Instant::now() + ASK_WAIT;
         let mut settled: Option<(usize, Instant)> = None;
         while Instant::now() < end {
             tokio::time::sleep(Duration::from_secs(2)).await;
+            if halted() {
+                return Err("stopped by the user".into());
+            }
             let (messages, _) = ops::history(&gateway, Some(&session), 15).await.map_err(text)?;
             let replies: Vec<&Message> = messages.iter().filter(|m| chat::is_reply(m, baseline)).collect();
-            let writing = messages.iter().any(|m| m.role == "assistant" && m.seq > baseline && !m.done);
+            // A draft that stopped changing long ago is not still being written.
+            let writing = messages
+                .iter()
+                .any(|m| m.role == "assistant" && m.seq > baseline && !m.done && ops::now_ms() - m.at_ms < 90_000);
             if replies.is_empty() || writing {
                 settled = None;
                 continue;
@@ -1876,6 +2000,7 @@ pub(crate) async fn widget_state_backend(
         account.change(|t| {
             t.sent = Some(Instant::now());
             t.replied = None;
+            t.stopped.remove(&apptools::key(session.as_deref()));
             t.view.working = true;
         });
         account.publish(&app);
@@ -1899,8 +2024,17 @@ pub(crate) async fn chat_stop(app: AppHandle, webview: tauri::Webview) -> std::r
         }
         t.sent = None;
         t.replied = None;
-        t.statuses.remove(&apptools::key(session.as_deref()));
+        let key = apptools::key(session.as_deref());
+        t.statuses.remove(&key);
+        t.stopped.insert(key.clone(), ops::now_ms());
+        t.working_since.remove(&key);
         progress::settle(&mut t.log, &session, ops::now_ms());
+        // The app's own steps (ask_muse, a page action) end here too.
+        for entry in t.log.iter_mut().filter(|a| a.source == "app" && a.state == "running" && a.session == session) {
+            entry.state = "failed".into();
+            entry.done_ms = Some(ops::now_ms());
+            entry.output = "Stopped by you".into();
+        }
         t.log_dirty = true;
         t.view.working = false;
         t.acting = false;
@@ -2007,6 +2141,7 @@ pub(crate) async fn chat_delete(app: AppHandle, webview: tauri::Webview, session
         t.chats.remove(&Some(session.clone()));
         t.titles.remove(&Some(session.clone()));
         t.approval_modes.remove(&Some(session.clone()));
+        t.memory.approvals.remove(&session);
         t.memory.marks.remove(&session);
         t.memory.introduced.remove(&session);
         t.log.retain(|a| a.session.as_deref() != Some(session.as_str()));
@@ -2184,6 +2319,25 @@ pub(crate) async fn chat_decide(
     scope: Option<String>,
 ) -> std::result::Result<(), String> {
     decide(&app, &own(&webview)?, &approval, &kind, scope.as_deref(), None).await.map_err(text)
+}
+
+/// "Always allow" on an approval card: remember a rule for what it reaches
+/// (this Muse only), and allow this request now.
+#[tauri::command]
+pub(crate) async fn chat_always_allow(app: AppHandle, webview: tauri::Webview, approval: String) -> std::result::Result<String, String> {
+    let id = own(&webview)?;
+    let account = account(&app, &id).map_err(text)?;
+    let found = account
+        .view()
+        .approvals
+        .into_iter()
+        .find(|a| a.id == approval)
+        .ok_or("that request is no longer waiting")?;
+    let target = found.target.clone().ok_or("this request names nothing to always allow")?;
+    let option = found.allow_option().cloned().ok_or("this request offers no way to allow it")?;
+    super::rules::add(&id, &target)?;
+    decide(&app, &id, &approval, &option.kind, option.scope.as_deref(), None).await.map_err(text)?;
+    Ok(target)
 }
 
 async fn fetch(app: &AppHandle, id: &str, path: &str) -> std::result::Result<Vec<u8>, String> {
@@ -2457,6 +2611,77 @@ async fn using(app: &AppHandle, id: &str, vm: &str) -> Option<String> {
     None
 }
 
+// ---- Quick ask (quick.rs): one question from anywhere, to a Muse's open
+// chat, answered in the small window. ----
+
+/// The signed-in Muses, for the quick-ask picker: id, account name, Muse
+/// name and whether it is busy right now.
+pub(crate) fn quick_accounts(app: &AppHandle) -> Vec<Value> {
+    let mut ids = account_ids(app);
+    ids.sort_by_key(|id| crate::account_label(app, id).to_lowercase());
+    ids.into_iter()
+        .filter(|id| signed_in(id))
+        .map(|id| {
+            let (phase, _, activity, name) = status(app, &id);
+            json!({
+                "id": id,
+                "label": crate::account_label(app, &id),
+                "name": name,
+                "phase": phase.as_str(),
+                "activity": activity,
+            })
+        })
+        .collect()
+}
+
+/// Send `text` to the account's open chat, exactly as typed in it (same
+/// instructions, same approvals), and wait for the finished reply. Gives up
+/// waiting after a few minutes; the reply still lands in the chat.
+pub(crate) async fn quick_ask(app: &AppHandle, id: &str, text: &str) -> std::result::Result<Value, String> {
+    if !signed_in(id) {
+        return Err("that Muse is not signed in".into());
+    }
+    send_with(app, id, text, None, &[], &[]).await.map_err(self::text)?;
+    let account = account(app, id).map_err(self::text)?;
+    let (session, baseline) = account.change(|t| (t.view.session.clone(), t.baseline)).ok_or("the chat went away")?;
+    let baseline = baseline.unwrap_or(i64::MAX);
+    let end = Instant::now() + Duration::from_secs(300);
+    let mut quiet_since: Option<Instant> = None;
+    loop {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let (replies, working) = account
+            .change(|t| {
+                let messages: &[Message] = if t.view.session == session {
+                    &t.view.messages
+                } else {
+                    t.chats.get(&session).map(|c| c.messages.as_slice()).unwrap_or(&[])
+                };
+                let replies: Vec<String> = messages.iter().filter(|m| chat::is_reply(m, baseline)).map(|m| m.text.clone()).collect();
+                (replies, chat_working(t, &session, Instant::now()))
+            })
+            .unwrap_or_default();
+        // Finished: a reply, and Muse no longer working (a reply in parts
+        // gets a moment to land).
+        if !replies.is_empty() && !working {
+            let since = *quiet_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(1500) {
+                return Ok(json!({"answer": replies.join("\n\n"), "done": true, "session": session}));
+            }
+        } else {
+            quiet_since = None;
+        }
+        if Instant::now() > end {
+            return Ok(json!({"answer": replies.join("\n\n"), "done": false, "session": session}));
+        }
+    }
+}
+
+/// What the Muse is doing now, for the quick window while it waits.
+pub(crate) fn quick_status(app: &AppHandle, id: &str) -> Value {
+    let (phase, _, activity, name) = status(app, id);
+    json!({"phase": phase.as_str(), "activity": activity, "name": name})
+}
+
 /// The accounts the app currently has.
 fn account_ids(app: &AppHandle) -> Vec<String> {
     app.state::<crate::AppState>()
@@ -2607,6 +2832,47 @@ mod tests {
         switch(&mut track, Some("selected".into()));
         let modes: Vec<_> = chat::approvals(&reply, 0).iter().map(|a| approval_mode_for(&track, a)).collect();
         assert_eq!(modes, [ApprovalMode::All, ApprovalMode::Routine, ApprovalMode::Ask, ApprovalMode::All]);
+    }
+
+    #[test]
+    fn approve_all_covers_threads_its_chat_started() {
+        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
+        track.approval_modes.insert(None, ApprovalMode::All);
+        // The main chat is working; Muse's GitHub step runs in a thread the
+        // app has never seen, and the main chat's id is not known yet.
+        track.sent = Some(Instant::now());
+        let reply = json!({"pending_approvals": [
+            {"approval_id": "gh", "session_id": "thread-123",
+             "display": {"permission_question": {"text": "Allow {assistant} to perform this action on your GitHub account?"}},
+             "decision_options": [{"kind": "approve"}, {"kind": "deny"}]},
+        ]});
+        let waiting = chat::approvals(&reply, 0);
+        assert_eq!(approval_mode_for(&track, &waiting[0]), ApprovalMode::All);
+        assert_eq!(waiting[0].allow_option().unwrap().kind, "approve");
+        // Two chats working with different presets: the strictest wins.
+        switch(&mut track, Some("side".into()));
+        track.sent = Some(Instant::now());
+        assert_eq!(approval_mode_for(&track, &waiting[0]), ApprovalMode::Ask);
+    }
+
+    #[test]
+    fn stop_clears_status_at_once() {
+        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
+        let now = Instant::now();
+        track.view.messages = vec![message(1, "user", true), message(2, "assistant", false)];
+        track.statuses.insert(
+            apptools::key(None),
+            progress::Status { busy: true, text: "Working".into(), emoji: None, at_ms: ops::now_ms(), session: None },
+        );
+        assert!(is_working(&track, now));
+        track.statuses.remove(&apptools::key(None));
+        track.stopped.insert(apptools::key(None), ops::now_ms());
+        // The cut-off draft and a late busy status from the wind-down are not work.
+        track.statuses.insert(
+            apptools::key(None),
+            progress::Status { busy: true, text: "Working".into(), emoji: None, at_ms: ops::now_ms(), session: None },
+        );
+        assert!(!is_working(&track, now));
     }
 
     #[test]
