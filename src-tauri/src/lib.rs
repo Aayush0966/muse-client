@@ -45,6 +45,7 @@ mod widgets;
 mod library;
 mod notify;
 mod pages;
+mod quick;
 mod relay;
 mod run;
 mod shell;
@@ -762,7 +763,8 @@ pub(crate) fn notify_user(app: &tauri::AppHandle, title: &str, body: &str) -> Re
         .map_err(|e| e.to_string())
 }
 
-/// Ctrl+Shift+M (Cmd+Shift+M on macOS) shows or hides Muse from anywhere.
+/// Ctrl+Shift+M (Cmd+Shift+M on macOS) shows or hides Muse from anywhere;
+/// Ctrl+Shift+Space opens quick ask (quick.rs).
 #[cfg(desktop)]
 fn register_hotkey(app: &tauri::App) -> Result<(), String> {
     use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
@@ -771,17 +773,28 @@ fn register_hotkey(app: &tauri::App) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     let modifier = Modifiers::CONTROL;
     let toggle = Shortcut::new(Some(modifier | Modifiers::SHIFT), Code::KeyM);
+    let ask = Shortcut::new(Some(modifier | Modifiers::SHIFT), Code::Space);
     app.handle()
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, shortcut, event| {
-                    if shortcut == &toggle && event.state() == ShortcutState::Pressed {
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    if shortcut == &toggle {
                         tray::toggle_window(app);
+                    } else if shortcut == &ask {
+                        quick::toggle(app);
                     }
                 })
                 .build(),
         )
         .map_err(|e| e.to_string())?;
+    // Quick ask is a bonus: another program holding the keys must not cost
+    // the show/hide hotkey.
+    if let Err(e) = app.global_shortcut().register(ask) {
+        crate::debug::error(&format!("quick ask hotkey unavailable: {e}"));
+    }
     app.global_shortcut().register(toggle).map_err(|e| e.to_string())
 }
 
@@ -913,7 +926,10 @@ pub fn run() {
                         tabs::seen_on_screen(&handle);
                     }
                     // A sign-in window left open must not keep the app running.
-                    tauri::WindowEvent::Destroyed => gateway::signin::close(&handle, None),
+                    tauri::WindowEvent::Destroyed => {
+                        gateway::signin::close(&handle, None);
+                        quick::close(&handle);
+                    }
                     tauri::WindowEvent::CloseRequested { api, .. }
                         if agents::settings(&handle).keep_running =>
                     {
@@ -993,6 +1009,14 @@ pub fn run() {
             gateway::service::chat_switch,
             gateway::service::chat_close,
             gateway::service::chat_decide,
+            gateway::service::chat_always_allow,
+            gateway::rules::approval_rules,
+            gateway::rules::approval_rule_remove,
+            quick::quick_accounts,
+            quick::quick_ask,
+            quick::quick_status,
+            quick::quick_open,
+            quick::quick_hide,
             gateway::service::chat_approval_mode,
             gateway::service::chat_work_mode,
             widgets::widget_serve::widget_put,
@@ -1075,9 +1099,10 @@ mod tests {
         let lib = include_str!("lib.rs");
         let handler = lib.split("generate_handler![").nth(1).unwrap().split("])").next().unwrap();
         let caps = format!(
-            "{}{}",
+            "{}{}{}",
             include_str!("../capabilities/default.json"),
-            include_str!("../capabilities/light-chat.json")
+            include_str!("../capabilities/light-chat.json"),
+            include_str!("../capabilities/quick.json")
         );
         for line in handler.lines() {
             let name = line.trim().trim_end_matches(',').rsplit("::").next().unwrap_or("");

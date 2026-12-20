@@ -296,16 +296,24 @@ fn account(app: &AppHandle, id: &str) -> Result<Arc<Account>> {
     }
     let memory: Memory = kept(id, "app.json");
     let work_mode = apptools::work_mode(&memory, "main");
+    // Presets picked before the last restart still hold.
+    let approval_modes: HashMap<Option<String>, ApprovalMode> = memory
+        .approvals
+        .iter()
+        .map(|(key, mode)| ((key != "main").then(|| key.clone()), *mode))
+        .collect();
+    let approval_mode = approval_modes.get(&None).copied().unwrap_or_default();
     let created = Arc::new(Account {
         id: id.to_string(),
         gateway: Default::default(),
         deciding: Default::default(),
         track: Mutex::new(Track {
-            view: View { account: id.to_string(), connection: "connecting", work_mode, ..View::default() },
+            view: View { account: id.to_string(), connection: "connecting", work_mode, approval_mode, ..View::default() },
             open: vec![None],
             limit: PAGE_SIZE,
             log: saved_activity(id),
             memory,
+            approval_modes,
             ..Track::default()
         }),
         wake: Notify::new(),
@@ -448,6 +456,7 @@ impl Account {
                 memory.introduced.remove(s);
                 memory.modes.remove(s);
                 memory.footered.remove(s);
+                memory.approvals.remove(s);
             }
             (log, memory)
         }) {
@@ -917,6 +926,7 @@ async fn refresh_approvals(app: &AppHandle, account: &Account, gateway: &Gateway
         return;
     }
     let Ok(waiting) = ops::approvals(gateway).await else { return };
+    let rules = super::rules::all();
     account.change(|t| t.approval_attempts.retain(|id, _| waiting.iter().any(|a| &a.id == id)));
     let mut manual = Vec::new();
     for approval in waiting {
@@ -928,9 +938,11 @@ async fn refresh_approvals(app: &AppHandle, account: &Account, gateway: &Gateway
             continue;
         }
         let mode = account.change(|t| approval_mode_for(t, &approval)).unwrap_or_default();
-        // "Approve all in chat" uses any allow the server offers, and a
-        // failed auto-decide is retried instead of leaving the card up.
-        if let Some(option) = approval.allow_option().filter(|_| attempt != Some(true) && mode == ApprovalMode::All) {
+        // "Approve all in chat", or an "always allow" rule for what it
+        // reaches, uses any allow the server offers; a failed auto-decide is
+        // retried instead of leaving the card up.
+        let ruled = super::rules::covers(&rules, &account.id, &approval);
+        if let Some(option) = approval.allow_option().filter(|_| attempt != Some(true) && (mode == ApprovalMode::All || ruled)) {
             let result = ops::decide(gateway, &approval, &option.kind, option.scope.as_deref()).await;
             account.change(|t| t.approval_attempts.insert(approval.id.clone(), result.is_ok()));
             match result {
@@ -1130,7 +1142,8 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
             break;
         }
         entry.state = if outcome.ok { "done" } else { "failed" }.into();
-        entry.output = progress::short(&outcome.text);
+        // The other Muse's answer is shown as a card in the chat: keep it whole.
+        entry.output = progress::short_to(&outcome.text, if entry.name == "ask_muse" { 12_000 } else { 2000 });
         account.log(&app, entry);
         if let Some(data) = outcome.image {
             if images.len() < 2 {
@@ -1631,6 +1644,7 @@ pub(crate) fn chat_approval_mode(
         if t.view.session != session {
             return false;
         }
+        t.memory.approvals.insert(apptools::key(session.as_deref()), mode);
         t.approval_modes.insert(session, mode);
         t.view.approval_mode = mode;
         t.approvals_read = None;
@@ -1639,6 +1653,7 @@ pub(crate) fn chat_approval_mode(
     if saved != Some(true) {
         return Err("The active chat changed. Choose a preset in the current chat.".into());
     }
+    account.persist();
     account.publish(&app);
     account.wake.notify_one();
     Ok(())
@@ -2126,6 +2141,7 @@ pub(crate) async fn chat_delete(app: AppHandle, webview: tauri::Webview, session
         t.chats.remove(&Some(session.clone()));
         t.titles.remove(&Some(session.clone()));
         t.approval_modes.remove(&Some(session.clone()));
+        t.memory.approvals.remove(&session);
         t.memory.marks.remove(&session);
         t.memory.introduced.remove(&session);
         t.log.retain(|a| a.session.as_deref() != Some(session.as_str()));
@@ -2303,6 +2319,25 @@ pub(crate) async fn chat_decide(
     scope: Option<String>,
 ) -> std::result::Result<(), String> {
     decide(&app, &own(&webview)?, &approval, &kind, scope.as_deref(), None).await.map_err(text)
+}
+
+/// "Always allow" on an approval card: remember a rule for what it reaches
+/// (this Muse only), and allow this request now.
+#[tauri::command]
+pub(crate) async fn chat_always_allow(app: AppHandle, webview: tauri::Webview, approval: String) -> std::result::Result<String, String> {
+    let id = own(&webview)?;
+    let account = account(&app, &id).map_err(text)?;
+    let found = account
+        .view()
+        .approvals
+        .into_iter()
+        .find(|a| a.id == approval)
+        .ok_or("that request is no longer waiting")?;
+    let target = found.target.clone().ok_or("this request names nothing to always allow")?;
+    let option = found.allow_option().cloned().ok_or("this request offers no way to allow it")?;
+    super::rules::add(&id, &target)?;
+    decide(&app, &id, &approval, &option.kind, option.scope.as_deref(), None).await.map_err(text)?;
+    Ok(target)
 }
 
 async fn fetch(app: &AppHandle, id: &str, path: &str) -> std::result::Result<Vec<u8>, String> {
@@ -2574,6 +2609,77 @@ async fn using(app: &AppHandle, id: &str, vm: &str) -> Option<String> {
         }
     }
     None
+}
+
+// ---- Quick ask (quick.rs): one question from anywhere, to a Muse's open
+// chat, answered in the small window. ----
+
+/// The signed-in Muses, for the quick-ask picker: id, account name, Muse
+/// name and whether it is busy right now.
+pub(crate) fn quick_accounts(app: &AppHandle) -> Vec<Value> {
+    let mut ids = account_ids(app);
+    ids.sort_by_key(|id| crate::account_label(app, id).to_lowercase());
+    ids.into_iter()
+        .filter(|id| signed_in(id))
+        .map(|id| {
+            let (phase, _, activity, name) = status(app, &id);
+            json!({
+                "id": id,
+                "label": crate::account_label(app, &id),
+                "name": name,
+                "phase": phase.as_str(),
+                "activity": activity,
+            })
+        })
+        .collect()
+}
+
+/// Send `text` to the account's open chat, exactly as typed in it (same
+/// instructions, same approvals), and wait for the finished reply. Gives up
+/// waiting after a few minutes; the reply still lands in the chat.
+pub(crate) async fn quick_ask(app: &AppHandle, id: &str, text: &str) -> std::result::Result<Value, String> {
+    if !signed_in(id) {
+        return Err("that Muse is not signed in".into());
+    }
+    send_with(app, id, text, None, &[], &[]).await.map_err(self::text)?;
+    let account = account(app, id).map_err(self::text)?;
+    let (session, baseline) = account.change(|t| (t.view.session.clone(), t.baseline)).ok_or("the chat went away")?;
+    let baseline = baseline.unwrap_or(i64::MAX);
+    let end = Instant::now() + Duration::from_secs(300);
+    let mut quiet_since: Option<Instant> = None;
+    loop {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let (replies, working) = account
+            .change(|t| {
+                let messages: &[Message] = if t.view.session == session {
+                    &t.view.messages
+                } else {
+                    t.chats.get(&session).map(|c| c.messages.as_slice()).unwrap_or(&[])
+                };
+                let replies: Vec<String> = messages.iter().filter(|m| chat::is_reply(m, baseline)).map(|m| m.text.clone()).collect();
+                (replies, chat_working(t, &session, Instant::now()))
+            })
+            .unwrap_or_default();
+        // Finished: a reply, and Muse no longer working (a reply in parts
+        // gets a moment to land).
+        if !replies.is_empty() && !working {
+            let since = *quiet_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(1500) {
+                return Ok(json!({"answer": replies.join("\n\n"), "done": true, "session": session}));
+            }
+        } else {
+            quiet_since = None;
+        }
+        if Instant::now() > end {
+            return Ok(json!({"answer": replies.join("\n\n"), "done": false, "session": session}));
+        }
+    }
+}
+
+/// What the Muse is doing now, for the quick window while it waits.
+pub(crate) fn quick_status(app: &AppHandle, id: &str) -> Value {
+    let (phase, _, activity, name) = status(app, id);
+    json!({"phase": phase.as_str(), "activity": activity, "name": name})
 }
 
 /// The accounts the app currently has.

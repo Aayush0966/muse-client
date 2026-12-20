@@ -126,8 +126,13 @@ pub enum Effect {
 }
 
 pub fn short(text: &str) -> String {
+    short_to(text, MOST_TEXT)
+}
+
+/// `short` with its own limit: an answer from the other Muse is read in full.
+pub fn short_to(text: &str, most: usize) -> String {
     let text = text.trim();
-    match text.char_indices().nth(MOST_TEXT) {
+    match text.char_indices().nth(most) {
         Some((at, _)) => format!("{}…", &text[..at]),
         None => text.to_string(),
     }

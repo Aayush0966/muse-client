@@ -38,6 +38,7 @@
     "allow-widget-state-load",
     "allow-widget-state-save",
     "allow-code-run",
-    "allow-widget-state-backend"
+    "allow-widget-state-backend",
+    "allow-chat-always-allow"
   ]
 }

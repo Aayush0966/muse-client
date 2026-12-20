@@ -140,6 +140,7 @@ iframe { display: block; width: 100%; height: 340px; border: 0; border-radius: v
 .chip.picked, .chip.picked:disabled { opacity: 1; background: color-mix(in srgb, var(--hue) 20%, var(--panel)); box-shadow: inset 0 0 0 1px var(--hue); }
 .chip.allow { background: var(--text); box-shadow: none; color: var(--ink-on-hue); }
 .chip.allow:hover:not(:disabled) { background: #fff; box-shadow: none; }
+.chip.quiet-chip { background: transparent; box-shadow: inset 0 0 0 1px var(--line); color: var(--soft); font-weight: 500; }
 
 
 .dock { position: relative; flex: none; padding: 0 22px 16px; }
@@ -476,3 +477,18 @@ body.activity-open #activity { display: flex; }
 .preview iframe { display: block; width: 200%; height: 200%; border: 0; transform: scale(0.5); transform-origin: 0 0; background: var(--canvas); color-scheme: inherit; scrollbar-width: none; }
 .preview-more { position: absolute; z-index: 1; right: 8px; bottom: 6px; padding: 1px 7px; border-radius: var(--r-s); background: var(--raised); color: var(--faint); font-size: 11px; }
 figure.openable:hover .preview { box-shadow: inset 0 0 0 1px var(--edge); }
+
+/* A question to the other Muse and its answer (askcard.ts). */
+.ask-card { align-items: stretch; gap: 8px; max-width: 68ch; margin-top: 16px; padding: 12px 14px; border-radius: var(--r-l); background: color-mix(in srgb, var(--hue) 6%, var(--panel)); box-shadow: inset 0 0 0 1px var(--line); }
+.ask-head { display: flex; align-items: center; gap: 9px; font-size: 12.5px; color: var(--soft); }
+.ask-head b { font-weight: 600; color: var(--text); }
+.ask-icon { flex: none; width: 18px; height: 18px; border-radius: 6px; background: color-mix(in srgb, var(--hue) 22%, var(--raised)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 40%, transparent); }
+.ask-icon::before { content: "⇄"; display: grid; place-items: center; height: 100%; color: var(--hue); font-size: 11px; line-height: 1; }
+.ask-card.running .ask-icon { animation: pulse 1.4s ease-in-out infinite; }
+.ask-time { margin-left: auto; color: var(--faint); font-size: 11.5px; }
+.ask-q { padding-left: 10px; border-left: 2px solid color-mix(in srgb, var(--hue) 45%, var(--line)); color: var(--soft); font-size: 13.5px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.ask-a { font-size: 14px; user-select: text; }
+.ask-a.folded { max-height: 12em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 70%, transparent); mask-image: linear-gradient(#000 70%, transparent); }
+.ask-more { align-self: flex-start; padding: 2px 8px; border-radius: var(--r-s); color: var(--faint); font-size: 12px; }
+.ask-more:hover { background: var(--raised); color: var(--text); }
+.ask-error { color: var(--wait); font-size: 12.5px; overflow-wrap: anywhere; }

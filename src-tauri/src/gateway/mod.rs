@@ -11,6 +11,7 @@ pub mod ops;
 pub(crate) mod progress;
 pub mod proto;
 pub mod routes;
+pub(crate) mod rules;
 pub mod service;
 pub(crate) mod signin;
 mod usage;
