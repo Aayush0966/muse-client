@@ -523,7 +523,7 @@ impl Account {
 }
 
 /// How long one reminder to use the app browser holds, per chat.
-const NUDGE_EVERY_MS: i64 = 5 * 60 * 1000;
+const NUDGE_EVERY_MS: i64 = 60 * 1000;
 
 /// Muse started its own browser in a Work chat. The rules live in its memory
 /// and skill file (no tokens per message); this is the enforcement: one short
@@ -962,7 +962,11 @@ async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
         account.persist();
     }
     announce(app, account, &fresh);
-    if fresh.iter().any(|m| m.role == "assistant" && m.card.as_ref().is_some_and(|c| c.kind == "browser_task")) {
+    // Muse went to its own browser, or said it cannot reach the app: both
+    // mean it lost the Work rule. One short correction, with the how.
+    if fresh.iter().any(|m| {
+        m.role == "assistant" && (m.card.as_ref().is_some_and(|c| c.kind == "browser_task") || apptools::says_no_control(&m.text))
+    }) {
         nudge_browser(app, account, session.clone());
     }
     if fresh.iter().any(|m| m.role == "user" && m.tool_result.is_none()) {
