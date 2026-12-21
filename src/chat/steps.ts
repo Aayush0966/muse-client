@@ -24,7 +24,8 @@ export const span = (ms: number) => {
   const seconds = ms / 1000;
   if (seconds < 1) return `${Math.max(1, Math.round(ms))}ms`;
   if (seconds < 90) return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)}s`;
-  return `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
+  const whole = Math.round(seconds);
+  return `${Math.floor(whole / 60)}m ${whole % 60}s`;
 };
 
 const took = (step: Step) => (step.done_ms === null ? "" : span(step.done_ms - step.at_ms));

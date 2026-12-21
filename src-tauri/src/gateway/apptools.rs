@@ -192,18 +192,36 @@ pub fn work_footer() -> String {
     )
 }
 
-/// Every other Work message: a few tokens that point at the saved rules,
-/// instead of repeating them (which cost ~300 chars a turn).
+/// Every other Work message: one line, about 35 tokens. A bare "W" was
+/// not enough: Muse kept the rule but forgot HOW to reach the app (it is a
+/// ```muse-app block in its own reply) and told the user it had "no client
+/// control". The mechanism is the one thing that must be in every turn.
 pub fn work_marker() -> String {
-    format!("{}W{}", chat::MODE_OPEN, chat::MODE_CLOSE)
+    format!(
+        "{}W: websites only in app tabs. Put ```muse-app {{\"tool\":\"open\",\"url\":\"...\"}}``` in your reply; the app runs it. close_tab when done. Never your own browser.{}",
+        chat::MODE_OPEN,
+        chat::MODE_CLOSE
+    )
 }
 
 /// Sent only when Muse used its own browser in a Work chat.
 pub fn browser_nudge() -> String {
     format!(
-        "{}\nWork mode rule: you just used your own browser. Do website work in the user's app instead: {{\"tool\": \"open\", \"url\": \"...\"}} opens a new app tab; work there and close_tab when done. Carry on with the task that way.",
+        "{}\nWork mode rule: website work happens in the user's Muse app, not your own browser, and you DO control the app. Write this block in your reply and the app opens a new tab and sends you the result:\n\n```muse-app\n{{\"tool\": \"open\", \"url\": \"https://...\"}}\n```\n\nThen read and act in that tab with the browser tools (read_page, click, type...; full list in .agents/skills/{SKILL}/SKILL.md) and close_tab when done. A login you cannot finish: {{\"tool\": \"attention\"}} and wait. Carry on with the task now, that way.",
         chat::RESULT_MARK
     )
+}
+
+/// Muse telling the user it cannot use the app ("no client control", "can't
+/// open an app tab"). It can; it forgot how.
+pub fn says_no_control(text: &str) -> bool {
+    let text = text.to_lowercase().replace('’', "'");
+    let cannot = ["can't", "cannot", "can not", "unable to", "no way to", "don't have", "no access to"];
+    let app = ["app tab", "muse app", "client control", "the app", "app browser", "your app", "desktop app"];
+    text.contains("no client control")
+        || text.split(['.', '\n', '!', '?']).any(|sentence| {
+            cannot.iter().any(|c| sentence.contains(c)) && app.iter().any(|a| sentence.contains(a))
+        })
 }
 
 /// The short note attached to every Chat message. Chat is for discussion
@@ -226,7 +244,7 @@ pub fn chat_footer() -> String {
 /// so the pointer always names the file Muse will find.
 pub fn introduction(hash: &str, tools: usize, skills: usize) -> String {
     format!(
-        "{open}\nWork start. Environment: .agents/skills/{SKILL}/SKILL.md (hash {hash}, {tools} tools, {skills} skills). Fetch only what you need from it; do not expect it in chat. Core: app browser only for websites, attention when stuck, ask_muse for the other Muse.\n{close}",
+        "{open}\nWork start. Environment: .agents/skills/{SKILL}/SKILL.md (hash {hash}, {tools} tools, {skills} skills). Read it before your first website or tool step. You control this app with ```muse-app blocks in your reply; websites only in app tabs (open, close_tab when done), never your own browser.\n{close}",
         open = chat::CONTEXT_OPEN,
         close = chat::CONTEXT_CLOSE,
     )
@@ -407,6 +425,26 @@ pub fn answer(results: &[(String, bool, String)]) -> String {
         out.push_str(&format!("\n\n{}. {name}: {}\n{text}", i + 1, if *ok { "done" } else { "failed" }));
     }
     clip(&out, MOST_RESULTS)
+}
+
+#[cfg(test)]
+mod no_control_tests {
+    use super::*;
+
+    #[test]
+    fn notices_muse_saying_it_cannot_use_the_app() {
+        assert!(says_no_control("Can't open app tab from here boss, no client control."));
+        assert!(says_no_control("I don't have access to the Muse app browser."));
+        assert!(!says_no_control("Opened boss. Reading the page now."));
+        assert!(!says_no_control("I can't find the Week 6 brief on MST."));
+    }
+
+    #[test]
+    fn every_work_message_says_how_to_reach_the_app() {
+        let marker = work_marker();
+        assert!(marker.contains("```muse-app") && marker.contains("\"open\""));
+        assert!(marker.len() < 260);
+    }
 }
 
 #[cfg(test)]

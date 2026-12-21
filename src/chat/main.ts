@@ -793,7 +793,8 @@ function drawLog(messages: Message[], steps: Step[], more: boolean) {
 function resultView(result: string): HTMLElement {
   const node = el("article", "assistant result");
   const details = el("details");
-  details.append(el("summary", "", "The app sent a tool result to Muse"), el("pre", "", result));
+  const label = result.includes("Work mode rule:") ? "The app reminded Muse to use an app tab" : "The app sent a tool result to Muse";
+  details.append(el("summary", "", label), el("pre", "", result));
   node.append(details);
   return node;
 }
