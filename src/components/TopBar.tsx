@@ -9,6 +9,7 @@ import { Icon } from "./icons";
 const NAV: { view: View; label: string }[] = [
   { view: "now", label: "Now" },
   { view: "chat", label: "Chat" },
+  { view: "meetings", label: "Meetings" },
   { view: "skills", label: "Skills" },
   { view: "usage", label: "Usage" },
 ];
@@ -66,6 +67,7 @@ export function TopBar({
   tabs,
   approvals,
   waiting,
+  meeting,
   view,
   onShow,
   onNewTab,
@@ -78,6 +80,8 @@ export function TopBar({
   approvals: Approval[];
   /** Things that need you and are not on screen: the Now screen has them. */
   waiting: number;
+  /** A Muse is in a call now. */
+  meeting: boolean;
   view: View;
   onShow: (tabId: string, accountId: string) => void;
   onNewTab: (accountId: string) => void;
@@ -99,6 +103,7 @@ export function TopBar({
             <Icon name={n.view} size={17} />
             <span>{n.label}</span>
             {n.view === "now" && waiting > 0 && view !== "now" && <span className="badge">{waiting}</span>}
+            {n.view === "meetings" && meeting && <span className="live-dot" aria-label="In a call" />}
           </button>
         ))}
       </nav>

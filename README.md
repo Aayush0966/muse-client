@@ -26,6 +26,15 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 - The Activity panel lists each step while Muse works.
 - Quick ask puts a question to either Muse from any program.
 
+**In your meetings** (Linux)
+
+![Iris in a Google Meet call, with what was said beside it](docs/images/meeting.webp)
+
+- Paste a Google Meet link and a Muse joins as a visible guest, for example "Iris (AI)". Someone in the call lets it in.
+- It hears the call and answers aloud when someone says its name. You can also make it speak only when you say so, or let it help by itself.
+- Ask it something privately during the call, and get a summary afterwards.
+- Your own microphone and speakers are not used.
+
 **Muse at work in your app**
 - Muse can open websites in its own tabs, read them and click in them. You can take over a tab, or pause Muse everywhere.
 - Choose which skills each Muse has.
@@ -65,6 +74,8 @@ This installs `muse-client` to `/usr/local/bin`, with its desktop entry and icon
 
 There are also `.deb` and `.AppImage` files on the [releases page](https://github.com/Aayush0966/muse-client/releases/latest). Running code blocks for Python, shell and similar languages needs `bwrap` (bubblewrap).
 
+Meetings need Google Chrome or Chromium and the package `pulseaudio-utils`, which also works with PipeWire. Install `espeak-ng` too: it speaks when Muse's own voice is not available.
+
 ### Windows
 
 Download the `.exe` or `.msi` installer from the [releases page](https://github.com/Aayush0966/muse-client/releases/latest).
@@ -97,6 +108,7 @@ On Wayland, the two that work from anywhere depend on your desktop allowing them
 
 - Your sign-ins and settings stay on your computer. Signing out deletes the account's login.
 - What you send, and what Muse reads with its tools, goes to Muse. Dictation goes to Meta's speech service, as it does on the website.
+- In a meeting, what everyone says goes to the same speech service and then to your Muse. Tell the others before it joins: some places require everyone to agree.
 - The optional [relay](docs/relay-deploy.md) lets Muse reach the app through a server you run yourself. It is off until you set it up.
 
 [LIGHT-CHAT.md](LIGHT-CHAT.md) lists what is stored and where.

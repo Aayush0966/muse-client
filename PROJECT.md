@@ -63,7 +63,7 @@ Very, very minimal and very simple. It should not take much RAM or resources. A 
 - One chat webview per Muse account, showing the app's own chat page (LIGHT-CHAT.md). Each account has its own profile for sign-in and page tabs.
 - A bar at the top for the account switcher and navigation.
 - Rust backend: window + webview management, local commands (shell, filesystem).
-- Frontend: the shell UI (top bar, Now screen, skills, usage, settings) + the chat page. muse.ai is only loaded to sign in.
+- Frontend: the shell UI (top bar, Now screen, meetings, skills, usage, settings) + the chat page. muse.ai is only loaded to sign in.
 - Optional local MCP server for computer-control tools.
 - No bundled Chromium. No Electron.
 

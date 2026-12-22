@@ -19,7 +19,8 @@ import {
   STORAGE_FINISHED,
   TOOLBAR_HEIGHT_PX,
 } from "./storage";
-import type { Account, Approvals, TabStatus, View } from "./types";
+import type { Account, Approvals, Meeting, TabStatus, View } from "./types";
+import { inMeeting, MeetingView } from "./views/MeetingView";
 import { NowView } from "./views/NowView";
 import { SettingsView } from "./views/SettingsView";
 import { initTheme } from "./theme";
@@ -166,6 +167,12 @@ export default function App() {
 
   const pending = approvals?.pending ?? [];
 
+  // Read once; after that each change brings the whole meeting with it.
+  const [meet] = useCommand<{ meeting: Meeting | null }>("meet_state");
+  const [changedMeeting, setMeeting] = useState<Meeting | null>();
+  useTauriEvent<Meeting | null>("meet://changed", setMeeting);
+  const meeting = changedMeeting === undefined ? (meet?.meeting ?? null) : changedMeeting;
+
   const avatars = useAvatars(tabs);
   const chatOf = (id: string) => tabs.find((t) => t.kind === "chat" && t.account_id === id);
   const shown = tabs.find((t) => t.account_id === activeId && t.shown);
@@ -273,7 +280,7 @@ export default function App() {
       icon: <Icon name={paused ? "play" : "pause"} />,
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
-    ...(["now", "skills", "usage", "settings", "debug"] as View[]).map((v) => ({
+    ...(["now", "meetings", "skills", "usage", "settings", "debug"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
@@ -292,6 +299,7 @@ export default function App() {
         tabs={tabs}
         approvals={pending}
         waiting={waiting}
+        meeting={inMeeting(meeting)}
         view={view}
         onShow={show}
         onNewTab={newTab}
@@ -301,6 +309,7 @@ export default function App() {
 
       <main className="content">
         {view === "now" && <NowView accounts={accounts} tabs={tabs} approvals={pending} finished={finished} onShow={show} />}
+        {view === "meetings" && <MeetingView accounts={accounts} tabs={tabs} meeting={meeting} />}
         {view === "skills" && <SkillsView accounts={accounts} activeId={activeId} museNameOf={museNameOf} />}
         {view === "usage" && <UsageView accounts={accounts} museNameOf={museNameOf} />}
         {view === "debug" && <DebugView />}

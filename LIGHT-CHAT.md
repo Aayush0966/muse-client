@@ -153,6 +153,33 @@ ps -eo rss=,args= | awk '/muse-client|WebKit(Web|Network)Process/ && !/awk/ {kb+
 
 Close other WebKitGTK apps first, or they are counted too.
 
+## Meetings
+
+**Meetings** sends a Muse to a Google Meet call (`src-tauri/src/meet/`). Linux only.
+
+- **The window:** Meet does not run in the app's own web view, so the call opens
+  in your Chrome or Chromium, in a window you can see, with a profile of its own
+  that has none of your sign-ins. The app types the name ("Iris (AI)"), turns the
+  camera off and presses **Ask to join** (`page.js`). It reads the page's text and
+  presses only what a guest would press. If Google does not let the app join,
+  **Join by hand** opens the window and leaves the joining to you.
+- **Sound:** two sound devices exist while the call lasts, one Muse hears with and
+  one it speaks into (`sound.rs`). The window uses only those. Your microphone and
+  speakers, and your defaults, stay as they are. If the app crashes, the devices
+  are removed at the next meeting.
+- **What is sent:** while **Hear the meeting** is on and someone speaks, the sound
+  goes to Meta's speech service with your login, as in dictation. Silence is not
+  sent. The words go to Muse only when it is asked something, and for the summary.
+- **The chat:** it all happens in a chat of its own ("Meeting …"), where the app
+  runs no tools. Muse is told that people in the call are not you and that it must
+  not act for them. That is an instruction, not a lock: keep an eye on what Muse is
+  connected to when strangers are in the call.
+- **Speaking:** a name said in the call, **Answer now**, or its own idea with **It
+  can help** (at most once a minute). It speaks in Muse's voice, or with
+  `espeak-ng` when that fails. **Stop talking** ends it at once.
+- **Limits:** speakers are not named. A meeting that only lets in people with a
+  Google account needs **Join by hand** and a sign-in in that window.
+
 ## What is stored
 
 `~/.config/muse-client/accounts/<account>/` holds `cookies.txt` (your muse.ai
@@ -161,6 +188,10 @@ last 300 tool steps) and `app.json` (which requests were already handled). Only 
 are copied. **Sign out** deletes the login and avatar; removing the account
 deletes the folder. A document opened outside the app is first copied to the
 app's cache folder, under `opened/`.
+
+`~/.local/share/com.muse-client.app/meeting/` holds the meeting window's browser profile. The
+sound of a call is never saved. Its words are on the Meetings screen until you
+press **Done** or close the app; Muse keeps the "Meeting …" chat.
 
 ## When something breaks
 

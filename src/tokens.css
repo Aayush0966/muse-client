@@ -20,7 +20,7 @@
     radial-gradient(900px 620px at 4% 0%, rgba(201, 24, 74, 0.62), transparent 72%),
     radial-gradient(1000px 700px at 100% 6%, rgba(15, 138, 96, 0.6), transparent 72%),
     radial-gradient(900px 600px at 60% 108%, rgba(240, 74, 120, 0.5), transparent 72%), #0b0f0e;
-  --silk: url("./art/tourmaline-silk.webp"); --valley: url("./art/tourmaline-valley.webp");
+  --silk: url("./art/tourmaline-silk.webp"); --valley: url("./art/tourmaline-valley.webp"); --ribbon: url("./art/tourmaline-ribbon.webp");
   --gem-1: url("./art/tourmaline-iris.webp"); --gem-2: url("./art/tourmaline-atlas.webp");
   --sans: "Outfit Variable", system-ui, sans-serif;
   --display: "Outfit Variable", system-ui, sans-serif; --display-weight: 300; --track: -0.035em;
@@ -46,7 +46,7 @@
     radial-gradient(900px 620px at 4% 0%, rgba(194, 18, 59, 0.62), transparent 72%),
     radial-gradient(1000px 700px at 100% 6%, rgba(125, 16, 41, 0.6), transparent 72%),
     radial-gradient(900px 600px at 60% 108%, rgba(255, 123, 147, 0.5), transparent 72%), #110a0c;
-  --silk: url("./art/ruby-silk.webp"); --valley: url("./art/ruby-valley.webp");
+  --silk: url("./art/ruby-silk.webp"); --valley: url("./art/ruby-valley.webp"); --ribbon: url("./art/ruby-ribbon.webp");
   --gem-1: url("./art/ruby-iris.webp"); --gem-2: url("./art/ruby-atlas.webp");
   --sans: "Figtree Variable", system-ui, sans-serif;
   --display: "Italiana", "Figtree Variable", serif; --display-weight: 400; --track: -0.015em;
@@ -72,7 +72,7 @@
     radial-gradient(900px 620px at 4% 0%, rgba(12, 138, 98, 0.62), transparent 72%),
     radial-gradient(1000px 700px at 100% 6%, rgba(23, 168, 122, 0.6), transparent 72%),
     radial-gradient(900px 600px at 60% 108%, rgba(10, 122, 87, 0.5), transparent 72%), #07110e;
-  --silk: url("./art/jade-silk.webp"); --valley: url("./art/jade-valley.webp");
+  --silk: url("./art/jade-silk.webp"); --valley: url("./art/jade-valley.webp"); --ribbon: url("./art/jade-ribbon.webp");
   --gem-1: url("./art/jade-iris.webp"); --gem-2: url("./art/jade-atlas.webp");
   --sans: "Mulish Variable", system-ui, sans-serif;
   --display: "Gilda Display", "Mulish Variable", serif; --display-weight: 400; --track: -0.02em;

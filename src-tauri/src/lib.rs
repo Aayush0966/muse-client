@@ -43,6 +43,7 @@ mod debug;
 mod gateway;
 mod widgets;
 mod library;
+mod meet;
 mod muse_tabs;
 mod notify;
 mod pages;
@@ -917,6 +918,7 @@ pub fn run() {
         .manage(update::Updater::default())
         .manage(gateway::service::Light::default())
         .manage(gateway::service::Mic::default())
+        .manage(meet::Meetings::default())
         // Widgets load from widget://, not srcdoc: a srcdoc document
         // inherits the window's policy (no inline scripts) and stays
         // blank. Served documents carry their own policy instead.
@@ -990,6 +992,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             debug::debug_report,
             debug::debug_export_logs,
+            meet::meet_state,
+            meet::meet_join,
+            meet::meet_set,
+            meet::meet_say,
+            meet::meet_answer,
+            meet::meet_hush,
+            meet::meet_leave,
+            meet::meet_clear,
             tabs::get_tabs_status,
             tabs::take_over_tab,
             tabs::release_tab,
@@ -1096,7 +1106,10 @@ pub fn run() {
             // Last resort if exit bypassed the handler: the tab list
             // still saves (last_url/pending make it safe even with
             // the webviews already gone).
-            tauri::RunEvent::Exit => pages::save(app),
+            tauri::RunEvent::Exit => {
+                pages::save(app);
+                meet::shut(app);
+            }
             _ => {}
         });
 }

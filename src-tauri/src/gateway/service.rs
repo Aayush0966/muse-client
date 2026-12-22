@@ -1921,6 +1921,57 @@ pub(crate) async fn ask_muse(
     result
 }
 
+/// A chat beside the user's own, for one purpose. The app runs no tools for
+/// it: only chats the user opened are watched for requests.
+pub(crate) async fn side_chat(app: &AppHandle, id: &str, title: &str) -> std::result::Result<String, String> {
+    let gateway = connected(app, id).await.map_err(text)?;
+    let session = ops::new_session(&gateway).await.map_err(text)?;
+    let _ = ops::rename_session(&gateway, &session, title).await;
+    Ok(session)
+}
+
+/// Send `question` to a side chat and wait for the whole reply.
+pub(crate) async fn side_ask(app: &AppHandle, id: &str, session: &str, question: &str, wait: Duration) -> std::result::Result<String, String> {
+    let gateway = connected(app, id).await.map_err(text)?;
+    let items = ops::items(&gateway, question, &[]).await.map_err(text)?;
+    let baseline = ops::send(&gateway, &saved(id).node_id, Some(session), items, None).await.map_err(text)?;
+    let end = Instant::now() + wait;
+    let mut count = 0;
+    while Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let (messages, _) = ops::history(&gateway, Some(session), 15).await.map_err(text)?;
+        let replies: Vec<&str> = messages.iter().filter(|m| chat::is_reply(m, baseline)).map(|m| m.text.as_str()).collect();
+        let writing = messages.iter().any(|m| m.role == "assistant" && m.seq > baseline && !m.done);
+        // Complete once two looks in a row see the same finished replies.
+        if !writing && !replies.is_empty() && replies.len() == count {
+            return Ok(replies.join("\n\n"));
+        }
+        count = if writing { 0 } else { replies.len() };
+    }
+    Err(format!("no reply within {} seconds", wait.as_secs()))
+}
+
+/// Write speech down with Meta's speech service, as dictation does.
+pub(crate) async fn write_down(
+    id: &str,
+    audio: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    heard: impl FnMut(&str),
+) -> std::result::Result<String, String> {
+    let cookies = login::header(&login::load(&cookie_file(id)).map_err(text)?);
+    super::dictation::transcribe(&cookies, audio, heard).await.map_err(text)
+}
+
+/// `words` in the Muse's own voice, as a sound file.
+pub(crate) async fn speech(app: &AppHandle, id: &str, words: &str) -> std::result::Result<Vec<u8>, String> {
+    let gateway = connected(app, id).await.map_err(text)?;
+    let sound = gateway.bytes(routes::find("voice.speak").map_err(text)?, &json!({"text": words}), None).await.map_err(text)?;
+    // A refusal comes back as JSON, not sound.
+    if sound.first() == Some(&b'{') {
+        return Err(String::from_utf8_lossy(&sound[..sound.len().min(300)]).into_owned());
+    }
+    Ok(sound)
+}
+
 pub(crate) async fn connected(app: &AppHandle, id: &str) -> Result<Gateway> {
     account(app, id)?.gateway(app).await
 }

@@ -91,7 +91,7 @@ export type RelayView = {
   status: { state: "off" | "connecting" | "connected" | "disconnected"; since: number; error: string | null; calls: number };
 };
 /** `chat` is the open Muse's chat or page tab; the rest are drawn here. */
-export type View = "now" | "chat" | "skills" | "usage" | "settings" | "debug";
+export type View = "now" | "chat" | "meetings" | "skills" | "usage" | "settings" | "debug";
 /** A longer task a Muse finished (tabs.rs). */
 export type Finished = { account: string; title: string | null; at: number };
 // Mirrors State in src-tauri/src/update.rs.
@@ -105,3 +105,29 @@ export type UpdateState = {
 // Mirrors Usage in src-tauri/src/gateway/usage.rs.
 export type Meter = { label: string; value: string; percent: number | null };
 export type Usage = { plan: string; main: Meter; extra: Meter | null; note: string | null };
+
+/** When a Muse in a call speaks: asked by name, told by the user, or also by itself. */
+export type MeetingWhen = "asked" | "told" | "helpful";
+/** A Muse in a Google Meet call (src-tauri/src/meet/mod.rs). */
+export type Meeting = {
+  id: number;
+  account: string;
+  muse: string;
+  /** The name people in the call see. */
+  shown: string;
+  link: string;
+  title: string;
+  phase: "opening" | "lobby" | "waiting" | "hand" | "in" | "summary" | "over" | "failed";
+  note: string;
+  since: number;
+  hear: boolean;
+  talk: boolean;
+  when: MeetingWhen;
+  thinking: boolean;
+  speaking: boolean;
+  /** The line being said now. */
+  now: string;
+  lines: { who: "call" | "muse" | "you"; text: string; at: number; aloud: boolean }[];
+  summary: string;
+  session: string | null;
+};
