@@ -1,10 +1,25 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useState } from "react";
-import { Page, Switch } from "../components/bits";
+import { Page, Segmented, Switch } from "../components/bits";
 import { useCommand } from "../hooks";
 import { Accounts } from "./Accounts";
 import type { Account, RelayView, Settings, UpdateState } from "../types";
 import { THEMES } from "../theme";
+import { KEYS } from "../approval";
+
+/** Every section below, in order; the names are what the docs call them. */
+const SECTIONS = [
+  { id: "accounts", name: "Accounts" },
+  { id: "appearance", name: "Appearance" },
+  { id: "notifications", name: "Notifications" },
+  { id: "in-app", name: "Muse in this app" },
+  { id: "always-allowed", name: "Always allowed" },
+  { id: "computer-access", name: "Computer access" },
+  { id: "full-shell", name: "Full shell" },
+  { id: "relay", name: "Relay" },
+  { id: "shortcuts", name: "Shortcuts" },
+  { id: "about", name: "About" },
+];
 
 function Option({ title, about, on, onChange }: { title: string; about: string; on: boolean; onChange: (on: boolean) => void }) {
   return (
@@ -72,7 +87,7 @@ function AlwaysAllowed({ accounts, museNameOf }: { accounts: Account[]; museName
     void invoke("approval_rule_remove", { id }).then(() => refresh(), (e) => setError(String(e)));
   };
   return (
-    <section className="group">
+    <section id="always-allowed" className="group">
       <h2>Always allowed</h2>
       <p className="group-note">
         Requests Muse makes that you told to stop asking about, from the “Always allow” button on an approval. Each one
@@ -117,7 +132,7 @@ function FullShell({ settings, change }: { settings: Settings; change: (patch: P
       (e) => setNote(String(e)),
     );
   return (
-    <section className="group">
+    <section id="full-shell" className="group">
       <h2>Full shell</h2>
       <div className="list">
         <article className="item">
@@ -183,7 +198,7 @@ function ComputerAccess({ folders, save }: { folders: string[]; save: (folders: 
       (e) => setError(String(e)),
     );
   return (
-    <section className="group">
+    <section id="computer-access" className="group">
       <h2>Computer access</h2>
       <div className="list">
         <article className="item">
@@ -320,7 +335,7 @@ function RelayAccount({ account, url }: { account: Account; url: string }) {
 function Relay({ accounts }: { accounts: Account[] }) {
   const [url, setUrl] = useState("");
   return (
-    <section className="group">
+    <section id="relay" className="group">
       <h2>Relay</h2>
       <div className="list">
         <article className="item">
@@ -369,10 +384,10 @@ export function SettingsView({
   const change = (patch: Partial<Settings>) => void save(patch).catch(console.error);
 
   return (
-    <Page title="Settings" intro="Your accounts, and how Muse reaches you.">
+    <Page title="Settings" intro="Your accounts, and how Muse reaches you." sections={SECTIONS}>
       <Accounts accounts={accounts} museNameOf={museNameOf} onAdd={onAdd} onRename={onRename} onRemove={onRemove} />
       {settings && (
-        <section className="group">
+        <section id="appearance" className="group">
           <h2>Appearance</h2>
           <div className="themes" role="radiogroup" aria-label="Theme">
             {THEMES.map((t) => (
@@ -394,10 +409,35 @@ export function SettingsView({
               </button>
             ))}
           </div>
+          <div className="list">
+            <article className="item">
+              <div className="item-text">
+                <strong>Text size</strong>
+                <span>For this app and your chats. Websites keep their own.</span>
+              </div>
+              <Segmented
+                label="Text size"
+                value={String(settings.text_size ?? 100)}
+                options={[
+                  { value: "90", label: "Small" },
+                  { value: "100", label: "Normal" },
+                  { value: "110", label: "Large" },
+                  { value: "125", label: "Larger" },
+                ]}
+                onChange={(size) => change({ text_size: Number(size) })}
+              />
+            </article>
+            <Option
+              title="Compact layout"
+              about="Less space between messages, tabs and rows, so more fits. Drag the sidebar's edge to resize it."
+              on={!!settings.compact}
+              onChange={(on) => change({ compact: on })}
+            />
+          </div>
         </section>
       )}
       {settings && (
-        <section className="group">
+        <section id="notifications" className="group">
           <h2>
             Notifications
             <button className="button quiet small" onClick={() => void invoke("test_notification")}>
@@ -427,7 +467,7 @@ export function SettingsView({
         </section>
       )}
       {settings && (
-        <section className="group">
+        <section id="in-app" className="group">
           <h2>Muse in this app</h2>
           <div className="list">
             <Option
@@ -466,7 +506,7 @@ export function SettingsView({
       {settings && <ComputerAccess folders={settings.allowed_folders} save={(allowed_folders) => save({ allowed_folders })} />}
       {settings && <FullShell settings={settings} change={change} />}
       <Relay accounts={accounts} />
-      <section className="group">
+      <section id="shortcuts" className="group">
         <h2>Shortcuts</h2>
         <dl className="shortcuts">
           <dt>
@@ -489,9 +529,13 @@ export function SettingsView({
             <kbd>Ctrl Shift Space</kbd>
           </dt>
           <dd>Quick ask: a question to either Muse from anywhere</dd>
+          <dt>
+            <kbd>{KEYS.allow}</kbd> <kbd>{KEYS.deny}</kbd>
+          </dt>
+          <dd>Allow once, or don't allow, the first request waiting</dd>
         </dl>
       </section>
-      <section className="group">
+      <section id="about" className="group">
         <h2>About</h2>
         <div className="list">
           <Updates />

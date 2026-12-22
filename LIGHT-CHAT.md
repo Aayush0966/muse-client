@@ -41,7 +41,10 @@ Settings has the same choices, and **Sign out**.
 - **Several tasks at once:** Muse is an agent that runs many tasks in one
   conversation, so a message sent while it works is taken on alongside the
   current task, not queued behind it. The box says so while Muse works.
-- **Approvals:** each chat's preset (Ask, Routine, Approve all) is remembered
+- **Approvals:** a request shows in its chat when that is on screen, otherwise
+  in the sidebar. Alt+A allows the first one once, Alt+D refuses it; wider
+  answers need a click. The card says when the request runs out.
+  Each chat's preset (Ask, Routine, Approve all) is remembered
   across restarts. Requests Muse starts in its own threads (a subagent, a
   connector action such as GitHub) follow the preset of the chat that is
   working. **Always allow <service>** on an approval card remembers a rule

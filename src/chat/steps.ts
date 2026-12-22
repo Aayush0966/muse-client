@@ -44,6 +44,8 @@ export function row(step: Step, open: Set<string>): HTMLElement {
   if (step.name && step.name !== step.title) head.append(el("code", "step-name", step.name));
   head.append(el("span", "step-detail", step.detail));
   if (step.source === "app") head.append(el("span", "step-where", "in this app"));
+  // The activity panel has no room for these (chat.css).
+  head.title = [clock(step.at_ms), step.source === "app" ? "in this app" : ""].filter(Boolean).join(" · ");
   const time = step.state === "running" ? "running…" : took(step);
   if (time) head.append(el("span", "step-time", time));
   node.append(head);

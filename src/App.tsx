@@ -4,7 +4,8 @@ import "@fontsource-variable/figtree";
 import "@fontsource-variable/newsreader";
 import "@fontsource-variable/newsreader/wght-italic.css";
 import "./App.css";
-import { Avatars } from "./components/bits";
+import { Avatars, Favicon, Mark } from "./components/bits";
+import { Icon } from "./components/icons";
 import { Palette, type Command } from "./components/Palette";
 import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
@@ -14,12 +15,13 @@ import {
   loadAccounts,
   museDisplayName,
   shortUrl,
-  SIDEBAR_WIDTH_PX,
+  SIDEBAR,
   STORAGE_ACCOUNTS,
   STORAGE_ACTIVE,
+  STORAGE_SIDEBAR,
   TOOLBAR_HEIGHT_PX,
 } from "./storage";
-import type { Account, Approvals, TabStatus, View } from "./types";
+import type { Account, Approvals, Settings, TabStatus, View } from "./types";
 import { SettingsView } from "./views/SettingsView";
 import { initTheme } from "./theme";
 import { SkillsView } from "./views/SkillsView";
@@ -69,6 +71,23 @@ function useAvatars(tabs: TabStatus[]) {
   return pictures;
 }
 
+/** The sidebar's width: dragged here, kept in the settings, and mirrored so
+    the first paint is right. Rust moves the pane beside it (lib.rs). */
+function useSidebarWidth() {
+  const [width, setWidth] = useState(() => Number(localStorage.getItem(STORAGE_SIDEBAR)) || SIDEBAR.usual);
+  const [settings] = useCommand<Settings>("get_settings", {}, "settings://changed");
+  useEffect(() => {
+    if (settings?.sidebar_width) setWidth(settings.sidebar_width);
+  }, [settings]);
+  const resize = (next: number, done: boolean) => {
+    const to = Math.round(Math.min(SIDEBAR.max, Math.max(SIDEBAR.min, next)));
+    setWidth(to);
+    if (done) localStorage.setItem(STORAGE_SIDEBAR, String(to));
+    void invoke("set_sidebar_width", { width: to, done }).catch(console.error);
+  };
+  return [width, resize] as const;
+}
+
 initTheme();
 
 export default function App() {
@@ -77,6 +96,7 @@ export default function App() {
   const [tabs, setTabs] = useState<TabStatus[]>([]);
   const [view, setView] = useState<View | null>(null);
   const [palette, setPalette] = useState(false);
+  const [sidebarWidth, resizeSidebar] = useSidebarWidth();
 
   // One Muse on screen at a time: the active account.
   const visibleIds = [activeId];
@@ -153,7 +173,7 @@ export default function App() {
 
   const avatars = useAvatars(tabs);
   const chatOf = (id: string) => tabs.find((t) => t.kind === "chat" && t.account_id === id);
-  const shownTab = (id: string) => tabs.find((t) => t.account_id === id && t.shown);
+  const shown = tabs.find((t) => t.account_id === activeId && t.shown);
   const museNameOf = (id: string) => chatOf(id)?.muse_name;
   const nameOf = (id: string) => museDisplayName(accounts.find((a) => a.id === id)?.label ?? "Muse", museNameOf(id));
 
@@ -227,20 +247,35 @@ export default function App() {
           key: t.tab_id,
           label: t.kind === "chat" ? `Chat with ${nameOf(a.id)}` : t.title || shortUrl(t.url) || "New tab",
           hint: t.kind === "chat" ? "Chat" : `${a.label}, ${shortUrl(t.url) || "new tab"}`,
+          icon:
+            t.kind === "chat" ? (
+              <Mark name={museNameOf(a.id) || a.label} hue={hueFor(accounts, a.id)} size={20} account={a.id} />
+            ) : (
+              <Favicon url={t.url} />
+            ),
           run: () => show(t.tab_id, a.id),
         })),
     ),
-    { key: "new", label: "New tab", hint: "Action", run: () => newTab(activeId) },
+    { key: "new", label: "New tab", hint: "Action", icon: <Icon name="plus" />, run: () => newTab(activeId) },
+    {
+      key: "reload-chat",
+      label: `Reload the chat with ${nameOf(activeId)}`,
+      hint: "Action",
+      icon: <Icon name="reload" />,
+      run: () => void invoke("browser_reload", { id: activeId }).catch(console.error),
+    },
     {
       key: "pause",
       label: paused ? "Let Muse act again" : "Pause Muse everywhere",
       hint: "Action",
+      icon: <Icon name={paused ? "play" : "pause"} />,
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
     ...(["skills", "usage", "settings", "debug"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
+      icon: <Icon name={v} />,
       run: () => openView(v),
     })),
   ];
@@ -248,13 +283,16 @@ export default function App() {
 
   return (
     <Avatars.Provider value={avatars}>
-    <div className="app" style={{ gridTemplateColumns: `${SIDEBAR_WIDTH_PX}px minmax(0, 1fr)` }}>
+    <div className="app" style={{ gridTemplateColumns: `min(${sidebarWidth}px, 50vw) minmax(0, 1fr)` }}>
       <Sidebar
         accounts={accounts}
         activeId={activeId}
         visibleIds={visibleIds}
         tabs={tabs}
         approvals={approvals?.pending ?? []}
+        chatOnScreen={!view && shown?.kind === "chat" && shown.signed_in ? activeId : null}
+        width={sidebarWidth}
+        onResize={resizeSidebar}
         view={view}
         badges={{}}
         onShow={show}
@@ -282,15 +320,10 @@ export default function App() {
             }}
           />
         )}
-        {!view && (
+        {/* The chat has its own header and covers this whole area (lib.rs). */}
+        {!view && shown?.kind === "page" && (
           <div className="toolbars" style={{ height: TOOLBAR_HEIGHT_PX }}>
-            <Toolbar
-              accountId={activeId}
-              accounts={accounts}
-              tab={shownTab(activeId)}
-              hue={hueFor(accounts, activeId)}
-              museName={nameOf(activeId)}
-            />
+            <Toolbar accounts={accounts} tab={shown} hue={hueFor(accounts, activeId)} />
           </div>
         )}
       </main>

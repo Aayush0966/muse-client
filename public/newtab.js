@@ -1,3 +1,7 @@
+const asked = new URLSearchParams(location.search).get("theme");
+const light = matchMedia("(prefers-color-scheme: light)").matches;
+document.documentElement.dataset.theme = asked === "system" ? (light ? "paper" : "studio") : (asked ?? "studio");
+
 const form = document.getElementById("go-form");
 const input = document.getElementById("addr");
 if (input) input.focus();

@@ -1,18 +1,127 @@
 # Muse Client
 
-## Install (Linux)
+A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts in one window, watch what each one is doing, and decide what it may do on your computer.
+
+![A chat with Iris, with her tabs in the sidebar and her steps in the Activity panel](docs/images/chat.webp)
+
+<sub>The pictures use sample data.</sub>
+
+> [!IMPORTANT]
+> This is an unofficial client. It talks to Muse through the private protocol the website uses, which is not a supported API. Muse can change it without notice, and using it may not be allowed by Muse's terms. [More about this](LIGHT-CHAT.md).
+
+## What it does
+
+**Several Muses, side by side**
+- Each account has its own private profile, colour and tabs, and stays signed in.
+- One Muse can ask another a question and use the answer.
+
+**A full chat**
+- Attach files, preview what Muse makes, search, dictate, and run code blocks in a sandbox.
+- The Activity panel lists each step while Muse works.
+- Quick ask puts a question to either Muse from any program.
+
+**Muse at work in your app**
+- Muse can open websites in its own tabs, read them and click in them. You can take over a tab, or pause Muse everywhere.
+- Choose which skills each Muse has.
+- If you allow it, Muse can read files, edit them and run commands in folders you pick.
+
+**You decide**
+
+![A request for permission waiting in the sidebar while another chat is open](docs/images/approval.webp)
+
+- Muse asks before it writes a file or runs a command that changes something. You can set a chat to ask less often.
+- Each request shows exactly what will run, and when the request expires.
+- Risky commands such as `rm` and `git push` always ask. `sudo` never runs.
+- Computer access and the shell are off until you turn them on.
+
+**Comfortable all day**
+
+![Appearance settings in the Paper theme](docs/images/appearance.webp)
+
+- Seven themes, or one that follows your system.
+- Four text sizes, a compact layout and a sidebar you can resize.
+
+## Install
+
+### Linux
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Aayush0966/muse-client/main/install.sh | sh
 ```
 
-Installs the prebuilt `muse-client` binary to `/usr/local/bin/muse-client` along with its desktop entry and icon under `/usr/local/share` (prompts for `sudo` if needed).
+This installs `muse-client` to `/usr/local/bin`, with its desktop entry and icon under `/usr/local/share`. It asks for `sudo` if needed.
 
-Optional environment variables:
-- `MUSE_VERSION=v0.1.1` to install a specific release tag (defaults to `latest`)
-- `MUSE_PREFIX=/usr/local` to change the install prefix (e.g. `MUSE_PREFIX="$HOME/.local"` for a user-local install)
-- `MUSE_BIN_DIR="$MUSE_PREFIX/bin"` to override the binary directory
+| Variable | What it changes |
+|---|---|
+| `MUSE_VERSION=v0.1.1` | Installs that release instead of the latest |
+| `MUSE_PREFIX="$HOME/.local"` | Installs for you only, without `sudo` |
+| `MUSE_BIN_DIR="$MUSE_PREFIX/bin"` | Puts the program in another folder |
 
-## Recommended IDE Setup
+There are also `.deb` and `.AppImage` files on the [releases page](https://github.com/Aayush0966/muse-client/releases/latest). Running code blocks for Python, shell and similar languages needs `bwrap` (bubblewrap).
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-analyzer)
+### Windows
+
+Download the `.exe` or `.msi` installer from the [releases page](https://github.com/Aayush0966/muse-client/releases/latest).
+
+### macOS
+
+There is no download yet. You can [build it yourself](#build-it-yourself).
+
+## First steps
+
+1. Open the app and choose **Sign in with muse.ai**.
+2. Add another account in **Settings → Accounts**.
+3. To let Muse work with your files, add a folder in **Settings → Computer access**.
+
+## Shortcuts
+
+| Keys | What they do |
+|---|---|
+| `Ctrl K` | Go to any chat, tab, screen or action |
+| `Ctrl 1` to `Ctrl 9` | Switch account |
+| `Ctrl Tab` | New tab |
+| `Ctrl F` | Search your chats |
+| `Alt A` / `Alt D` | Allow once, or don't allow, the first request waiting |
+| `Ctrl Shift M` | Show or hide the app from anywhere |
+| `Ctrl Shift Space` | Quick ask from anywhere |
+
+On Wayland, the two that work from anywhere depend on your desktop allowing them.
+
+## Your data
+
+- Your sign-ins and settings stay on your computer. Signing out deletes the account's login.
+- What you send, and what Muse reads with its tools, goes to Muse. Dictation goes to Meta's speech service, as it does on the website.
+- The optional [relay](docs/relay-deploy.md) lets Muse reach the app through a server you run yourself. It is off until you set it up.
+
+[LIGHT-CHAT.md](LIGHT-CHAT.md) lists what is stored and where.
+
+## Build it yourself
+
+You need [Node.js](https://nodejs.org), [Rust](https://rustup.rs) and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your system. On Windows you also need [NASM](https://www.nasm.us). On Ubuntu or Debian, install these packages:
+
+```sh
+sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev
+```
+
+Then run the app while you work on it:
+
+```sh
+npm ci
+npm run tauri dev
+```
+
+Or build the installers:
+
+```sh
+npm run tauri build
+```
+
+[VS Code](https://code.visualstudio.com/) with the [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) and [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer) extensions works well.
+
+## More to read
+
+- [LIGHT-CHAT.md](LIGHT-CHAT.md): how the chat works, its limits and what it stores
+- [DESIGN.md](DESIGN.md): how the app should look, and why
+- [docs/relay-deploy.md](docs/relay-deploy.md): setting up the relay
+- [docs/outbound-channel.md](docs/outbound-channel.md): how the relay and the shell are kept safe
+- [PROJECT.md](PROJECT.md): goals and roadmap

@@ -68,12 +68,10 @@ use tauri::{
 use tauri::webview::WebviewBuilder;
 use url::Url;
 
-// Width of the React sidebar in logical pixels.
-// Must match SIDEBAR_WIDTH_PX in src/App.tsx.
-const SIDEBAR_WIDTH: f64 = 256.0;
-// Height of the toolbar the shell draws above each pane.
-// Must match TABSTRIP_HEIGHT_PX in src/App.tsx.
-const TABSTRIP_HEIGHT: f64 = 48.0;
+// Height of the toolbar the shell draws above a page tab. The chat has its
+// own header, so it gets the full height.
+// Must match TOOLBAR_HEIGHT_PX in src/storage.ts.
+const TOOLBAR_HEIGHT: f64 = 48.0;
 const MUSE_URL: &str = "https://muse.ai";
 
 #[derive(Deserialize, Clone)]
@@ -262,8 +260,9 @@ fn install_shortcuts(window: &Window) {
     });
 }
 
-/// Bounds of the content area (everything right of the sidebar), in logical pixels.
-fn content_bounds(window: &Window) -> Result<Rect, String> {
+/// Where a tab goes, in logical pixels: right of the sidebar, and under the
+/// toolbar if it is a page tab.
+fn content_bounds(window: &Window, tab: &str) -> Result<Rect, String> {
     let size = window.inner_size().map_err(|e| e.to_string())?;
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let logical = size.to_logical::<f64>(scale);
@@ -276,11 +275,33 @@ fn content_bounds(window: &Window) -> Result<Rect, String> {
         .ok()
         .and_then(|size| *size)
         .unwrap_or((room_width, room_height));
-    let width = (room_width - SIDEBAR_WIDTH).max(1.0);
+    let settings = agents::settings(window.app_handle());
+    let (left, top, width, height) =
+        pane((room_width, room_height), f64::from(settings.sidebar_width), settings.zoom(), pages::is_page_id(tab));
     Ok(Rect {
-        position: Position::Logical(LogicalPosition::new(SIDEBAR_WIDTH, TABSTRIP_HEIGHT)),
-        size: Size::Logical(LogicalSize::new(width, (room_height - TABSTRIP_HEIGHT).max(1.0))),
+        position: Position::Logical(LogicalPosition::new(left, top)),
+        size: Size::Logical(LogicalSize::new(width, height)),
     })
+}
+
+/// Left, top, width and height of a tab. The sidebar and toolbar are drawn by
+/// the zoomed interface, so they grow with it; the sidebar stops at half the
+/// window, as in App.tsx.
+fn pane(room: (f64, f64), sidebar: f64, zoom: f64, page: bool) -> (f64, f64, f64, f64) {
+    let left = (sidebar * zoom).min(room.0 / 2.0);
+    let top = if page { TOOLBAR_HEIGHT * zoom } else { 0.0 };
+    (left, top, (room.0 - left).max(1.0), (room.1 - top).max(1.0))
+}
+
+/// Text size: zoom the interface and every chat, but not websites.
+fn apply_zoom(app: &tauri::AppHandle) {
+    let zoom = agents::settings(app).zoom();
+    let chats: Vec<String> = app.state::<AppState>().known_ids.lock().map(|ids| ids.iter().map(|id| webview_label(id)).collect()).unwrap_or_default();
+    for label in std::iter::once("main".to_string()).chain(chats) {
+        if let Some(wv) = app.get_webview(&label) {
+            let _ = wv.set_zoom(zoom);
+        }
+    }
 }
 
 /// Lay out the pane. It shows the visible account's shown tab (the chat or a page tab, pages.rs); every other
@@ -309,7 +330,7 @@ fn layout_visible(app: &tauri::AppHandle) -> Result<(), String> {
     for account in visible.iter().take(1) {
         let tab = pages::shown_tab(app, account);
         if let Some(wv) = app.get_webview(&webview_label(&tab)) {
-            wv.set_bounds(content_bounds(&window)?).map_err(|e| e.to_string())?;
+            wv.set_bounds(content_bounds(&window, &tab)?).map_err(|e| e.to_string())?;
             let _ = if covered { wv.hide() } else { wv.show() };
         }
         on_screen.push(tab);
@@ -440,7 +461,7 @@ pub(crate) fn ensure_chat(app: &tauri::AppHandle, id: &str) -> Result<(), String
     // The Gadget proof of concept stands a public page in for the chat.
     if cfg!(target_os = "linux") && std::env::var("MUSE_CLIENT_GADGET").as_deref() == Ok("1") {
         let url: Url = "https://example.com/".parse().map_err(|e: url::ParseError| e.to_string())?;
-        let bounds = content_bounds(&window)?;
+        let bounds = content_bounds(&window, &id)?;
         let wv = window
             .add_child(tab_builder(app, &id, &id, WebviewUrl::External(url))?, bounds.position, bounds.size)
             .map_err(|e| e.to_string())?;
@@ -470,7 +491,7 @@ fn open_chat(window: &Window, id: &str) -> Result<(), String> {
     if let Some(shell) = shell_view(window) {
         builder = builder.with_related_view(shell);
     }
-    let bounds = content_bounds(window)?;
+    let bounds = content_bounds(window, id)?;
     let wv = window
         .add_child(builder, bounds.position, bounds.size)
         .map_err(|e| e.to_string())?;
@@ -482,6 +503,7 @@ fn open_chat(window: &Window, id: &str) -> Result<(), String> {
             settings.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::Never);
         }
     });
+    let _ = wv.set_zoom(agents::settings(window.app_handle()).zoom());
     let _ = wv.hide();
     Ok(())
 }
@@ -906,6 +928,7 @@ pub fn run() {
             // in the log even if everything after this misbehaves.
             debug::init(app.handle());
             agents::load(app.handle());
+            apply_zoom(app.handle());
             relay::sync_paired(app.handle());
             // Shell jobs that outlived the last run get their timeout watch back.
             shell::resume();
@@ -1002,6 +1025,7 @@ pub fn run() {
             agents::set_skill_enabled,
             agents::get_settings,
             agents::set_settings,
+            agents::set_sidebar_width,
             agents::open_agent_folder,
             gateway::service::subscribe,
             gateway::service::send_message,
@@ -1079,7 +1103,19 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::is_muse_url;
+    use super::{is_muse_url, pane};
+
+    #[test]
+    fn panes_leave_room_for_the_zoomed_interface() {
+        // A chat fills the height; a page tab sits under its toolbar.
+        assert_eq!(pane((1200.0, 800.0), 256.0, 1.0, false), (256.0, 0.0, 944.0, 800.0));
+        assert_eq!(pane((1200.0, 800.0), 256.0, 1.0, true), (256.0, 48.0, 944.0, 752.0));
+        assert_eq!(pane((1200.0, 800.0), 256.0, 1.25, true), (320.0, 60.0, 880.0, 740.0));
+        // A wide sidebar never takes more than half of a small window.
+        assert_eq!(pane((900.0, 600.0), 420.0, 1.25, false).0, 450.0);
+        // Never a negative size, even before the window has one.
+        assert_eq!(pane((0.0, 0.0), 256.0, 1.0, true), (0.0, 48.0, 1.0, 1.0));
+    }
 
     /// Every registered command must be declared in build.rs COMMANDS
     /// and allowed by some capability, or Tauri ACL silently blocks it

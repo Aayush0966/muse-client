@@ -2,9 +2,10 @@ import type { Account } from "./types";
 
 export const STORAGE_ACCOUNTS = "muse-client.accounts";
 export const STORAGE_ACTIVE = "muse-client.activeId";
-// Must match SIDEBAR_WIDTH in src-tauri/src/lib.rs.
-export const SIDEBAR_WIDTH_PX = 256;
-// Must match TABSTRIP_HEIGHT in src-tauri/src/lib.rs.
+// Must match SIDEBAR_WIDTH and bounded() in src-tauri/src/agents.rs.
+export const SIDEBAR = { usual: 256, min: 200, max: 420 };
+export const STORAGE_SIDEBAR = "muse-client.sidebar";
+// Over page tabs only. Must match TOOLBAR_HEIGHT in src-tauri/src/lib.rs.
 export const TOOLBAR_HEIGHT_PX = 48;
 
 export function loadAccounts(): Account[] {
@@ -65,8 +66,9 @@ export function faviconFor(url: string): string | null {
 }
 
 /** Each Muse keeps one colour everywhere, so you can tell whose work is whose. */
-const MUSE_HUES = ["#9db4ff", "#f2a7c3", "#86d3b1", "#cdb0f7", "#8fd0e6", "#e6c98f"];
+/** How many --muse-N colours tokens.css defines; each theme sets its own. */
+const MUSE_HUES = 6;
 export function hueFor(accounts: Account[], id: string): string {
   const at = accounts.findIndex((a) => a.id === id);
-  return MUSE_HUES[Math.max(at, 0) % MUSE_HUES.length];
+  return `var(--muse-${(Math.max(at, 0) % MUSE_HUES) + 1})`;
 }

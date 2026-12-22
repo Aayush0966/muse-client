@@ -45,6 +45,9 @@ pub(crate) struct Request {
     /// `always` (full shell, shell.rs). It is never saved.
     pub(crate) session: bool,
     pub(crate) at: u64,
+    /// When it stops waiting and counts as a no, in seconds; the cards count
+    /// down to it. A Muse approval may have none.
+    pub(crate) expires_at: Option<u64>,
 }
 
 /// What the user said to a question from a tool on this computer.
@@ -153,6 +156,7 @@ pub(crate) fn ask_with(
             always: tool.is_some() && account.is_some(),
             session,
             at: now(),
+            expires_at: Some(now() + TIMEOUT.as_secs()),
         };
         inner.pending.push((request.clone(), Reply::Local(tx)));
         request
@@ -257,6 +261,7 @@ pub(crate) fn sync_muse(app: &AppHandle, account: &str, waiting: &[crate::gatewa
                 always: approval.pick(true, true).is_some(),
                 session: false,
                 at: now(),
+                expires_at: approval.expires_at_ms.and_then(|ms| u64::try_from(ms / 1000).ok()),
             };
             inner.pending.push((request.clone(), Reply::Muse(Box::new(approval.clone()))));
             fresh.push((request, approval.once().is_some(), approval.pick(false, false).is_some()));
