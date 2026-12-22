@@ -87,6 +87,17 @@ async fn joins_hears_talks_and_leaves() {
         assert!(!sound::keep_apart().await);
     }
 
+    // A host mutes Muse: it stays muted until Talk is turned off and on.
+    window.script("dispatchEvent(new KeyboardEvent('keydown', { key: 'm' }))").await.unwrap();
+    for _ in 0..2 {
+        let step = window.step("Iris (AI)", true, false).await.unwrap().unwrap();
+        assert!(step.muted && step.title.contains("mic=off"), "{step:?}");
+    }
+    window.step("Iris (AI)", false, false).await.unwrap();
+    window.step("Iris (AI)", true, false).await.unwrap();
+    let step = window.step("Iris (AI)", true, false).await.unwrap().unwrap();
+    assert!(!step.muted && step.title.contains("mic=on"), "{step:?}");
+
     // Talk off shows as muted in the call.
     window.step("Iris (AI)", false, false).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;

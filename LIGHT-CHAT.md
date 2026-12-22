@@ -176,7 +176,8 @@ Close other WebKitGTK apps first, or they are counted too.
   connected to when strangers are in the call.
 - **Speaking:** a name said in the call, **Answer now**, or its own idea with **It
   can help** (at most once a minute). It speaks in Muse's voice, or with
-  `espeak-ng` when that fails. **Stop talking** ends it at once.
+  `espeak-ng` when that fails. **Stop talking** ends it at once. If someone in the
+  call mutes it, it stays muted until you turn **Talk in the meeting** off and on.
 - **Limits:** speakers are not named. A meeting that only lets in people with a
   Google account needs **Join by hand** and a sign-in in that window.
 

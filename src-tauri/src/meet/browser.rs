@@ -32,6 +32,9 @@ pub(super) struct Step {
     pub(super) note: String,
     #[serde(default)]
     pub(super) title: String,
+    /// Someone in the call muted Muse.
+    #[serde(default)]
+    pub(super) muted: bool,
 }
 
 pub(super) struct Browser {
@@ -168,6 +171,12 @@ impl Browser {
             format!("the meeting page could not be read: {}", answer["exceptionDetails"]["exception"]["description"].as_str().unwrap_or("no answer"))
         })?;
         serde_json::from_str(text).map(Some).map_err(|e| e.to_string())
+    }
+
+    /// Run something else in the page, as the people in a call would.
+    #[cfg(test)]
+    pub(super) async fn script(&mut self, code: &str) -> Result<Value, String> {
+        self.pipe.as_mut().ok_or("no page")?.call("Runtime.evaluate", json!({"expression": code}), true).await
     }
 
     pub(super) async fn close(mut self) {

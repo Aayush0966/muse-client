@@ -29,6 +29,7 @@ const MOST_LINES: usize = 500;
 /// With "when it can help", Muse is asked at most this often.
 const HELP_EVERY: Duration = Duration::from_secs(60);
 const HELP_AFTER_CHARS: usize = 160;
+const MUTED: &str = "Someone in the call muted it. To unmute, turn Talk in the meeting off and on.";
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -408,7 +409,7 @@ async fn attend(app: &AppHandle, meeting: &Arc<Meeting>, url: &str, by_hand: boo
             break if joined { Ok("The meeting window was closed.".to_string()) } else { Err("The meeting window was closed.".to_string()) };
         }
         looks += 1;
-        if looks % 3 == 0 && sound::keep_apart().await {
+        if looks.is_multiple_of(3) && sound::keep_apart().await {
             crate::debug::event("meeting", "the window had picked other sound devices; moved it back");
         }
         let talk = meeting.view().talk;
@@ -440,6 +441,12 @@ async fn attend(app: &AppHandle, meeting: &Arc<Meeting>, url: &str, by_hand: boo
                                     muse = meeting.view().muse
                                 )));
                             }
+                        }
+                        let note = meeting.view().note;
+                        if step.muted && note.is_empty() {
+                            meeting.change(app, |v| v.note = MUTED.into());
+                        } else if !step.muted && note == MUTED {
+                            meeting.change(app, |v| v.note.clear());
                         }
                         if !step.title.is_empty() && step.title != meeting.view().title {
                             meeting.change(app, |v| v.title = step.title);
