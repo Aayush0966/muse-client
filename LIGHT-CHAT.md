@@ -42,8 +42,8 @@ Settings has the same choices, and **Sign out**.
 - **Several tasks at once:** Muse is an agent that runs many tasks in one
   conversation, so a message sent while it works is taken on alongside the
   current task, not queued behind it. The box says so while Muse works.
-- **Approvals:** a request shows in its chat when that is on screen, otherwise
-  in the sidebar. Alt+A allows the first one once, Alt+D refuses it; wider
+- **Approvals:** a request shows in its chat, and the Now screen lists every one
+  that is waiting. Alt+A allows the first one once, Alt+D refuses it; wider
   answers need a click. The card says when the request runs out.
   Each chat's preset (Ask, Routine, Approve all) is remembered
   across restarts. Requests Muse starts in its own threads (a subagent, a
@@ -164,7 +164,7 @@ app's cache folder, under `opened/`.
 
 ## When something breaks
 
-**Debug** in the sidebar shows the app version, OS, accounts (names only),
+**Debug** (Settings > About > Open the debugger) shows the app version, OS, accounts (names only),
 every tab, each chat's mode, and the last 50 errors and
 actions. **Copy diagnostics** copies the same text. Tokens, passwords,
 cookies, auth headers and URL query strings are removed first

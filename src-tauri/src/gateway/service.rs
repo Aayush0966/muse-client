@@ -2004,6 +2004,28 @@ pub(crate) async fn send_message(
     .map_err(text)
 }
 
+/// The Now screen: give a Muse something to do, in the chat it has open. Only
+/// the interface may call this (capabilities/default.json).
+#[tauri::command]
+pub(crate) async fn start_task(app: AppHandle, account: String, text: String) -> std::result::Result<(), String> {
+    if !signed_in(&account) {
+        return Err("That Muse is not signed in.".into());
+    }
+    send_with(&app, &account, &text, None, &[], &[]).await.map_err(self::text)
+}
+
+/// The start of the last thing the user asked for in the open chat.
+pub(crate) fn last_request(app: &AppHandle, id: &str) -> Option<String> {
+    let view = account(app, id).ok()?.view();
+    // Nothing from a temporary chat is kept anywhere.
+    if view.temporary {
+        return None;
+    }
+    let asked = view.messages.iter().rev().find(|m| m.role == "user")?;
+    let line = asked.text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(line.chars().take(90).collect())
+}
+
 /// Save one widget's state to the backend store the agent reads, with
 /// optimistic-concurrency base_version (retry once on conflict with the
 /// version the backend reports). On submit, notify the agent with a

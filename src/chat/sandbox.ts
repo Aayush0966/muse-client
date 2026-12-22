@@ -107,23 +107,21 @@ const PAGE_POLICY = [
     still win. */
 function head(page: boolean, saved: unknown, doctype: string): string {
   const meta = `<meta http-equiv="Content-Security-Policy" content="${page ? PAGE_POLICY : POLICY}">`;
-  const theme = document.documentElement.dataset.theme;
-  const light = theme === "paper" || theme === "ivory";
   const cs = getComputedStyle(document.documentElement);
-  const token = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+  const token = (name: string) => cs.getPropertyValue(name).trim();
   const vars = [
-    `--hatch-widget-bg:${token("--canvas", light ? "#f6f6f4" : "#0e0f14")}`,
-    `--hatch-widget-surface:${token("--raised", light ? "#efefec" : "#1c1e27")}`,
-    `--hatch-widget-surface-muted:${token("--panel", light ? "#ffffff" : "#14151c")}`,
-    `--hatch-widget-text:${token("--text", light ? "#1a1a18" : "#eeedf3")}`,
-    `--hatch-widget-muted:${token("--soft", light ? "#4c4c48" : "#b7b7c8")}`,
-    `--hatch-widget-border:${token("--edge", light ? "rgba(20,20,20,0.20)" : "rgba(255,255,255,0.14)")}`,
-    `--hatch-widget-accent:${token("--focus", light ? "#14532d" : "#c3ceff")}`,
-    `--hatch-widget-on-accent:${token("--ink-on-hue", light ? "#ffffff" : "#111218")}`,
-    `--hatch-widget-focus:${token("--focus", light ? "#14532d" : "#c3ceff")}`,
-    `--hatch-widget-shadow:${token("--lift", "0 18px 48px -12px rgba(0,0,0,0.65)")}`,
-  ].join(";");
-  const base = `<style>:root{${vars}}${page ? `html{background:${token("--canvas", "#0e0f14")}` : `html,body{margin:0;padding:0;background:transparent`};color-scheme:${light ? "light" : "dark"}}</style><script>document.documentElement.setAttribute("data-theme","${light ? "light" : "dark"}")</script>`;
+    ["bg", "--canvas"],
+    ["surface", "--raised"],
+    ["surface-muted", "--panel"],
+    ["text", "--text"],
+    ["muted", "--soft"],
+    ["border", "--edge"],
+    ["accent", "--focus"],
+    ["on-accent", "--ink-on-hue"],
+    ["focus", "--focus"],
+    ["shadow", "--lift"],
+  ].map(([name, from]) => `--hatch-widget-${name}:${token(from)}`).join(";");
+  const base = `<style>:root{${vars}}${page ? `html{background:${token("--canvas")}` : `html,body{margin:0;padding:0;background:transparent`};color-scheme:dark}</style><script>document.documentElement.setAttribute("data-theme","dark")</script>`;
   return `${doctype || "<!doctype html>"}${meta}${base}${bridge(saved)}${REPORTER}`;
 }
 

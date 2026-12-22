@@ -357,7 +357,7 @@ window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") closeViewer();
 });
 
-// The wheel must scroll the sidebar even over a PDF page, whose text layer
+// The wheel must scroll this panel even over a PDF page, whose text layer
 // swallows the native scroll in this webview. Nested scrollers (code
 // blocks, tables) keep their own wheel until they reach their end.
 $("view-body").addEventListener(

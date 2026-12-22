@@ -1,16 +1,16 @@
 import { createContext, useContext, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { faviconFor, hueFor, shortUrl } from "../storage";
+import { faviconFor, gemFor, hueFor, shortUrl } from "../storage";
 import type { Account, MuseActivity } from "../types";
 
 /** Account id -> its Muse's picture. */
 export const Avatars = createContext<Record<string, string>>({});
 
-/** A Muse's mark: its picture, or its colour and initial. */
+/** A Muse's mark: its picture, or its gem. */
 export function Mark({ name, hue, size, account }: { name: string; hue: string; size?: number; account?: string }) {
   const picture = useContext(Avatars)[account ?? ""];
   return (
-    <span className="mark" style={{ "--hue": hue, ...(size ? { "--size": `${size}px` } : {}) } as CSSProperties} aria-hidden="true">
-      {picture ? <img src={picture} alt="" /> : name.charAt(0).toUpperCase()}
+    <span className="mark" title={name} style={{ "--hue": hue, "--gem": gemFor(hue), ...(size ? { "--size": `${size}px` } : {}) } as CSSProperties} aria-hidden="true">
+      {picture && <img src={picture} alt="" />}
     </span>
   );
 }

@@ -4,10 +4,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import "@fontsource-variable/figtree";
-import "@fontsource-variable/newsreader";
+import "../fonts";
 import { el, markdown } from "../chat/markdown";
-import { hueFor, loadAccounts } from "../storage";
+import { gemFor, hueFor, loadAccounts } from "../storage";
 import { initTheme } from "../theme";
 import "./quick.css";
 
@@ -42,7 +41,8 @@ function drawMuses() {
       chip.setAttribute("role", "radio");
       chip.setAttribute("aria-checked", String(muse.id === current()?.id));
       chip.style.setProperty("--hue", hueFor(order, muse.id));
-      chip.append(el("span", "mark", nameOf(muse).charAt(0).toUpperCase()), el("span", "", nameOf(muse)));
+      chip.style.setProperty("--gem", gemFor(hueFor(order, muse.id)));
+      chip.append(el("span", "mark"), el("span", "", nameOf(muse)));
       if (muse.phase === "working") chip.append(el("span", "busy-dot"));
       chip.title = muse.phase === "working" ? `${nameOf(muse)} is working${muse.activity ? `: ${muse.activity}` : ""}` : nameOf(muse);
       chip.addEventListener("click", () => pick(muse.id));

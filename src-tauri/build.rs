@@ -34,7 +34,6 @@ const COMMANDS: &[&str] = &[
     "set_skill_enabled",
     "get_settings",
     "set_settings",
-    "set_sidebar_width",
     "open_agent_folder",
     "subscribe",
     "send_message",
@@ -47,6 +46,7 @@ const COMMANDS: &[&str] = &[
     "chat_save_page",
     "approval_rules",
     "approval_rule_remove",
+    "start_task",
     "quick_accounts",
     "quick_ask",
     "quick_status",
@@ -100,7 +100,7 @@ fn git(args: &[&str]) -> Option<String> {
 
 /// Record what this build is made from, for updating (src/update.rs).
 fn stamp() {
-    let sources = ["src", "library", "capabilities", "Cargo.toml", "tauri.conf.json", "build.rs", "../src", "../chat.html", "../index.html", "../package.json"];
+    let sources = ["src", "library", "capabilities", "Cargo.toml", "tauri.conf.json", "build.rs", "../src", "../chat.html", "../index.html", "../newtab.html", "../quick.html", "../package.json"];
     let mut status = vec!["status", "--porcelain", "--"];
     status.extend(sources);
     let commit = git(&["rev-parse", "HEAD"]).unwrap_or_default();

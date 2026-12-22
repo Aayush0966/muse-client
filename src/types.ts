@@ -78,8 +78,6 @@ export type Settings = {
   /** Percent. */
   text_size: number;
   compact: boolean;
-  /** At 100% text size. */
-  sidebar_width: number;
 };
 // Mirrors View and Status in src-tauri/src/relay.rs.
 export type RelayView = {
@@ -92,7 +90,10 @@ export type RelayView = {
   enroll: string;
   status: { state: "off" | "connecting" | "connected" | "disconnected"; since: number; error: string | null; calls: number };
 };
-export type View = "skills" | "usage" | "settings" | "debug";
+/** `chat` is the open Muse's chat or page tab; the rest are drawn here. */
+export type View = "now" | "chat" | "skills" | "usage" | "settings" | "debug";
+/** A longer task a Muse finished (tabs.rs). */
+export type Finished = { account: string; title: string | null; at: number };
 // Mirrors State in src-tauri/src/update.rs.
 export type UpdateState = {
   phase: "idle" | "checking" | "confirm" | "downloading" | "installed" | "current" | "blocked" | "failed";

@@ -3,10 +3,8 @@
 // redrawn.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import "@fontsource-variable/figtree";
-import "@fontsource-variable/newsreader";
-import "@fontsource-variable/newsreader/wght-italic.css";
-import { hueFor, STORAGE_ACCOUNTS } from "../storage";
+import "../fonts";
+import { gemFor, hueFor, STORAGE_ACCOUNTS } from "../storage";
 import type { Account, Approval as LocalQuestion } from "../types";
 import { initTheme } from "../theme";
 import { ALLOW, ALWAYS, answerKey, DENY, expiry, inView, KEYS, READ_MS, SESSION } from "../approval";
@@ -134,7 +132,7 @@ function otherMuse(): string | null {
 }
 const museName = () => view?.name || account || "Muse";
 
-/** Take this account's colour and name from the interface's account list. */
+/** Take this account's colour, gem and name from the interface's account list. */
 function identify() {
   let accounts: Account[] = [];
   try {
@@ -147,6 +145,7 @@ function identify() {
   if (mine) {
     account = mine.label;
     document.documentElement.style.setProperty("--hue", hueFor(accounts, id));
+    document.documentElement.style.setProperty("--gem", gemFor(hueFor(accounts, id)));
   }
   name();
 }
@@ -164,7 +163,7 @@ function name() {
         img.src = portrait;
         mark.replaceChildren(img);
       }
-    } else mark.textContent = muse.charAt(0).toUpperCase();
+    } else mark.replaceChildren();
   }
   box.placeholder = `Message ${muse}`;
   box.setAttribute("aria-label", `Message ${muse}`);
@@ -727,8 +726,6 @@ function msgHead(): HTMLElement {
     img.alt = "";
     img.src = portrait;
     mark.append(img);
-  } else {
-    mark.textContent = museName().slice(0, 1);
   }
   head.append(mark, el("span", "", museName()));
   return head;

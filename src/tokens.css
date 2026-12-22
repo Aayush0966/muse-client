@@ -1,39 +1,107 @@
-/* Dark studio (DESIGN.md). The only place colours, radii and fonts live. */
-:root {
-  --canvas: #0e0f14;
-  --panel: #14151c;
-  --raised: #1c1e27;
-  --high: #262935;
-  --line: rgba(255, 255, 255, 0.075);
-  --edge: rgba(255, 255, 255, 0.14);
-  --text: #eeedf3;
-  --soft: #b7b7c8;
-  --faint: #8f90a3;
-  --wait: #f2b45a;
-  --bad: #f49595;
-  --good: #86d3b1;
-  --focus: #c3ceff;
-  /* Overridden wherever something belongs to one Muse. */
-  --hue: #b7b7c8;
-  --ink-on-hue: #111218;
-  /* One per account, in order (hueFor in storage.ts). Light themes darken
-     them: the same six colours, readable as text on a light surface. */
-  --muse-1: #9db4ff; --muse-2: #f2a7c3; --muse-3: #86d3b1;
-  --muse-4: #cdb0f7; --muse-5: #8fd0e6; --muse-6: #e6c98f;
-  /* Past --text: bold words and a hovered primary button. */
-  --bright: #ffffff;
-  --scrim: rgba(6, 7, 10, 0.72);
+/* The three gemstone themes (DESIGN.md). The only place colours, artwork,
+   radii and fonts live. Settings > Themes sets data-theme on <html> in the app
+   window, every chat, new tabs and quick ask. data-theme also works on any
+   element inside, which is how Settings previews a theme you are not using. */
+:root, [data-theme="tourmaline"] {
+  --canvas: #0b0f0e; --panel: #121816; --raised: #17201d; --high: #313835;
+  --line: rgba(255, 247, 248, 0.09); --edge: rgba(255, 247, 248, 0.2);
+  --text: #fff7f8; --soft: #d6d3d3; --faint: #b3b2b1;
+  --wait: #fff7f8; --bad: #ff7d8c; --good: #8fe0bb; --focus: #ffc0cf;
+  --ink-on-hue: #0b0f0e;
+  --muse-1: #ff9fb6; --muse-2: #a5ebcd; --muse-3: #ffd3dc;
+  --muse-4: #5fcf9f; --muse-5: #f4738f; --muse-6: #d9f3e6;
+  --glass: rgba(11, 15, 14, 0.8); --scrim: rgba(11, 15, 14, 0.78);
+  --prime-1: #ff9fb6; --prime-2: #fdf1f3; --prime-3: #a5ebcd;
+  --blend: linear-gradient(90deg, #c9184a, #f04a78, #ff9fb6, #fdf1f3, #a5ebcd, #22b07d);
+  --bubble: linear-gradient(100deg, #8f1539, #5c1a33);
+  --sky: linear-gradient(180deg, #ff9fb6, #fde6ea);
+  --veil: linear-gradient(90deg, rgba(8, 58, 41, 0.74), rgba(8, 58, 41, 0.5) 36%, rgba(8, 58, 41, 0) 78%), linear-gradient(180deg, rgba(11, 15, 14, 0.1), rgba(11, 15, 14, 0) 45%, rgba(11, 15, 14, 0.55));
+  --aura:
+    radial-gradient(900px 620px at 4% 0%, rgba(201, 24, 74, 0.62), transparent 72%),
+    radial-gradient(1000px 700px at 100% 6%, rgba(15, 138, 96, 0.6), transparent 72%),
+    radial-gradient(900px 600px at 60% 108%, rgba(240, 74, 120, 0.5), transparent 72%), #0b0f0e;
+  --silk: url("./art/tourmaline-silk.webp"); --valley: url("./art/tourmaline-valley.webp");
+  --gem-1: url("./art/tourmaline-iris.webp"); --gem-2: url("./art/tourmaline-atlas.webp");
+  --sans: "Outfit Variable", system-ui, sans-serif;
+  --display: "Outfit Variable", system-ui, sans-serif; --display-weight: 300; --track: -0.035em;
+  --title: "Outfit Variable", system-ui, sans-serif; --title-weight: 400;
+  --r-s: 9px; --r: 18px; --r-l: 18px; --r-xl: 26px;
+}
 
-  --r-s: 6px;
-  --r: 9px;
-  --r-l: 12px;
-  --r-xl: 18px;
-  --lift: 0 18px 48px -12px rgba(0, 0, 0, 0.65), 0 2px 8px rgba(0, 0, 0, 0.35);
-  --move: 140ms cubic-bezier(0.2, 0.7, 0.3, 1);
-
+[data-theme="ruby"] {
+  --canvas: #110a0c; --panel: #1c1013; --raised: #251418; --high: #3d2d31;
+  --line: rgba(255, 246, 247, 0.09); --edge: rgba(255, 246, 247, 0.2);
+  --text: #fff6f7; --soft: #dccfd1; --faint: #bbabae;
+  --wait: #fff6f7; --bad: #ff7a7f; --good: #9fdcc0; --focus: #ffc3cd;
+  --ink-on-hue: #110a0c;
+  --muse-1: #ff9fb0; --muse-2: #fdf3f4; --muse-3: #ff7b93;
+  --muse-4: #ffc3cd; --muse-5: #e3b6bf; --muse-6: #d8cfd1;
+  --glass: rgba(17, 10, 12, 0.8); --scrim: rgba(17, 10, 12, 0.78);
+  --prime-1: #ff7b93; --prime-2: #ffc3cd; --prime-3: #fdf3f4;
+  --blend: linear-gradient(90deg, #b80f36, #ee2b52, #ff7b93, #ffc3cd, #fdf3f4, #e4dfe0);
+  --bubble: linear-gradient(100deg, #97142f, #5e0f22);
+  --sky: linear-gradient(180deg, #ff8a9e, #ffd9de);
+  --veil: linear-gradient(90deg, rgba(61, 6, 17, 0.86), rgba(61, 6, 17, 0.74) 36%, rgba(61, 6, 17, 0) 78%), linear-gradient(180deg, rgba(17, 10, 12, 0.1), rgba(17, 10, 12, 0) 45%, rgba(17, 10, 12, 0.55));
+  --aura:
+    radial-gradient(900px 620px at 4% 0%, rgba(194, 18, 59, 0.62), transparent 72%),
+    radial-gradient(1000px 700px at 100% 6%, rgba(125, 16, 41, 0.6), transparent 72%),
+    radial-gradient(900px 600px at 60% 108%, rgba(255, 123, 147, 0.5), transparent 72%), #110a0c;
+  --silk: url("./art/ruby-silk.webp"); --valley: url("./art/ruby-valley.webp");
+  --gem-1: url("./art/ruby-iris.webp"); --gem-2: url("./art/ruby-atlas.webp");
   --sans: "Figtree Variable", system-ui, sans-serif;
-  --serif: "Newsreader Variable", Georgia, serif;
+  --display: "Italiana", "Figtree Variable", serif; --display-weight: 400; --track: -0.015em;
+  --title: "Figtree Variable", system-ui, sans-serif; --title-weight: 600;
+  --r-s: 6px; --r: 10px; --r-l: 12px; --r-xl: 16px;
+}
+
+[data-theme="jade"] {
+  --canvas: #07110e; --panel: #0c1b16; --raised: #10231d; --high: #293b35;
+  --line: rgba(244, 252, 248, 0.09); --edge: rgba(244, 252, 248, 0.2);
+  --text: #f4fcf8; --soft: #c7d8d0; --faint: #a2b8ae;
+  --wait: #f4fcf8; --bad: #ff8494; --good: #8fe3bd; --focus: #93ecc8;
+  --ink-on-hue: #07110e;
+  --muse-1: #ffb0c0; --muse-2: #93ecc8; --muse-3: #f3dfe4;
+  --muse-4: #4fcf9d; --muse-5: #ff94a8; --muse-6: #d2f3e4;
+  --glass: rgba(7, 17, 14, 0.8); --scrim: rgba(7, 17, 14, 0.78);
+  --prime-1: #6fe0b4; --prime-2: #f3fbf7; --prime-3: #ffc9d5;
+  --blend: linear-gradient(90deg, #0a7a57, #1fbf88, #93ecc8, #f3fbf7, #ffc9d5, #ff94a8);
+  --bubble: linear-gradient(100deg, #0a6a4c, #0a4a37);
+  --sky: linear-gradient(180deg, #ffb3c4, #fdeef1);
+  --veil: linear-gradient(90deg, rgba(4, 39, 29, 0.86), rgba(4, 39, 29, 0.74) 36%, rgba(4, 39, 29, 0) 78%), linear-gradient(180deg, rgba(7, 17, 14, 0.1), rgba(7, 17, 14, 0) 45%, rgba(7, 17, 14, 0.55));
+  --aura:
+    radial-gradient(900px 620px at 4% 0%, rgba(12, 138, 98, 0.62), transparent 72%),
+    radial-gradient(1000px 700px at 100% 6%, rgba(23, 168, 122, 0.6), transparent 72%),
+    radial-gradient(900px 600px at 60% 108%, rgba(10, 122, 87, 0.5), transparent 72%), #07110e;
+  --silk: url("./art/jade-silk.webp"); --valley: url("./art/jade-valley.webp");
+  --gem-1: url("./art/jade-iris.webp"); --gem-2: url("./art/jade-atlas.webp");
+  --sans: "Mulish Variable", system-ui, sans-serif;
+  --display: "Gilda Display", "Mulish Variable", serif; --display-weight: 400; --track: -0.02em;
+  --title: "Gilda Display", "Mulish Variable", serif; --title-weight: 400;
+  --r-s: 8px; --r: 12px; --r-l: 15px; --r-xl: 22px;
+}
+
+/* The same in every theme. Declared where data-theme is, so that what builds on
+   a theme's colours follows the nearest one. */
+:root, [data-theme] {
+  /* Overridden wherever something belongs to one Muse. */
+  --hue: var(--soft);
+  --gem: var(--gem-1);
+  /* Past --text: bold words. */
+  --bright: #ffffff;
+  --well: rgba(0, 0, 0, 0.34);
+  --soft-fill: color-mix(in srgb, var(--text) 12%, transparent);
+  /* The one button that matters, and what lifts it off the page. */
+  --prime: linear-gradient(100deg, var(--prime-1), var(--prime-2), var(--prime-3));
+  --prime-edge: inset 0 1px 0 rgba(255, 255, 255, 0.9), inset 0 -6px 12px -8px var(--prime-1), 0 8px 24px -10px color-mix(in srgb, var(--prime-1) 65%, transparent);
+  --glass-edge: inset 0 1px 0 color-mix(in srgb, var(--text) 20%, transparent), inset 0 0 0 1px var(--line);
+  --lift: 0 24px 54px -22px rgba(0, 0, 0, 0.75), 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+
+:root {
+  /* The bar across the window. Must match TOP_BAR in src-tauri/src/lib.rs. */
+  --top: 64px;
   --mono: ui-monospace, "JetBrains Mono", monospace;
+  --move: 160ms cubic-bezier(0.16, 1, 0.3, 1);
   color-scheme: dark;
 }
 
@@ -49,24 +117,15 @@ button:disabled, select:disabled { cursor: not-allowed; opacity: 0.4; }
 ::-webkit-scrollbar-thumb { background: var(--high); border: 3px solid transparent; background-clip: padding-box; border-radius: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
 
-/* A Muse's mark: its initial, set like a name, on a wash of its colour. */
-.mark {
-  flex: none; display: inline-grid; place-items: center;
-  width: var(--size, 30px); height: var(--size, 30px);
-  border-radius: calc(var(--size, 30px) * 0.3);
-  background: color-mix(in srgb, var(--hue) 20%, var(--panel));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 38%, transparent);
-  color: var(--hue);
-  font: italic 500 calc(var(--size, 30px) * 0.58) / 1 var(--serif);
-}
+/* A Muse's mark: its own picture, or its gem from the theme. */
+.mark { flex: none; display: inline-block; overflow: hidden; width: var(--size, 30px); height: var(--size, 30px); background: var(--gem) center / contain no-repeat; }
+.mark:has(img) { border-radius: 50%; background: none; box-shadow: 0 0 0 1px var(--edge); }
+.mark img { display: block; width: 100%; height: 100%; object-fit: cover; }
 
-.mark { overflow: hidden; }
-.mark img { width: 100%; height: 100%; object-fit: cover; }
-
-/* A Muse is working: the thread lights up and sweeps for under five seconds,
-   then stays lit. */
-.thread { position: relative; height: 2px; overflow: hidden; background: color-mix(in srgb, var(--hue) 28%, transparent); }
-.thread.busy { background: color-mix(in srgb, var(--hue) 75%, transparent); }
+/* A Muse is working: a line of the theme's colours sweeps for under five
+   seconds, then stays lit. */
+.thread { position: relative; height: 2px; overflow: hidden; }
+.thread.busy { background: var(--blend); }
 .thread.busy::after {
   content: ""; position: absolute; inset: 0 auto 0 0; width: 34%; transform: translateX(-100%);
   background: #fff; opacity: 0.8; animation: run 1.5s cubic-bezier(0.45, 0, 0.55, 1) 3;
@@ -75,57 +134,4 @@ button:disabled, select:disabled { cursor: not-allowed; opacity: 0.4; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
-}
-
-/* Themes: Settings > Appearance sets data-theme on <html> in both the app
-   window and every chat. Studio is the default above; each theme only
-   recolours the same tokens, so chrome, chat and widgets follow together. */
-:root:is([data-theme="ivory"], [data-theme="paper"]) {
-  --muse-1: #3a4fb8; --muse-2: #a02c5e; --muse-3: #1d6646;
-  --muse-4: #6b3fa8; --muse-5: #1a5d74; --muse-6: #75510e;
-  --bright: #000000;
-  --scrim: rgba(40, 36, 28, 0.42);
-  --lift: 0 14px 34px -14px rgba(40, 32, 16, 0.24), 0 1px 4px rgba(40, 32, 16, 0.08);
-}
-:root[data-theme="oled"] {
-  --canvas: #000000; --panel: #0a0a0c; --raised: #121215; --high: #1c1c20;
-  --line: rgba(255,255,255,0.08); --edge: rgba(255,255,255,0.16);
-  --text: #f4f4f5; --soft: #bdbdc4; --faint: #8b8b93;
-  --wait: #f2b45a; --bad: #f49595; --good: #86d3b1; --focus: #9fd8c9;
-  --ink-on-hue: #0a0a0c; color-scheme: dark;
-}
-:root[data-theme="forest"] {
-  --canvas: #0b120e; --panel: #101a13; --raised: #17241b; --high: #203126;
-  --line: rgba(190,230,200,0.08); --edge: rgba(190,230,200,0.16);
-  --text: #e9f2e7; --soft: #b3c4ae; --faint: #84967f;
-  --wait: #eec27a; --bad: #f0a08e; --good: #8fd6a8; --focus: #a8e0b8;
-  --ink-on-hue: #0d1710; color-scheme: dark;
-}
-:root[data-theme="slate"] {
-  --canvas: #0d1117; --panel: #131922; --raised: #1a2230; --high: #242f42;
-  --line: rgba(180,205,235,0.09); --edge: rgba(180,205,235,0.17);
-  --text: #e8eef6; --soft: #aebccf; --faint: #7e8ea3;
-  --wait: #f0c078; --bad: #f2a0a0; --good: #8fd8c0; --focus: #a9cdf5;
-  --ink-on-hue: #0e141d; color-scheme: dark;
-}
-:root[data-theme="ember"] {
-  --canvas: #14100c; --panel: #1c1611; --raised: #261e16; --high: #332820;
-  --line: rgba(240,215,180,0.09); --edge: rgba(240,215,180,0.17);
-  --text: #f3ead9; --soft: #c9b896; --faint: #9a8668;
-  --wait: #f2c169; --bad: #f0a08e; --good: #a8d69a; --focus: #f0cf9a;
-  --ink-on-hue: #171209; color-scheme: dark;
-}
-:root[data-theme="ivory"] {
-  --canvas: #f4efe4; --panel: #fbf7ec; --raised: #efe7d6; --high: #e2d7bf;
-  --line: rgba(90,70,40,0.14); --edge: rgba(90,70,40,0.26);
-  --text: #2b2417; --soft: #5c5138; --faint: #6c5f3d;
-  --wait: #855405; --bad: #b03a2e; --good: #256b43; --focus: #8a5a14;
-  --ink-on-hue: #fbf7ec; color-scheme: light;
-}
-:root[data-theme="paper"] {
-  --canvas: #f6f6f4; --panel: #ffffff; --raised: #efefec; --high: #e2e2de;
-  --line: rgba(20,20,20,0.10); --edge: rgba(20,20,20,0.20);
-  --text: #1a1a18; --soft: #4c4c48; --faint: #666660;
-  --wait: #96600a; --bad: #b32d2d; --good: #1a7550; --focus: #14532d;
-  --ink-on-hue: #ffffff; color-scheme: light;
 }

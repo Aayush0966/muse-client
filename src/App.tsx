@@ -1,27 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import "@fontsource-variable/figtree";
-import "@fontsource-variable/newsreader";
-import "@fontsource-variable/newsreader/wght-italic.css";
+import "./fonts";
 import "./App.css";
 import { Avatars, Favicon, Mark } from "./components/bits";
 import { Icon } from "./components/icons";
 import { Palette, type Command } from "./components/Palette";
-import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
+import { TopBar } from "./components/TopBar";
 import { useCommand, useTauriEvent } from "./hooks";
 import {
   hueFor,
   loadAccounts,
+  loadFinished,
   museDisplayName,
   shortUrl,
-  SIDEBAR,
   STORAGE_ACCOUNTS,
   STORAGE_ACTIVE,
-  STORAGE_SIDEBAR,
+  STORAGE_FINISHED,
   TOOLBAR_HEIGHT_PX,
 } from "./storage";
-import type { Account, Approvals, Settings, TabStatus, View } from "./types";
+import type { Account, Approvals, TabStatus, View } from "./types";
+import { NowView } from "./views/NowView";
 import { SettingsView } from "./views/SettingsView";
 import { initTheme } from "./theme";
 import { SkillsView } from "./views/SkillsView";
@@ -71,21 +70,15 @@ function useAvatars(tabs: TabStatus[]) {
   return pictures;
 }
 
-/** The sidebar's width: dragged here, kept in the settings, and mirrored so
-    the first paint is right. Rust moves the pane beside it (lib.rs). */
-function useSidebarWidth() {
-  const [width, setWidth] = useState(() => Number(localStorage.getItem(STORAGE_SIDEBAR)) || SIDEBAR.usual);
-  const [settings] = useCommand<Settings>("get_settings", {}, "settings://changed");
-  useEffect(() => {
-    if (settings?.sidebar_width) setWidth(settings.sidebar_width);
-  }, [settings]);
-  const resize = (next: number, done: boolean) => {
-    const to = Math.round(Math.min(SIDEBAR.max, Math.max(SIDEBAR.min, next)));
-    setWidth(to);
-    if (done) localStorage.setItem(STORAGE_SIDEBAR, String(to));
-    void invoke("set_sidebar_width", { width: to, done }).catch(console.error);
-  };
-  return [width, resize] as const;
+/** What Muses finished lately, kept on this computer for the Now screen. */
+function useFinished() {
+  const [finished, setFinished] = useState(loadFinished);
+  useTauriEvent<{ account_id: string; title: string | null }>("app://finished", ({ account_id, title }) => {
+    const next = [{ account: account_id, title, at: Date.now() }, ...loadFinished()].slice(0, 20);
+    localStorage.setItem(STORAGE_FINISHED, JSON.stringify(next));
+    setFinished(next);
+  });
+  return finished;
 }
 
 initTheme();
@@ -94,9 +87,9 @@ export default function App() {
   const [shell, setShell] = useState<ShellState>(initialState);
   const { accounts, activeId } = shell;
   const [tabs, setTabs] = useState<TabStatus[]>([]);
-  const [view, setView] = useState<View | null>(null);
+  const [view, setView] = useState<View>("now");
   const [palette, setPalette] = useState(false);
-  const [sidebarWidth, resizeSidebar] = useSidebarWidth();
+  const finished = useFinished();
 
   // One Muse on screen at a time: the active account.
   const visibleIds = [activeId];
@@ -166,10 +159,12 @@ export default function App() {
   }, [accounts, panes, refreshTabs]);
 
   // Panes are drawn above this interface, so hide them under screens and dialogs.
-  const covered = !!view || palette;
+  const covered = view !== "chat" || palette;
   useEffect(() => void invoke("set_covered", { covered }).catch(console.error), [covered]);
 
   const [approvals] = useCommand<Approvals>("get_approvals", {}, "approvals://changed");
+
+  const pending = approvals?.pending ?? [];
 
   const avatars = useAvatars(tabs);
   const chatOf = (id: string) => tabs.find((t) => t.kind === "chat" && t.account_id === id);
@@ -179,7 +174,7 @@ export default function App() {
 
   /** Put a tab on screen, leaving whatever screen was open. */
   function show(tabId: string, accountId: string) {
-    setView(null);
+    setView("chat");
     if (!visibleIds.includes(accountId)) {
       setShell((prev) => ({ ...prev, activeId: accountId }));
     }
@@ -190,7 +185,7 @@ export default function App() {
     if (accounts.some((a) => a.id === accountId)) show(accountId, accountId);
   });
   function switchTo(accountId: string) {
-    setView(null);
+    setView("chat");
     setShell((prev) => ({ ...prev, activeId: accountId }));
   }
   function newTab(accountId: string) {
@@ -198,11 +193,13 @@ export default function App() {
     void invoke("open_new_tab", { accountId }).catch(console.error);
   }
   function openUrl(url: string) {
-    setView(null);
+    setView("chat");
     void invoke("open_tab", { accountId: activeId, url, show: true }).catch(console.error);
   }
+  /** "Chat" goes to the chat itself, also from one of the Muse's pages. */
   function openView(next: View) {
-    setView((current) => (current === next ? null : next));
+    if (next === "chat" && view === "chat") show(activeId, activeId);
+    else setView(next);
   }
 
   // A notification or Ctrl+Tab wants a tab on screen.
@@ -218,8 +215,8 @@ export default function App() {
   // Ctrl+K and Ctrl+1..9 come from Rust on Linux; this covers other systems.
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && view && !palette) {
-        setView(null);
+      if (e.key === "Escape" && view !== "now" && view !== "chat" && !palette) {
+        setView("chat");
         return;
       }
       if (!(e.ctrlKey || e.metaKey)) return;
@@ -237,6 +234,11 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   });
+
+  // The chat on screen shows its own requests; the rest wait on Now.
+  const seen = view === "chat" && shown?.kind === "chat" && shown.signed_in ? activeId : null;
+  const waiting =
+    pending.filter((r) => !r.account || r.account !== seen).length + tabs.filter((t) => t.attention && !(view === "chat" && t === shown)).length;
 
   const paused = tabs.some((t) => t.takeover);
   const commands: Command[] = [
@@ -271,7 +273,7 @@ export default function App() {
       icon: <Icon name={paused ? "play" : "pause"} />,
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
-    ...(["skills", "usage", "settings", "debug"] as View[]).map((v) => ({
+    ...(["now", "skills", "usage", "settings", "debug"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
@@ -283,18 +285,14 @@ export default function App() {
 
   return (
     <Avatars.Provider value={avatars}>
-    <div className="app" style={{ gridTemplateColumns: `min(${sidebarWidth}px, 50vw) minmax(0, 1fr)` }}>
-      <Sidebar
+    <div className="app">
+      <TopBar
         accounts={accounts}
         activeId={activeId}
-        visibleIds={visibleIds}
         tabs={tabs}
-        approvals={approvals?.pending ?? []}
-        chatOnScreen={!view && shown?.kind === "chat" && shown.signed_in ? activeId : null}
-        width={sidebarWidth}
-        onResize={resizeSidebar}
+        approvals={pending}
+        waiting={waiting}
         view={view}
-        badges={{}}
         onShow={show}
         onNewTab={newTab}
         onView={openView}
@@ -302,6 +300,7 @@ export default function App() {
       />
 
       <main className="content">
+        {view === "now" && <NowView accounts={accounts} tabs={tabs} approvals={pending} finished={finished} onShow={show} />}
         {view === "skills" && <SkillsView accounts={accounts} activeId={activeId} museNameOf={museNameOf} />}
         {view === "usage" && <UsageView accounts={accounts} museNameOf={museNameOf} />}
         {view === "debug" && <DebugView />}
@@ -313,6 +312,7 @@ export default function App() {
               const account: Account = { id: crypto.randomUUID(), label: `Account ${accounts.length + 1}` };
               setShell({ accounts: [...accounts, account], activeId: account.id });
             }}
+            onDebug={() => setView("debug")}
             onRename={(id, label) => setShell({ accounts: accounts.map((a) => (a.id === id ? { ...a, label } : a)), activeId })}
             onRemove={(id) => {
               const rest = accounts.filter((a) => a.id !== id);
@@ -321,7 +321,7 @@ export default function App() {
           />
         )}
         {/* The chat has its own header and covers this whole area (lib.rs). */}
-        {!view && shown?.kind === "page" && (
+        {view === "chat" && shown?.kind === "page" && (
           <div className="toolbars" style={{ height: TOOLBAR_HEIGHT_PX }}>
             <Toolbar accounts={accounts} tab={shown} hue={hueFor(accounts, activeId)} />
           </div>

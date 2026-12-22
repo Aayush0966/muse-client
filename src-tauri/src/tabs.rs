@@ -1,11 +1,11 @@
-// Per-tab state for the sidebar Tabs panel and the pane tab strips. A tab
+// Per-tab state for the bar and the Now screen. A tab
 // is an account's chat (id = account id) or a page tab (pages.rs). Kept per
 // tab: when Muse last acted on it ("Muse is working"), whether the
 // user has taken it over (Muse is then refused there; browser.rs),
 // whether Muse opened it and the user has not looked yet, and a "Muse
 // needs you" request. In memory only; it resets when the app restarts.
 //
-// No polling loop: every change emits `tabs://changed`, and the sidebar
+// No polling loop: every change emits `tabs://changed`, and the app
 // re-reads `get_tabs_status`, scheduling one re-read for when a "working"
 // state expires.
 use std::collections::{BTreeMap, HashMap};
@@ -360,6 +360,11 @@ fn sample_attention(app: &AppHandle, id: &str, working: bool) {
         (track(tab, working, Instant::now()), tab.muse_name.clone())
     })
     .unwrap_or((false, None));
+    if finished {
+        // The Now screen lists what was finished today.
+        let task = super::gateway::service::last_request(app, id);
+        let _ = app.emit_to(tauri::EventTarget::webview("main"), "app://finished", serde_json::json!({"account_id": id, "title": task}));
+    }
     // A Muse waiting for an answer is announced by approvals.rs instead.
     if finished
         && super::agents::settings(app).notify_finished
@@ -735,7 +740,7 @@ mod tests {
     fn newtab_urls_are_recognized() {
         assert!(is_newtab_url(&url::Url::parse("tauri://localhost/newtab.html").unwrap()));
         assert!(is_newtab_url(&url::Url::parse("http://localhost:1420/newtab.html").unwrap()));
-        assert!(is_newtab_url(&url::Url::parse("tauri://localhost/newtab.html?theme=paper").unwrap()));
+        assert!(is_newtab_url(&url::Url::parse("tauri://localhost/newtab.html?theme=ruby").unwrap()));
         assert!(!is_newtab_url(&url::Url::parse("https://muse.ai/").unwrap()));
         assert!(!is_newtab_url(&url::Url::parse("https://example.com/newtab.html").unwrap()));
     }

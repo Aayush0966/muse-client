@@ -2,7 +2,7 @@
 
 A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts in one window, watch what each one is doing, and decide what it may do on your computer.
 
-![A chat with Iris, with her tabs in the sidebar and her steps in the Activity panel](docs/images/chat.webp)
+![The Now screen: a box to start a task, and a card for each Muse](docs/images/now.webp)
 
 <sub>The pictures use sample data.</sub>
 
@@ -15,7 +15,13 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 - Each account has its own private profile, colour and tabs, and stays signed in.
 - One Muse can ask another a question and use the answer.
 
+**Now, on one screen**
+- Start a task with either Muse, see what each one is doing, answer what is waiting and read what was finished today.
+
 **A full chat**
+
+![A chat with Iris, with her steps in the Activity panel](docs/images/chat.webp)
+
 - Attach files, preview what Muse makes, search, dictate, and run code blocks in a sandbox.
 - The Activity panel lists each step while Muse works.
 - Quick ask puts a question to either Muse from any program.
@@ -27,7 +33,7 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 
 **You decide**
 
-![A request for permission waiting in the sidebar while another chat is open](docs/images/approval.webp)
+![Two requests for permission waiting on the Now screen](docs/images/approval.webp)
 
 - Muse asks before it writes a file or runs a command that changes something. You can set a chat to ask less often.
 - Each request shows exactly what will run, and when the request expires.
@@ -36,10 +42,10 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 
 **Comfortable all day**
 
-![Appearance settings in the Paper theme](docs/images/appearance.webp)
+![The Tourmaline, Ruby and Jade themes in Settings](docs/images/themes.webp)
 
-- Seven themes, or one that follows your system.
-- Four text sizes, a compact layout and a sidebar you can resize.
+- Three dark themes with their own artwork and fonts: Tourmaline, Ruby and Jade. Choose in **Settings → Themes**.
+- Four text sizes and a compact layout.
 
 ## Install
 
