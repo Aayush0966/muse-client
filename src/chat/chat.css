@@ -1,16 +1,18 @@
 /* The chat page, in the same tokens as the app (DESIGN.md). */
 @import "../tokens.css";
 
+/* One bar across the window: as tall as the sidebar's search row. */
+:root { --bar: 48px; }
 html, body { height: 100%; margin: 0; }
 body { display: flex; flex-direction: column; background: var(--canvas); color: var(--text); font: 14.5px/1.65 var(--sans); overflow: hidden; -webkit-font-smoothing: antialiased; }
 p, h1, h2, h3, h4, figure, dl, dd { margin: 0; }
 
 /* Who you are talking to, so two panes can't be mistaken for each other. */
 header {
-  position: relative; flex: none; display: flex; align-items: center; gap: 11px; box-sizing: border-box; min-height: 58px; padding: 11px 18px 12px;
+  position: relative; flex: none; display: flex; align-items: center; gap: 11px; box-sizing: border-box; height: var(--bar); padding: 0 18px;
   background: linear-gradient(100deg, color-mix(in srgb, var(--hue) 11%, var(--canvas)), var(--canvas) 62%);
 }
-header .mark { --size: 34px; }
+header .mark { --size: 28px; }
 header .thread { position: absolute; inset: auto 0 0; height: 1px; }
 .tools { display: flex; align-items: center; gap: 2px; min-width: 0; max-width: 56%; }
 #chat-picker { margin-right: 4px; }
@@ -18,7 +20,7 @@ header .thread { position: absolute; inset: auto 0 0; height: 1px; }
 .icon:hover:not(:disabled), .icon[aria-expanded="true"] { background: var(--high); color: var(--text); }
 .icon svg, #send svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .who { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 9px; }
-.who h1 { font: 500 22px/1.2 var(--serif); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.who h1 { font: 500 20px/1.2 var(--serif); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .who span { color: var(--faint); font-size: 12px; white-space: nowrap; }
 /* The one status line: what Muse is doing, in the header, nothing when ready. */
 #state { display: flex; align-items: center; gap: 7px; flex: 0 1 auto; min-width: 0; max-width: 34%; height: 26px; padding: 0 10px; border-radius: var(--r); background: color-mix(in srgb, var(--panel) 80%, transparent); box-shadow: inset 0 0 0 1px var(--line); color: var(--soft); font-size: 12px; font-weight: 550; }
@@ -279,7 +281,7 @@ summary.step-head::-webkit-details-marker { display: none; }
 .approval pre { margin: 0; max-height: 8em; overflow: auto; padding: 8px 10px; border-radius: var(--r); background: var(--canvas); font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 article.found > .body { box-shadow: 0 0 0 2px var(--hue); border-radius: var(--r); }
 
-#search { position: fixed; inset: 58px 0 0; z-index: 5; display: flex; flex-direction: column; gap: 10px; padding: 14px 22px; background: var(--canvas); }
+#search { position: fixed; inset: var(--bar) 0 0; z-index: 5; display: flex; flex-direction: column; gap: 10px; padding: 14px 22px; background: var(--canvas); }
 .search-head, #search-results { width: 100%; max-width: 760px; margin: 0 auto; }
 .search-head { display: flex; gap: 8px; }
 #search-box, #ask input { flex: 1; min-width: 0; height: 36px; padding: 0 12px; border: 1px solid var(--edge); border-radius: var(--r); background: var(--panel); color: var(--text); outline: none; font: inherit; }
@@ -421,7 +423,7 @@ body { box-sizing: border-box; --activity-width: 300px; }
 body.activity-open { padding-right: var(--activity-width); }
 #activity { position: fixed; top: 0; right: 0; bottom: 0; width: var(--activity-width); max-width: 90vw; z-index: 6; display: none; flex-direction: column; background: var(--canvas); border-left: 1px solid var(--line); font-size: 12.5px; color: var(--soft); }
 body.activity-open #activity { display: flex; }
-#activity h2 { padding: 16px 14px 10px; font: 500 16px/1.3 var(--serif); color: var(--text); }
+#activity h2 { display: flex; align-items: center; flex: none; height: var(--bar); padding: 0 14px; font: 500 16px/1.3 var(--serif); color: var(--text); }
 #activity-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 10px 14px; }
 .task { margin-bottom: 8px; border-radius: var(--r); box-shadow: inset 0 0 0 1px var(--line); padding: 2px 4px 4px; }
 .task.running { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 55%, var(--line)); }
@@ -443,8 +445,12 @@ body.activity-open #activity { display: flex; }
 .slow { color: var(--wait); }
 @media (max-width: 819px) {
   body.activity-open { padding-right: 0; }
-  #activity { box-shadow: -16px 0 40px rgb(0 0 0 / 0.22); top: 58px; }
+  #activity { box-shadow: -16px 0 40px rgb(0 0 0 / 0.22); top: var(--bar); }
 }
+
+/* Search covers the chat, not the panel beside it. */
+@media (min-width: 820px) { body.activity-open #search { right: var(--activity-width); } }
+@media (min-width: 1000px) { body.viewer-open #search { right: var(--viewer-width, min(900px, 52vw)); } }
 
 /* HTML widgets and code output (sandbox.ts, run.ts). */
 .widget { align-self: stretch; max-width: 68ch; margin-top: 12px; border-radius: var(--r-l); overflow: hidden; background: var(--panel); box-shadow: inset 0 0 0 1px var(--line); }
