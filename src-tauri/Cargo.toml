@@ -1,6 +1,6 @@
 [package]
 name = "muse-client"
-version = "0.2.20"
+version = "0.2.21"
 description = "Desktop client for Muse"
 edition = "2024"
 
