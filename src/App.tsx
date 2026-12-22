@@ -154,7 +154,7 @@ export default function App() {
 
   const avatars = useAvatars(tabs);
   const chatOf = (id: string) => tabs.find((t) => t.kind === "chat" && t.account_id === id);
-  const shownTab = (id: string) => tabs.find((t) => t.account_id === id && t.shown);
+  const shown = tabs.find((t) => t.account_id === activeId && t.shown);
   const museNameOf = (id: string) => chatOf(id)?.muse_name;
   const nameOf = (id: string) => museDisplayName(accounts.find((a) => a.id === id)?.label ?? "Muse", museNameOf(id));
 
@@ -239,6 +239,13 @@ export default function App() {
     ),
     { key: "new", label: "New tab", hint: "Action", icon: <Icon name="plus" />, run: () => newTab(activeId) },
     {
+      key: "reload-chat",
+      label: `Reload the chat with ${nameOf(activeId)}`,
+      hint: "Action",
+      icon: <Icon name="reload" />,
+      run: () => void invoke("browser_reload", { id: activeId }).catch(console.error),
+    },
+    {
       key: "pause",
       label: paused ? "Let Muse act again" : "Pause Muse everywhere",
       hint: "Action",
@@ -291,15 +298,10 @@ export default function App() {
             }}
           />
         )}
-        {!view && (
+        {/* The chat has its own header and covers this whole area (lib.rs). */}
+        {!view && shown?.kind === "page" && (
           <div className="toolbars" style={{ height: TOOLBAR_HEIGHT_PX }}>
-            <Toolbar
-              accountId={activeId}
-              accounts={accounts}
-              tab={shownTab(activeId)}
-              hue={hueFor(accounts, activeId)}
-              museName={nameOf(activeId)}
-            />
+            <Toolbar accounts={accounts} tab={shown} hue={hueFor(accounts, activeId)} />
           </div>
         )}
       </main>

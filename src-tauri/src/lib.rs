@@ -71,9 +71,10 @@ use url::Url;
 // Width of the React sidebar in logical pixels.
 // Must match SIDEBAR_WIDTH_PX in src/App.tsx.
 const SIDEBAR_WIDTH: f64 = 256.0;
-// Height of the toolbar the shell draws above each pane.
-// Must match TABSTRIP_HEIGHT_PX in src/App.tsx.
-const TABSTRIP_HEIGHT: f64 = 48.0;
+// Height of the toolbar the shell draws above a page tab. The chat has its
+// own header, so it gets the full height.
+// Must match TOOLBAR_HEIGHT_PX in src/storage.ts.
+const TOOLBAR_HEIGHT: f64 = 48.0;
 const MUSE_URL: &str = "https://muse.ai";
 
 #[derive(Deserialize, Clone)]
@@ -262,8 +263,9 @@ fn install_shortcuts(window: &Window) {
     });
 }
 
-/// Bounds of the content area (everything right of the sidebar), in logical pixels.
-fn content_bounds(window: &Window) -> Result<Rect, String> {
+/// Where a tab goes, in logical pixels: right of the sidebar, and under the
+/// toolbar if it is a page tab.
+fn content_bounds(window: &Window, tab: &str) -> Result<Rect, String> {
     let size = window.inner_size().map_err(|e| e.to_string())?;
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let logical = size.to_logical::<f64>(scale);
@@ -277,10 +279,15 @@ fn content_bounds(window: &Window) -> Result<Rect, String> {
         .and_then(|size| *size)
         .unwrap_or((room_width, room_height));
     let width = (room_width - SIDEBAR_WIDTH).max(1.0);
+    let top = top_of(tab);
     Ok(Rect {
-        position: Position::Logical(LogicalPosition::new(SIDEBAR_WIDTH, TABSTRIP_HEIGHT)),
-        size: Size::Logical(LogicalSize::new(width, (room_height - TABSTRIP_HEIGHT).max(1.0))),
+        position: Position::Logical(LogicalPosition::new(SIDEBAR_WIDTH, top)),
+        size: Size::Logical(LogicalSize::new(width, (room_height - top).max(1.0))),
     })
+}
+
+fn top_of(tab: &str) -> f64 {
+    if pages::is_page_id(tab) { TOOLBAR_HEIGHT } else { 0.0 }
 }
 
 /// Lay out the pane. It shows the visible account's shown tab (the chat or a page tab, pages.rs); every other
@@ -309,7 +316,7 @@ fn layout_visible(app: &tauri::AppHandle) -> Result<(), String> {
     for account in visible.iter().take(1) {
         let tab = pages::shown_tab(app, account);
         if let Some(wv) = app.get_webview(&webview_label(&tab)) {
-            wv.set_bounds(content_bounds(&window)?).map_err(|e| e.to_string())?;
+            wv.set_bounds(content_bounds(&window, &tab)?).map_err(|e| e.to_string())?;
             let _ = if covered { wv.hide() } else { wv.show() };
         }
         on_screen.push(tab);
@@ -440,7 +447,7 @@ pub(crate) fn ensure_chat(app: &tauri::AppHandle, id: &str) -> Result<(), String
     // The Gadget proof of concept stands a public page in for the chat.
     if cfg!(target_os = "linux") && std::env::var("MUSE_CLIENT_GADGET").as_deref() == Ok("1") {
         let url: Url = "https://example.com/".parse().map_err(|e: url::ParseError| e.to_string())?;
-        let bounds = content_bounds(&window)?;
+        let bounds = content_bounds(&window, &id)?;
         let wv = window
             .add_child(tab_builder(app, &id, &id, WebviewUrl::External(url))?, bounds.position, bounds.size)
             .map_err(|e| e.to_string())?;
@@ -470,7 +477,7 @@ fn open_chat(window: &Window, id: &str) -> Result<(), String> {
     if let Some(shell) = shell_view(window) {
         builder = builder.with_related_view(shell);
     }
-    let bounds = content_bounds(window)?;
+    let bounds = content_bounds(window, id)?;
     let wv = window
         .add_child(builder, bounds.position, bounds.size)
         .map_err(|e| e.to_string())?;

@@ -4,7 +4,7 @@ export const STORAGE_ACCOUNTS = "muse-client.accounts";
 export const STORAGE_ACTIVE = "muse-client.activeId";
 // Must match SIDEBAR_WIDTH in src-tauri/src/lib.rs.
 export const SIDEBAR_WIDTH_PX = 256;
-// Must match TABSTRIP_HEIGHT in src-tauri/src/lib.rs.
+// Over page tabs only. Must match TOOLBAR_HEIGHT in src-tauri/src/lib.rs.
 export const TOOLBAR_HEIGHT_PX = 48;
 
 export function loadAccounts(): Account[] {

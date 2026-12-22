@@ -156,7 +156,7 @@ pub(crate) fn open_url(
     let window = app.get_window("main").ok_or("main window is gone")?;
     let state = app.state::<AppState>();
     let id = next_id(app);
-    let bounds = super::content_bounds(&window)?;
+    let bounds = super::content_bounds(&window, &id)?;
     let wv = window
         .add_child(
             super::tab_builder(app, &id, &account, webview_url)?,
@@ -241,7 +241,7 @@ pub(crate) fn wake(app: &AppHandle, tab: &str) -> Result<(), String> {
     if app.get_webview(&super::webview_label(tab)).is_none() {
         let url = web_url(&raw)?;
         let window = app.get_window("main").ok_or("main window is gone")?;
-        let bounds = super::content_bounds(&window)?;
+        let bounds = super::content_bounds(&window, tab)?;
         let wv = window
             .add_child(super::tab_builder(app, tab, &page.account, WebviewUrl::External(url))?, bounds.position, bounds.size)
             .map_err(|e| e.to_string())?;

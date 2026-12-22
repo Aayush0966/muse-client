@@ -16,6 +16,7 @@ Direction chosen by the owner: **dark studio**. Filtered with
 | Amber means "needs you" and nothing else | The one thing worth interrupting for must not be confused with an identity colour. |
 | Newsreader for headings and Muse names, Figtree for everything else | A Muse is someone you talk to, so its name is set like a name; controls stay plain and legible. |
 | Radii: 6 small controls, 9 controls, 12 containers, 18 composer and dialogs | Shape grows with the size of the thing; nothing is a pill by default. |
+| One bar, 48 px, across the window; only page tabs add an address bar | A chat has nowhere to go back to, and its name belongs on screen once beside the sidebar, not twice. |
 | Shadow only on the composer and dialogs | Those two float above content. |
 | Motion: 140 ms colour and position changes, plus a line that sweeps briefly when a Muse starts working and stays lit until it stops | Motion answers an action or reports a real state. |
 
