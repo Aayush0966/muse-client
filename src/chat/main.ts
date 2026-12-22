@@ -9,6 +9,7 @@ import "@fontsource-variable/newsreader/wght-italic.css";
 import { hueFor, STORAGE_ACCOUNTS } from "../storage";
 import type { Account, Approval as LocalQuestion } from "../types";
 import { initTheme } from "../theme";
+import { ALLOW, ALWAYS, answerKey, DENY, expiry, inView, KEYS, READ_MS, SESSION } from "../approval";
 import { createAttachments, size, type Attachment } from "./attach";
 import { createChats, type ChatTab } from "./chats";
 import { copyButton, el, linksIn, markdown, setRunner } from "./markdown";
@@ -55,7 +56,7 @@ type Message = {
 };
 type Source = { id: string; label: string };
 type Decision = { kind: string; label: string; scope: string | null };
-type Approval = { id: string; title: string; summary: string; details: [string, string][]; options: Decision[]; target: string | null };
+type Approval = { id: string; title: string; summary: string; details: [string, string][]; options: Decision[]; target: string | null; expires_at_ms: number | null };
 type ApprovalMode = "ask" | "routine" | "all";
 type View = {
   session: string | null;
@@ -817,86 +818,133 @@ function sendingView(entry: Pending): HTMLElement {
   return node;
 }
 
-/** A tool on this computer wants a yes or no. */
-function questionView(question: LocalQuestion): HTMLElement {
+type Choice = { label: string; kind: "allow" | "deny" | "wider"; title?: string; act: () => Promise<unknown> };
+
+/** One permission card. Everywhere the same: the one-time yes, the no, then
+    anything wider, quieter (approval.ts). */
+function permission(title: string, body: HTMLElement[], choices: Choice[], expires: number | null): { node: HTMLElement; press: (kind: "allow" | "deny") => void } {
   const node = el("section", "approval");
-  node.append(el("strong", "", `${museName()} wants to run: ${question.title}`), el("pre", "", question.detail));
   const row = el("div", "choices");
-  const answer = (label: string, allow: boolean, always: boolean) => {
-    const button = el("button", `chip${allow && !always ? " allow" : ""}`, label);
+  const buttons = new Map<Choice, HTMLButtonElement>();
+  const rank = { allow: 0, deny: 1, wider: 2 };
+  const pick = (choice: Choice) => {
+    if ([...buttons.values()].some((b) => b.disabled)) return;
+    buttons.forEach((b) => (b.disabled = true));
+    choice.act().catch((e) => {
+      buttons.forEach((b) => (b.disabled = false));
+      problem(e);
+    });
+  };
+  for (const choice of [...choices].sort((a, b) => rank[a.kind] - rank[b.kind])) {
+    // Only the one-time yes stands out; wider ones are a deliberate pick.
+    const button = el("button", `chip${choice.kind === "allow" ? " allow" : choice.kind === "wider" ? " quiet-chip" : ""}`, choice.label);
     button.type = "button";
+    if (choice.title) button.title = choice.title;
     button.addEventListener("click", (event) => {
       // Only a real click: a script driving this page cannot approve.
-      if (!event.isTrusted) return;
-      row.querySelectorAll("button").forEach((b) => (b.disabled = true));
-      invoke("chat_local_decide", { request: question.id, allow, always }).catch(problem);
+      if (event.isTrusted) pick(choice);
     });
+    buttons.set(choice, button);
     row.append(button);
+  }
+  node.append(el("strong", "", title), ...body, row);
+  if (expires) {
+    const left = el("span", "approval-left", expiry(expires));
+    left.dataset.expires = String(expires);
+    node.append(left);
+  }
+  return {
+    node,
+    press: (kind) => {
+      const choice = choices.find((c) => c.kind === kind);
+      if (choice) pick(choice);
+    },
   };
-  answer("Allow once", true, false);
-  if (question.always) answer("Always allow", true, true);
-  // Only this exact command, until the app restarts (shell.rs).
-  if (question.session) answer("Allow this exact command for this session", true, true);
-  answer("Don't allow", false, false);
-  node.append(row);
-  return node;
 }
+
+/** A tool on this computer wants a yes or no. */
+function questionView(question: LocalQuestion) {
+  const answer = (allow: boolean, always: boolean) => () => invoke("chat_local_decide", { request: question.id, allow, always });
+  const choices: Choice[] = [
+    { label: ALLOW, kind: "allow", act: answer(true, false) },
+    { label: DENY, kind: "deny", act: answer(false, false) },
+  ];
+  if (question.always) choices.push({ label: ALWAYS, kind: "wider", act: answer(true, true) });
+  // Only this exact command, until the app restarts (shell.rs).
+  if (question.session) choices.push({ label: SESSION, kind: "wider", act: answer(true, true) });
+  return permission(`${museName()} wants to run: ${question.title}`, [el("pre", "", question.detail)], choices, question.expires_at);
+}
+
+/** Something Muse's own server holds until the user decides. */
+function approvalView(approval: Approval) {
+  const body: HTMLElement[] = [];
+  if (approval.summary) body.push(el("p", "", approval.summary));
+  const list = el("dl");
+  for (const [label, value] of approval.details) list.append(el("dt", "", label), el("dd", "", value));
+  body.push(list);
+  // The one-time yes, found as Approval::once does (gateway/chat.rs).
+  const yes =
+    approval.options.find((o) => /^(allow|approve)_once$/.test(o.kind)) ??
+    approval.options.find((o) => !o.scope && /^(allow|approve)$/.test(o.kind));
+  const choices = approval.options.map((option): Choice => {
+    const no = !option.scope && /^(deny|reject)/.test(option.kind);
+    return {
+      // Muse's own words, except for the two that mean the same everywhere.
+      label: option.kind === "allow_once" ? ALLOW : no && option.kind === "deny" ? DENY : option.label,
+      kind: option === yes ? "allow" : no ? "deny" : "wider",
+      act: () => invoke("chat_decide", { approval: approval.id, kind: option.kind, scope: option.scope }),
+    };
+  });
+  // Remembered across chats and restarts, for this Muse only; Settings
+  // lists and removes them.
+  if (approval.target && approval.options.some((o) => /^(allow|approve|accept|confirm|grant)/i.test(o.kind))) {
+    const what = approval.target === approval.title ? "requests like this" : approval.target;
+    choices.push({
+      label: `Always allow ${what}`,
+      kind: "wider",
+      title: `Allow this now, and from now on let ${museName()} do ${what} without asking. Settings → Always allowed removes it.`,
+      act: () =>
+        invoke<string>("chat_always_allow", { approval: approval.id }).then((target) =>
+          notice(`${museName()} will no longer ask before using ${target}.`),
+        ),
+    });
+  }
+  return permission(approval.title, body, choices, approval.expires_at_ms ? approval.expires_at_ms / 1000 : null);
+}
+
+/** The card the keys answer, and since when it has been the first. */
+let firstCard: { id: string; since: number; press: (kind: "allow" | "deny") => void } | null = null;
 
 function drawApprovals(approvals: Approval[], questions: LocalQuestion[]) {
   const holder = $("approvals");
   const key = JSON.stringify([approvals, questions]);
   if (holder.dataset.key === key) return;
   holder.dataset.key = key;
-  holder.replaceChildren(
-    ...questions.map(questionView),
-    ...approvals.map((approval) => {
-      const node = el("section", "approval");
-      node.append(el("strong", "", approval.title));
-      if (approval.summary) node.append(el("p", "", approval.summary));
-      const list = el("dl");
-      for (const [label, value] of approval.details) list.append(el("dt", "", label), el("dd", "", value));
-      node.append(list);
-      const row = el("div", "choices");
-      for (const option of approval.options) {
-        // Only the one-time yes stands out; wider ones are a deliberate pick.
-        const button = el("button", `chip${option.kind === "allow_once" ? " allow" : ""}`, option.label);
-        button.type = "button";
-        button.addEventListener("click", (event) => {
-          // Only a real click: a script driving this page cannot approve.
-          if (!event.isTrusted) return;
-          row.querySelectorAll("button").forEach((b) => (b.disabled = true));
-          invoke("chat_decide", { approval: approval.id, kind: option.kind, scope: option.scope }).catch((e) => {
-            row.querySelectorAll("button").forEach((b) => (b.disabled = false));
-            problem(e);
-          });
-        });
-        row.append(button);
-      }
-      // Remembered across chats and restarts, for this Muse only; Settings
-      // lists and removes them.
-      if (approval.target && approval.options.some((o) => /^(allow|approve|accept|confirm|grant)/i.test(o.kind))) {
-        const what = approval.target === approval.title ? "requests like this" : approval.target;
-        const always = el("button", "chip quiet-chip", `Always allow ${what}`);
-        always.type = "button";
-        always.title = `Allow this now, and from now on let ${museName()} do ${what} without asking. Settings → Always allowed removes it.`;
-        always.addEventListener("click", (event) => {
-          if (!event.isTrusted) return;
-          row.querySelectorAll("button").forEach((b) => (b.disabled = true));
-          invoke<string>("chat_always_allow", { approval: approval.id }).then(
-            (target) => notice(`${museName()} will no longer ask before using ${target}.`),
-            (e) => {
-              row.querySelectorAll("button").forEach((b) => (b.disabled = false));
-              problem(e);
-            },
-          );
-        });
-        row.append(always);
-      }
-      node.append(row);
-      return node;
-    }),
-  );
+  const cards = [
+    ...questions.map((q) => ({ id: `local-${q.id}`, ...questionView(q) })),
+    ...approvals.map((a) => ({ id: a.id, ...approvalView(a) })),
+  ];
+  holder.replaceChildren(...cards.map((c) => c.node));
+  const first = cards[0];
+  firstCard = first ? { id: first.id, press: first.press, since: firstCard?.id === first.id ? firstCard.since : Date.now() } : null;
+  first?.node.querySelector(".chip.allow")?.append(el("kbd", "", KEYS.allow));
+  first?.node.querySelector(".chip:not(.allow, .quiet-chip)")?.append(el("kbd", "", KEYS.deny));
 }
+
+window.addEventListener("keydown", (event) => {
+  const said = firstCard && answerKey(event);
+  if (!said) return;
+  event.preventDefault();
+  const card = $("approvals").firstElementChild;
+  if (!inView(card)) {
+    // Show it first; the next press can answer it.
+    card?.scrollIntoView({ block: "center" });
+    firstCard!.since = Date.now();
+  } else if (Date.now() - firstCard!.since >= READ_MS) firstCard!.press(said);
+});
+setInterval(() => {
+  for (const node of document.querySelectorAll<HTMLElement>("[data-expires]")) node.textContent = expiry(Number(node.dataset.expires));
+}, 1000);
 
 /** Logins already on this computer. */
 let sources: Source[] = [];
@@ -1415,8 +1463,13 @@ function showActivity(open: boolean) {
   document.body.classList.toggle("activity-open", open);
   $("activity-toggle").setAttribute("aria-expanded", String(open));
 }
-const activityChoice = localStorage.getItem("muse.activity");
-showActivity(activityChoice ? activityChoice === "open" : window.innerWidth >= 820);
+const activityChoice = () => localStorage.getItem("muse.activity");
+const roomy = window.matchMedia("(min-width: 820px)");
+showActivity(activityChoice() ? activityChoice() === "open" : roomy.matches);
+// A smaller window or larger text must not leave it lying over the chat.
+roomy.addEventListener("change", () => {
+  if (!activityChoice()) showActivity(roomy.matches);
+});
 $("activity-toggle").addEventListener("click", () => {
   const open = !document.body.classList.contains("activity-open");
   localStorage.setItem("muse.activity", open ? "open" : "closed");

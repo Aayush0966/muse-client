@@ -15,12 +15,13 @@ import {
   loadAccounts,
   museDisplayName,
   shortUrl,
-  SIDEBAR_WIDTH_PX,
+  SIDEBAR,
   STORAGE_ACCOUNTS,
   STORAGE_ACTIVE,
+  STORAGE_SIDEBAR,
   TOOLBAR_HEIGHT_PX,
 } from "./storage";
-import type { Account, Approvals, TabStatus, View } from "./types";
+import type { Account, Approvals, Settings, TabStatus, View } from "./types";
 import { SettingsView } from "./views/SettingsView";
 import { initTheme } from "./theme";
 import { SkillsView } from "./views/SkillsView";
@@ -70,6 +71,23 @@ function useAvatars(tabs: TabStatus[]) {
   return pictures;
 }
 
+/** The sidebar's width: dragged here, kept in the settings, and mirrored so
+    the first paint is right. Rust moves the pane beside it (lib.rs). */
+function useSidebarWidth() {
+  const [width, setWidth] = useState(() => Number(localStorage.getItem(STORAGE_SIDEBAR)) || SIDEBAR.usual);
+  const [settings] = useCommand<Settings>("get_settings", {}, "settings://changed");
+  useEffect(() => {
+    if (settings?.sidebar_width) setWidth(settings.sidebar_width);
+  }, [settings]);
+  const resize = (next: number, done: boolean) => {
+    const to = Math.round(Math.min(SIDEBAR.max, Math.max(SIDEBAR.min, next)));
+    setWidth(to);
+    if (done) localStorage.setItem(STORAGE_SIDEBAR, String(to));
+    void invoke("set_sidebar_width", { width: to, done }).catch(console.error);
+  };
+  return [width, resize] as const;
+}
+
 initTheme();
 
 export default function App() {
@@ -78,6 +96,7 @@ export default function App() {
   const [tabs, setTabs] = useState<TabStatus[]>([]);
   const [view, setView] = useState<View | null>(null);
   const [palette, setPalette] = useState(false);
+  const [sidebarWidth, resizeSidebar] = useSidebarWidth();
 
   // One Muse on screen at a time: the active account.
   const visibleIds = [activeId];
@@ -264,13 +283,16 @@ export default function App() {
 
   return (
     <Avatars.Provider value={avatars}>
-    <div className="app" style={{ gridTemplateColumns: `${SIDEBAR_WIDTH_PX}px minmax(0, 1fr)` }}>
+    <div className="app" style={{ gridTemplateColumns: `min(${sidebarWidth}px, 50vw) minmax(0, 1fr)` }}>
       <Sidebar
         accounts={accounts}
         activeId={activeId}
         visibleIds={visibleIds}
         tabs={tabs}
         approvals={approvals?.pending ?? []}
+        chatOnScreen={!view && shown?.kind === "chat" && shown.signed_in ? activeId : null}
+        width={sidebarWidth}
+        onResize={resizeSidebar}
         view={view}
         badges={{}}
         onShow={show}

@@ -8,6 +8,7 @@ import { listen } from "@tauri-apps/api/event";
 export type Theme = { id: string; label: string; about: string; swatch: [string, string, string] };
 
 export const THEMES: Theme[] = [
+  { id: "system", label: "Match system", about: "Studio when it is dark, Paper when it is light.", swatch: ["#0e0f14", "#8f90a3", "#f6f6f4"] },
   { id: "studio", label: "Studio", about: "The original dark studio.", swatch: ["#0e0f14", "#1c1e27", "#eeedf3"] },
   { id: "oled", label: "OLED black", about: "Pure black for OLED screens.", swatch: ["#000000", "#121215", "#f4f4f5"] },
   { id: "forest", label: "Deep green", about: "Dark green, easy at night.", swatch: ["#0b120e", "#17241b", "#a8e0b8"] },
@@ -18,28 +19,42 @@ export const THEMES: Theme[] = [
 ];
 
 const KEY = "muse-client.theme";
+const DENSITY = "muse-client.compact";
 export const isTheme = (id: unknown): id is string => THEMES.some((t) => t.id === id);
 
-export function applyTheme(id: string) {
-  const theme = isTheme(id) ? id : "studio";
-  document.documentElement.dataset.theme = theme;
+const daylight = window.matchMedia("(prefers-color-scheme: light)");
+
+/** Paint what is remembered on this computer. */
+function paint() {
+  let theme = "studio";
+  let compact = false;
   try {
-    localStorage.setItem(KEY, theme);
+    theme = localStorage.getItem(KEY) ?? theme;
+    compact = localStorage.getItem(DENSITY) === "true";
   } catch {
-    // The Rust setting still carries it.
+    // The defaults will do until the settings load.
   }
+  if (!isTheme(theme)) theme = "studio";
+  document.documentElement.dataset.theme = theme === "system" ? (daylight.matches ? "paper" : "studio") : theme;
+  document.documentElement.dataset.density = compact ? "compact" : "comfortable";
 }
 
-/** Paint the cached theme at once, then follow the saved setting. */
+/** Paint the cached look at once, then follow the saved settings. */
 export function initTheme() {
-  try {
-    applyTheme(localStorage.getItem(KEY) ?? "studio");
-  } catch {
-    applyTheme("studio");
-  }
+  paint();
+  daylight.addEventListener("change", paint);
+  // A chat may not read the settings (its commands are limited), so it
+  // follows what the interface remembers here.
+  window.addEventListener("storage", (e) => {
+    if (e.key === KEY || e.key === DENSITY) paint();
+  });
   const sync = () =>
-    void invoke<{ theme?: string }>("get_settings")
-      .then((s) => applyTheme(s.theme ?? "studio"))
+    void invoke<{ theme?: string; compact?: boolean }>("get_settings")
+      .then((s) => {
+        localStorage.setItem(KEY, s.theme ?? "studio");
+        localStorage.setItem(DENSITY, String(!!s.compact));
+        paint();
+      })
       .catch(() => {});
   sync();
   void listen("settings://changed", sync).catch(() => {});

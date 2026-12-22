@@ -84,7 +84,7 @@ select.field {
 .empty { color: var(--faint); padding: 18px 20px; border: 1px dashed var(--edge); border-radius: var(--r-l); line-height: 1.6; }
 
 /* ----------------------------------------------------------- sidebar ---- */
-.sidebar { display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-right: 1px solid var(--line); user-select: none; }
+.sidebar { position: relative; display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-right: 1px solid var(--line); user-select: none; }
 .side-head { display: flex; align-items: center; gap: 2px; height: 48px; padding: 0 10px; flex: none; }
 .search {
   flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 6px 0 10px; margin-right: 4px;
@@ -145,7 +145,8 @@ select.field {
 .favicon.blank { display: grid; place-items: center; background: var(--high); color: var(--soft); font-size: 9px; font-weight: 700; line-height: 1; text-transform: uppercase; }
 
 .needs { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
-.needs h2 { font: 500 15px var(--serif); color: var(--wait); padding: 0 2px; }
+.needs h2 { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font: 500 15px var(--serif); color: var(--wait); padding: 0 2px; }
+.needs h2 span { color: var(--faint); font: 11px var(--sans); white-space: nowrap; }
 .need {
   display: flex; flex-direction: column; gap: 6px; padding: 11px 12px; border-radius: var(--r-l);
   background: color-mix(in srgb, var(--wait) 9%, var(--panel));
@@ -157,14 +158,37 @@ select.field {
 .need-detail { color: var(--soft); font-size: 12px; white-space: pre-wrap; max-height: 96px; overflow-y: auto; overflow-wrap: anywhere; user-select: text; }
 .need-detail.code { font: 11px/1.55 var(--mono); background: var(--canvas); border-radius: var(--r-s); padding: 6px 8px; }
 .need-actions { display: flex; gap: 5px; }
+.need > .need-actions .button { flex: 1; padding: 0 8px; }
+.need-wider { padding: 3px 0; border-radius: var(--r-s); color: var(--soft); font-size: 12px; }
+.need-wider:hover { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+.need-foot { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; color: var(--faint); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .need-actions .button { height: 28px; padding: 0 11px; font-size: 12px; }
-.need-go { font-size: 12px; color: var(--wait); font-weight: 650; }
+.need-go { flex: none; font-size: 12px; color: var(--wait); font-weight: 650; }
+.need-foot .need-go:hover { text-decoration: underline; text-underline-offset: 3px; }
 
 .side-nav { flex: none; display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; padding: 8px 6px 10px; border-top: 1px solid var(--line); }
 .side-nav button { position: relative; display: flex; flex-direction: column; align-items: center; gap: 4px; min-height: 48px; justify-content: center; border-radius: var(--r); color: var(--faint); font-size: 11px; font-weight: 550; transition: background var(--move), color var(--move); }
 .side-nav button:hover { background: var(--raised); color: var(--soft); }
 .side-nav button.on { background: var(--high); color: var(--text); }
 .badge { position: absolute; top: 4px; right: 8px; min-width: 16px; padding: 0 4px; border-radius: 8px; background: var(--wait); color: var(--ink-on-hue); font-size: 10px; font-weight: 750; line-height: 16px; text-align: center; }
+
+.side-edge { position: absolute; z-index: 2; top: 0; right: 0; bottom: 0; width: 6px; cursor: ew-resize; touch-action: none; transition: background var(--move); }
+.side-edge:hover, .side-edge:active { background: color-mix(in srgb, var(--focus) 45%, transparent); }
+.side-edge:focus-visible { outline-offset: -2px; }
+
+/* Compact layout (Settings > Appearance). */
+[data-density="compact"] body { line-height: 1.4; }
+[data-density="compact"] .side-scroll { gap: 4px; padding-top: 4px; }
+[data-density="compact"] .row-main { padding-top: 5px; padding-bottom: 5px; }
+[data-density="compact"] .muse-head .mark { --size: 28px !important; }
+[data-density="compact"] .tab .row-main { padding-top: 3px; padding-bottom: 3px; }
+[data-density="compact"] .side-nav { padding: 4px 6px; }
+[data-density="compact"] .side-nav button { min-height: 40px; gap: 2px; }
+[data-density="compact"] .page-column { padding-top: 26px; gap: 22px; }
+[data-density="compact"] .page-head { padding-bottom: 14px; }
+[data-density="compact"] .page-head h1 { font-size: 32px; }
+[data-density="compact"] .item { padding: 9px 14px; }
+[data-density="compact"] .palette-list button { min-height: 30px; padding: 3px 12px; }
 
 /* ----------------------------------------------------------- toolbar ---- */
 .toolbars { display: flex; flex: none; }

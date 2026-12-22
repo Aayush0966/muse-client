@@ -735,6 +735,7 @@ mod tests {
     fn newtab_urls_are_recognized() {
         assert!(is_newtab_url(&url::Url::parse("tauri://localhost/newtab.html").unwrap()));
         assert!(is_newtab_url(&url::Url::parse("http://localhost:1420/newtab.html").unwrap()));
+        assert!(is_newtab_url(&url::Url::parse("tauri://localhost/newtab.html?theme=paper").unwrap()));
         assert!(!is_newtab_url(&url::Url::parse("https://muse.ai/").unwrap()));
         assert!(!is_newtab_url(&url::Url::parse("https://example.com/newtab.html").unwrap()));
     }

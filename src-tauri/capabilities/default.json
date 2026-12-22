@@ -41,6 +41,7 @@
     "allow-set-skill-enabled",
     "allow-get-settings",
     "allow-set-settings",
+    "allow-set-sidebar-width",
     "allow-open-agent-folder",
     "allow-light-status",
     "allow-light-sign-in",

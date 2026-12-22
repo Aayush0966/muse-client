@@ -65,6 +65,27 @@ pub(crate) struct Settings {
     /// Appearance theme id (src/theme.ts); "studio" is the original dark.
     #[serde(default = "default_theme")]
     pub(crate) theme: String,
+    /// Interface and chat zoom, in percent. Websites keep their own size.
+    pub(crate) text_size: u32,
+    /// Tighter spacing (data-density in tokens.css).
+    pub(crate) compact: bool,
+    /// The sidebar's width at 100% text size.
+    pub(crate) sidebar_width: u32,
+}
+
+pub(crate) const SIDEBAR_WIDTH: u32 = 256;
+
+impl Settings {
+    /// Keep the window usable whatever was saved or sent.
+    fn bounded(mut self) -> Self {
+        self.text_size = self.text_size.clamp(80, 150);
+        self.sidebar_width = self.sidebar_width.clamp(200, 420);
+        self
+    }
+
+    pub(crate) fn zoom(&self) -> f64 {
+        f64::from(self.text_size) / 100.0
+    }
 }
 
 fn default_theme() -> String {
@@ -73,7 +94,7 @@ fn default_theme() -> String {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { notify_approvals: true, notify_finished: true, keep_running: false, app_tools: true, allowed_folders: Vec::new(), desktop_access: false, shell_access: false, theme: default_theme() }
+        Settings { notify_approvals: true, notify_finished: true, keep_running: false, app_tools: true, allowed_folders: Vec::new(), desktop_access: false, shell_access: false, theme: default_theme(), text_size: 100, compact: false, sidebar_width: SIDEBAR_WIDTH }
     }
 }
 
@@ -113,7 +134,10 @@ pub(crate) fn load(app: &AppHandle) {
         .and_then(|d| std::fs::read_to_string(d.join(STATE_FILE)).ok())
         .and_then(|t| serde_json::from_str::<Saved>(&t).ok())
     {
-        let _ = with(app, |s| *s = saved);
+        let _ = with(app, |s| {
+            *s = saved;
+            s.settings = s.settings.clone().bounded();
+        });
     }
     seed_library(app);
     persist(app);
@@ -169,8 +193,10 @@ pub(crate) fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(),
     settings.allowed_folders = folders;
     let shell_was_on = self::settings(&app).shell_access;
     let shell_off = shell_was_on && !settings.shell_access;
-    with(&app, |s| s.settings = settings)?;
+    with(&app, |s| s.settings = settings.bounded())?;
     persist(&app);
+    super::apply_zoom(&app);
+    super::layout_visible(&app)?;
     if shell_off {
         // The kill switch: jobs stop and session approvals are forgotten.
         crate::shell::forget_sessions();
@@ -180,6 +206,23 @@ pub(crate) fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(),
     crate::gateway::service::publish_all(&app);
     use tauri::Emitter;
     let _ = app.emit("settings://changed", ());
+    Ok(())
+}
+
+/// The sidebar's edge is being dragged: move the pane with it. Saved once,
+/// when the drag is `done`.
+#[tauri::command]
+pub(crate) fn set_sidebar_width(app: AppHandle, width: u32, done: bool) -> Result<(), String> {
+    with(&app, |s| {
+        s.settings.sidebar_width = width;
+        s.settings = s.settings.clone().bounded();
+    })?;
+    super::layout_visible(&app)?;
+    if done {
+        persist(&app);
+        use tauri::Emitter;
+        let _ = app.emit("settings://changed", ());
+    }
     Ok(())
 }
 
@@ -486,6 +529,16 @@ pub(crate) fn open_agent_folder(app: AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn older_settings_load_and_sizes_stay_usable() {
+        // Saved before these settings existed: the rest is kept.
+        let old: super::Settings = serde_json::from_str(r#"{"keep_running":true,"theme":"paper"}"#).unwrap();
+        assert!(old.keep_running && !old.compact);
+        assert_eq!((old.text_size, old.sidebar_width, old.zoom()), (100, super::SIDEBAR_WIDTH, 1.0));
+        let wild = super::Settings { text_size: 9000, sidebar_width: 0, ..old }.bounded();
+        assert_eq!((wild.text_size, wild.sidebar_width), (150, 200));
+    }
+
     #[test]
     fn bundled_agent_skills_are_complete() {
         use crate::library::{AGENT_SKILLS, SOURCES};

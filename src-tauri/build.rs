@@ -34,6 +34,7 @@ const COMMANDS: &[&str] = &[
     "set_skill_enabled",
     "get_settings",
     "set_settings",
+    "set_sidebar_width",
     "open_agent_folder",
     "subscribe",
     "send_message",
