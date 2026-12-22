@@ -4,7 +4,10 @@
 // no network and no access to the user's files (src-tauri/src/run.rs).
 import { invoke } from "@tauri-apps/api/core";
 import { el } from "./markdown";
-import { htmlFrame } from "./sandbox";
+import { LiveText, liveFrame, usesNetwork } from "./sandbox";
+
+const htmlFrame = (html: string, opts: { resized: (by: number, frame: HTMLElement) => void; label: string }) =>
+  liveFrame({ ...opts, feed: new LiveText(html).feed, page: usesNetwork(html) });
 
 const PAGE = new Set(["html", "htm", "xhtml"]);
 const SVG = new Set(["svg"]);
@@ -29,7 +32,7 @@ function scriptPage(code: string): string {
 type Ran = { stdout: string; stderr: string; code: number | null; timed_out: boolean; ms: number };
 
 /** Run `code` and return what shows its result. `resized` keeps the chat scrolled. */
-export function run(code: string, lang: string, resized: () => void): HTMLElement {
+export function run(code: string, lang: string, resized: (by: number, frame: HTMLElement) => void): HTMLElement {
   const l = norm(lang);
   if (PAGE.has(l)) return htmlFrame(code, { resized, label: "Output · runs in isolation" });
   if (SVG.has(l)) return htmlFrame(`<!doctype html><body style="margin:0">${code}</body>`, { resized, label: "Output · runs in isolation" });
@@ -47,13 +50,13 @@ export function run(code: string, lang: string, resized: () => void): HTMLElemen
       if (ran.stderr) body.append(el("span", "run-err", ran.stdout && !ran.stdout.endsWith("\n") ? `\n${ran.stderr}` : ran.stderr));
       if (!ran.stdout && !ran.stderr) body.append(el("span", "faint", "(printed nothing)"));
       out.classList.toggle("failed", ran.code !== 0);
-      resized();
+      resized(0, out);
     },
     (error) => {
       head.textContent = "Could not run";
       body.textContent = String(error);
       out.classList.add("failed");
-      resized();
+      resized(0, out);
     },
   );
   return out;

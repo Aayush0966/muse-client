@@ -31,7 +31,7 @@ const PAGE_SIZE: u32 = 40;
 const MAX_PAGE: u32 = 200;
 /// Muse often adds files a while after its text.
 const SETTLE: Duration = Duration::from_secs(8);
-const MAX_PREVIEW: usize = 25 * 1024 * 1024;
+const MAX_AVATAR: usize = 25 * 1024 * 1024;
 /// A status not repeated for this long is stale.
 /// A busy status stands until an idle status replaces it; this only
 /// guards a missed idle event. Ten minutes hid long subagent runs:
@@ -249,7 +249,7 @@ async fn keep_avatar(gateway: &Gateway, id: &str, identity: &Value) {
     }
     let Some(route) = chat::media_path(path) else { return };
     if let Ok(bytes) = gateway.media(route).await {
-        if bytes.len() <= MAX_PREVIEW && login::write_private(&avatar_file(id), bytes).is_ok() {
+        if bytes.len() <= MAX_AVATAR && login::write_private(&avatar_file(id), bytes).is_ok() {
             let _ = login::write_private(&marker, version);
         }
     }
@@ -456,9 +456,7 @@ impl Account {
             let mut memory = t.memory.clone();
             for s in &t.temp {
                 memory.marks.remove(s);
-                memory.introduced.remove(s);
                 memory.modes.remove(s);
-                memory.footered.remove(s);
                 memory.approvals.remove(s);
             }
             (log, memory)
@@ -1279,7 +1277,7 @@ async fn sync_context(app: &AppHandle, account: &Account) {
         let gateway = account.gateway(app).await?;
         if !wanted {
             ops::remove_skill(&gateway, apptools::SKILL).await?;
-            return Ok((String::new(), (0, 0)));
+            return Ok(String::new());
         }
         let installed = ops::installed_skills(&gateway).await?;
         let skills: Vec<(String, String, String)> = crate::agents::skill_list(app)
@@ -1292,15 +1290,12 @@ async fn sync_context(app: &AppHandle, account: &Account) {
         if had != mark || !installed.iter().any(|n| n == apptools::SKILL) {
             ops::install_skill(&gateway, apptools::SKILL, &[("SKILL.md".to_string(), file)]).await?;
         }
-        Ok::<_, Error>((mark, (apptools::tool_count(), skills.len())))
+        Ok::<_, Error>(mark)
     }
     .await;
     match result {
-        Ok((mark, counts)) => {
-            account.change(|t| {
-                t.memory.context = mark;
-                t.memory.context_counts = counts;
-            });
+        Ok(mark) => {
+            account.change(|t| t.memory.context = mark);
             account.persist();
         }
         Err(error) => crate::debug::error(&format!("Muse app instructions: {error}")),
@@ -1605,41 +1600,27 @@ async fn send_with(
         }
     };
     add(&mut full, &apptools::mentions(mentions));
-    // Work chats get the full rules once and a short reminder on every
-    // message. Chat chats get one caveman line and nothing else.
+    // Muse learns the rules once and remembers them; a message says only
+    // which mode its chat is in. A Work chat without app tools says nothing.
     let key = apptools::key(session.as_deref());
     let work = account.change(|t| apptools::work_mode(&t.memory, &key)).unwrap_or(false);
-    let mut introduced = None;
-    // Footer only when the mode switches (or first message): repeating it
-    // on every message grew history by ~300 chars a turn for no new info.
-    let mode_name = if work { "work" } else { "chat" };
-    let footer_due = account.change(|t| t.memory.footered.get(&key).map(String::as_str) != Some(mode_name)) == Some(true);
-    if work && crate::agents::settings(app).app_tools {
-        // The pointer names the deployed file, so deploy it first (a no-op
-        // when it is already current).
-        sync_context(app, &account).await;
-        let (hash, (tools, skills)) = account.change(|t| (t.memory.context.clone(), t.memory.context_counts)).unwrap_or_default();
-        let note = apptools::introduction(&hash, tools, skills);
-        let mark = apptools::fingerprint(&note);
-        if account.change(|t| t.memory.introduced.get(&key) != Some(&mark)) == Some(true) {
-            add(&mut full, &note);
-            introduced = Some(mark);
+    let mut taught = None;
+    if !work || crate::agents::settings(app).app_tools {
+        let rules = apptools::teach();
+        let mark = apptools::fingerprint(&rules);
+        if account.change(|t| t.memory.taught != mark) == Some(true) {
+            // The rules point at the skill file, so put it there first.
+            sync_context(app, &account).await;
+            add(&mut full, &rules);
+            taught = Some(mark);
         }
-        // The full rules live in Muse's memory and skill file; every other
-        // Work message carries only a few-token marker pointing at them.
-        add(&mut full, &if footer_due { apptools::work_footer() } else { apptools::work_marker() });
-    } else if !work && footer_due {
-        let footer = apptools::chat_footer();
-        add(&mut full, &footer);
+        add(&mut full, apptools::marker(work));
     }
     let items = ops::items(&gateway, &full, uploads).await?;
     let baseline = ops::send(&gateway, &saved(id).node_id, session.as_deref(), items, in_reply_to).await?;
     account.change(|t| {
-        if let Some(mark) = introduced {
-            t.memory.introduced.insert(key.clone(), mark);
-        }
-        if footer_due {
-            t.memory.footered.insert(key, mode_name.to_string());
+        if let Some(mark) = taught {
+            t.memory.taught = mark;
         }
         t.rounds = 0;
         t.baseline = Some(baseline);
@@ -2206,7 +2187,6 @@ pub(crate) async fn chat_delete(app: AppHandle, webview: tauri::Webview, session
         t.approval_modes.remove(&Some(session.clone()));
         t.memory.approvals.remove(&session);
         t.memory.marks.remove(&session);
-        t.memory.introduced.remove(&session);
         t.log.retain(|a| a.session.as_deref() != Some(session.as_str()));
         t.log_dirty = true;
         t.statuses.remove(&apptools::key(Some(&session)));
@@ -2415,11 +2395,29 @@ pub(crate) async fn chat_file(
     webview: tauri::Webview,
     path: String,
 ) -> std::result::Result<tauri::ipc::Response, String> {
-    let bytes = fetch(&app, &own(&webview)?, &path).await?;
-    if bytes.len() > MAX_PREVIEW {
-        return Err("too large to show here; use Save".into());
-    }
-    Ok(tauri::ipc::Response::new(bytes))
+    Ok(tauri::ipc::Response::new(fetch(&app, &own(&webview)?, &path).await?))
+}
+
+/// A file in pieces, as they arrive. Returns how many there were: the last
+/// ones can reach the page after this answer does.
+#[tauri::command]
+pub(crate) async fn chat_file_stream(
+    app: AppHandle,
+    webview: tauri::Webview,
+    path: String,
+    on_piece: tauri::ipc::Channel<tauri::ipc::Response>,
+) -> std::result::Result<usize, String> {
+    let media = chat::media_path(&path).ok_or("that is not a file on Muse's computer")?;
+    let gateway = connected(&app, &own(&webview)?).await.map_err(text)?;
+    let mut sent = 0;
+    gateway
+        .media_stream(media, |bytes| {
+            sent += 1;
+            on_piece.send(tauri::ipc::Response::new(bytes)).map_err(|e| Error::failed("media.raw", e))
+        })
+        .await
+        .map_err(text)?;
+    Ok(sent)
 }
 
 /// A name that is safe to create, chosen by Muse.

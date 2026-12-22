@@ -916,12 +916,11 @@ pub fn run() {
         .manage(update::Updater::default())
         .manage(gateway::service::Light::default())
         .manage(gateway::service::Mic::default())
-        .manage(widgets::widget_serve::WidgetDocs::default())
         // Widgets load from widget://, not srcdoc: a srcdoc document
         // inherits the window's policy (no inline scripts) and stays
         // blank. Served documents carry their own policy instead.
-        .register_uri_scheme_protocol("widget", |ctx, request| {
-            crate::widgets::widget_serve::serve(ctx.app_handle(), request)
+        .register_uri_scheme_protocol("widget", |_, request| {
+            crate::widgets::widget_serve::serve(&request)
         })
         .setup(|app| {
             // Persistent diagnostics first, so startup/login failures land
@@ -1045,11 +1044,11 @@ pub fn run() {
             quick::quick_hide,
             gateway::service::chat_approval_mode,
             gateway::service::chat_work_mode,
-            widgets::widget_serve::widget_put,
             widgets::widget_state_load,
             widgets::widget_state_save,
             run::code_run,
             gateway::service::chat_file,
+            gateway::service::chat_file_stream,
             gateway::service::chat_save,
             gateway::service::chat_open,
             gateway::service::light_status,

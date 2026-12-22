@@ -29,7 +29,8 @@ Settings has the same choices, and **Sign out**.
 - **Files** Muse makes show a small preview in the reply (the first page of a
   PDF, the start of a document, the first rows of a table). Click the card to
   open it in the side panel; **Save** keeps a copy. PDFs, pictures, audio,
-  video, text, code, Markdown, CSV and HTML (with scripts off) open there.
+  video, text, code, Markdown and CSV open there. An HTML file runs in the
+  reply itself, drawn from the top while it downloads, whatever its size.
   Office documents open in your computer's program for them. Anything else can
   only be saved.
 - **What Muse is doing** is one short line in the header (nothing when it is
@@ -64,8 +65,12 @@ Settings has the same choices, and **Sign out**.
   this computer inside bubblewrap: no network, no home folder or files, a
   fresh `/tmp`, 20 seconds and 64 KB of output at most
   (`src-tauri/src/run.rs`). It needs `bwrap` installed.
-- **Interactive widgets:** a ` ```widget ` block, or Muse's own HTML reply, is
-  drawn in a sandboxed frame (`src/chat/sandbox.ts`). What a widget saves with
+- **Interactive widgets and pages:** a ` ```widget `, ` ```html ` or
+  ` ```page ` block, or Muse's own HTML reply, runs in a sandboxed frame in
+  the reply (`src/chat/sandbox.ts`), drawn while Muse is still writing it.
+  **Full size** opens it beside the chat. A widget has no network; a page, or
+  HTML that names an https address, may load https. At most ten run at once;
+  others wait until you scroll near them. What a widget saves with
   `window.hatchWidget.setState` is kept per chat on this computer
   (`genui.db` in the account folder) and given back when it is drawn again,
   so checklist ticks survive a reload or a new message. List widgets show as
@@ -82,9 +87,11 @@ skill) and **Usage** (plan, how much is used, and when the limit resets).
 
 Muse's computer is in the cloud, so the app tells it how to reach yours:
 
-- The first message you send in a chat carries a short note (marked "Sent with
-  this app's instructions"). It is hidden here but **visible on muse.ai and
-  your phone**.
+- The first message to each Muse carries the rules of Work and Chat mode, with
+  a request to keep them in its long-term memory. After that every message ends
+  with one line, `[W]` or `[C]`, and nothing else. Both are hidden here but
+  **visible on muse.ai and your phone**. If Muse forgets (it opens its own
+  browser, or says it cannot reach the app), one short reminder is sent.
 - A skill file, `.agents/skills/muse-client-app/SKILL.md`, is kept up to date on
   Muse's computer. It lists the tools and the skills you added.
 
