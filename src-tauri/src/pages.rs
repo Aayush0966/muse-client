@@ -206,7 +206,8 @@ pub(crate) fn open_blank(app: &AppHandle, account: &str) -> Result<String, Strin
     open_url(
         app,
         &account,
-        WebviewUrl::App("newtab.html".into()),
+        // Its own profile, so it cannot read the theme: it is told.
+        WebviewUrl::App(format!("newtab.html?theme={}", super::sanitize_id(&super::agents::settings(app).theme)).into()),
         None,
         true,
         Some(&below),

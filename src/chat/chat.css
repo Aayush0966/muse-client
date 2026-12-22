@@ -156,6 +156,9 @@ iframe { display: block; width: 100%; height: 340px; border: 0; border-radius: v
 .approval dt { color: var(--faint); }
 .approval dd { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 7em; overflow-y: auto; }
 .approval .choices { margin-top: 4px; }
+.approval-left { color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
+.approval-left:empty { display: none; }
+.chip kbd { margin-left: 9px; color: inherit; font: 500 10.5px var(--sans); opacity: 0.6; }
 
 #problem { color: var(--bad); font-size: 12.5px; padding: 0 6px 8px; overflow-wrap: anywhere; }
 #quote { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; padding: 5px 6px 5px 12px; border-radius: var(--r); background: var(--panel); color: var(--soft); font-size: 12.5px; }
@@ -447,6 +450,22 @@ body.activity-open #activity { display: flex; }
   body.activity-open { padding-right: 0; }
   #activity { box-shadow: -16px 0 40px rgb(0 0 0 / 0.22); top: var(--bar); }
 }
+
+/* Compact layout (Settings > Appearance). */
+[data-density="compact"] body { font-size: 14px; line-height: 1.5; }
+[data-density="compact"] main { padding: 2px 18px 12px; }
+[data-density="compact"] .dock { padding: 0 18px 10px; }
+[data-density="compact"] article { margin-top: 14px; gap: 5px; }
+[data-density="compact"] article.follow { margin-top: 5px; }
+[data-density="compact"] article.user > .body { padding: 6px 13px; }
+[data-density="compact"] article.assistant > .body { font-size: 14px; line-height: 1.55; }
+[data-density="compact"] .body > * + * { margin-top: 8px; }
+[data-density="compact"] .steps { margin-top: 8px; }
+[data-density="compact"] .day { margin: 14px 0 4px; }
+[data-density="compact"] .approval { gap: 4px; padding: 9px 13px; }
+[data-density="compact"] .code pre { padding: 9px 12px; line-height: 1.45; }
+[data-density="compact"] th, [data-density="compact"] td { padding: 5px 11px; }
+[data-density="compact"] #composer { padding: 6px 8px; gap: 2px; }
 
 /* Search covers the chat, not the panel beside it. */
 @media (min-width: 820px) { body.activity-open #search { right: var(--activity-width); } }

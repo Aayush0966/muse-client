@@ -62,6 +62,8 @@ export type Approval = {
   /** "Allow for this session" is offered; it is answered as `always`. */
   session: boolean;
   at: number;
+  /** Seconds; when it stops waiting. */
+  expires_at: number | null;
 };
 export type Approvals = { pending: Approval[] };
 export type Settings = {
@@ -73,6 +75,11 @@ export type Settings = {
   desktop_access: boolean;
   shell_access: boolean;
   theme: string;
+  /** Percent. */
+  text_size: number;
+  compact: boolean;
+  /** At 100% text size. */
+  sidebar_width: number;
 };
 // Mirrors View and Status in src-tauri/src/relay.rs.
 export type RelayView = {

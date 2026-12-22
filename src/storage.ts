@@ -2,8 +2,9 @@ import type { Account } from "./types";
 
 export const STORAGE_ACCOUNTS = "muse-client.accounts";
 export const STORAGE_ACTIVE = "muse-client.activeId";
-// Must match SIDEBAR_WIDTH in src-tauri/src/lib.rs.
-export const SIDEBAR_WIDTH_PX = 256;
+// Must match SIDEBAR_WIDTH and bounded() in src-tauri/src/agents.rs.
+export const SIDEBAR = { usual: 256, min: 200, max: 420 };
+export const STORAGE_SIDEBAR = "muse-client.sidebar";
 // Over page tabs only. Must match TOOLBAR_HEIGHT in src-tauri/src/lib.rs.
 export const TOOLBAR_HEIGHT_PX = 48;
 

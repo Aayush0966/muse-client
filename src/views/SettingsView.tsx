@@ -1,10 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useState } from "react";
-import { Page, Switch } from "../components/bits";
+import { Page, Segmented, Switch } from "../components/bits";
 import { useCommand } from "../hooks";
 import { Accounts } from "./Accounts";
 import type { Account, RelayView, Settings, UpdateState } from "../types";
 import { THEMES } from "../theme";
+import { KEYS } from "../approval";
 
 /** Every section below, in order; the names are what the docs call them. */
 const SECTIONS = [
@@ -408,6 +409,31 @@ export function SettingsView({
               </button>
             ))}
           </div>
+          <div className="list">
+            <article className="item">
+              <div className="item-text">
+                <strong>Text size</strong>
+                <span>For this app and your chats. Websites keep their own.</span>
+              </div>
+              <Segmented
+                label="Text size"
+                value={String(settings.text_size ?? 100)}
+                options={[
+                  { value: "90", label: "Small" },
+                  { value: "100", label: "Normal" },
+                  { value: "110", label: "Large" },
+                  { value: "125", label: "Larger" },
+                ]}
+                onChange={(size) => change({ text_size: Number(size) })}
+              />
+            </article>
+            <Option
+              title="Compact layout"
+              about="Less space between messages, tabs and rows, so more fits. Drag the sidebar's edge to resize it."
+              on={!!settings.compact}
+              onChange={(on) => change({ compact: on })}
+            />
+          </div>
         </section>
       )}
       {settings && (
@@ -503,6 +529,10 @@ export function SettingsView({
             <kbd>Ctrl Shift Space</kbd>
           </dt>
           <dd>Quick ask: a question to either Muse from anywhere</dd>
+          <dt>
+            <kbd>{KEYS.allow}</kbd> <kbd>{KEYS.deny}</kbd>
+          </dt>
+          <dd>Allow once, or don't allow, the first request waiting</dd>
         </dl>
       </section>
       <section id="about" className="group">

@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { CSSProperties } from "react";
-import { hueFor, shortUrl } from "../storage";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { ALLOW, ALWAYS, answerKey, DENY, expiry, inView, KEYS, READ_MS, SESSION } from "../approval";
+import { hueFor, shortUrl, SIDEBAR } from "../storage";
 import type { Account, Approval, TabStatus, View } from "../types";
 import { Favicon, Mark, TabActivity } from "./bits";
 import { Icon } from "./icons";
@@ -29,57 +30,125 @@ function activityPhrase(text: string | null | undefined): string | null {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-/** The things only you can unblock. */
+/** One request, worded and ordered as in the chat (approval.ts). */
+function NeedCard({ request, who, now, keys, onOpen }: { request: Approval; who: string; now: number; keys: boolean; onOpen: () => void }) {
+  const answer = (allow: boolean, always = false) =>
+    void invoke("answer_approval", { id: request.id, allow, always }).catch(console.error);
+  const left = expiry(request.expires_at, now);
+  return (
+    <article className="need">
+      <div className="need-who">
+        {who} {request.tool || request.session ? "wants to run" : "needs your OK"}
+      </div>
+      <div className="need-title">{request.title}</div>
+      {request.detail && request.detail !== request.title && (
+        <div className={`need-detail${request.tool || request.session ? " code" : ""}`} style={request.session ? { maxHeight: 260 } : undefined}>
+          {request.detail}
+        </div>
+      )}
+      <div className="need-actions">
+        <button className="button primary" title={keys ? KEYS.allow : undefined} onClick={() => answer(true)}>
+          {ALLOW}
+        </button>
+        <button className="button" title={keys ? KEYS.deny : undefined} onClick={() => answer(false)}>
+          {DENY}
+        </button>
+      </div>
+      {request.always && (
+        <button className="need-wider" onClick={() => answer(true, true)}>
+          {request.tool ? ALWAYS : "Always allow"}
+        </button>
+      )}
+      {request.session && (
+        <button className="need-wider" onClick={() => answer(true, true)}>
+          {SESSION}
+        </button>
+      )}
+      <div className="need-foot">
+        <span>{left}</span>
+        {request.account && (
+          <button className="need-go" onClick={onOpen}>
+            Open chat
+          </button>
+        )}
+      </div>
+    </article>
+  );
+}
+
+/** The things only you can unblock, except what the chat on screen shows. */
 function NeedsYou({
   accounts,
   approvals,
   tabs,
-  onReveal,
+  onShow,
 }: {
   accounts: Account[];
   approvals: Approval[];
   tabs: TabStatus[];
-  onReveal: (tab: TabStatus) => void;
+  onShow: (tabId: string, accountId: string) => void;
 }) {
   const waiting = tabs.filter((t) => t.attention);
+  const first = approvals[0]?.id;
+  const timed = approvals.some((r) => r.expires_at);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!timed) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [timed]);
+
+  // Keys reach this window only while no page or chat has the keyboard, so
+  // the cards mention them only then.
+  const [focused, setFocused] = useState(() => document.hasFocus());
+  useEffect(() => {
+    const look = () => setFocused(document.hasFocus());
+    window.addEventListener("focus", look);
+    window.addEventListener("blur", look);
+    return () => {
+      window.removeEventListener("focus", look);
+      window.removeEventListener("blur", look);
+    };
+  }, []);
+  useEffect(() => {
+    if (first === undefined) return;
+    const since = Date.now();
+    const onKey = (e: KeyboardEvent) => {
+      const said = answerKey(e);
+      if (!said) return;
+      e.preventDefault();
+      if (Date.now() - since >= READ_MS && inView(document.querySelector(".needs article"))) void invoke("answer_approval", { id: first, allow: said === "allow", always: false }).catch(console.error);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [first]);
+
   if (approvals.length === 0 && waiting.length === 0) return null;
-  const nameOf = (id: string | null) => accounts.find((a) => a.id === id)?.label ?? "Muse";
-  const answer = (id: number, allow: boolean, always = false) =>
-    void invoke("answer_approval", { id, allow, always }).catch(console.error);
+  const nameOf = (id: string | null) =>
+    tabs.find((t) => t.kind === "chat" && t.account_id === id)?.muse_name || accounts.find((a) => a.id === id)?.label || "Muse";
   return (
     <section className="needs" aria-label="Needs you">
-      <h2>Needs you</h2>
+      <h2>
+        Needs you
+        {focused && first !== undefined && (
+          <span>
+            <kbd>{KEYS.allow}</kbd> allow <kbd>{KEYS.deny}</kbd> don't
+          </span>
+        )}
+      </h2>
       {approvals.map((r) => (
-        <div key={r.id} className="need">
-          <div className="need-who">
-            {nameOf(r.account)} wants to {r.tool ? "run a tool" : "check with you"}
-          </div>
-          {!r.detail.startsWith(r.title) && <div className="need-title">{r.title}</div>}
-          <div className={`need-detail${r.tool || r.session ? " code" : ""}`} style={r.session ? { maxHeight: 260 } : undefined}>
-            {r.detail}
-          </div>
-          <div className="need-actions">
-            <button className="button primary" onClick={() => answer(r.id, true)}>
-              Allow
-            </button>
-            <button className="button" onClick={() => answer(r.id, false)}>
-              Deny
-            </button>
-            {r.always && (
-              <button className="button quiet" onClick={() => answer(r.id, true, true)}>
-                Always
-              </button>
-            )}
-            {r.session && (
-              <button className="button quiet" onClick={() => answer(r.id, true, true)}>
-                This session
-              </button>
-            )}
-          </div>
-        </div>
+        <NeedCard
+          key={r.id}
+          request={r}
+          who={nameOf(r.account)}
+          now={now}
+          keys={focused && r.id === first}
+          onOpen={() => r.account && onShow(r.account, r.account)}
+        />
       ))}
       {waiting.map((t) => (
-        <button key={t.tab_id} className="need link" onClick={() => onReveal(t)}>
+        <button key={t.tab_id} className="need link" onClick={() => onShow(t.tab_id, t.account_id)}>
           <span className="need-who">{nameOf(t.account_id)} is waiting</span>
           <span className="need-detail">{t.attention}</span>
           <span className="need-go">Open to answer</span>
@@ -89,12 +158,58 @@ function NeedsYou({
   );
 }
 
+/** The sidebar's right edge: drag it, use the arrow keys, or double-click to
+    go back to the usual width. */
+function Edge({ width, onResize }: { width: number; onResize: (width: number, done: boolean) => void }) {
+  const drag = useRef<{ from: number; width: number; now: number | null; frame: number } | null>(null);
+  return (
+    <div
+      className="side-edge"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Sidebar width"
+      aria-valuenow={width}
+      aria-valuemin={SIDEBAR.min}
+      aria-valuemax={SIDEBAR.max}
+      tabIndex={0}
+      title="Drag to resize. Double-click to reset."
+      onPointerDown={(e) => {
+        if (e.button !== 0) return;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        drag.current = { from: e.clientX, width, now: null, frame: 0 };
+      }}
+      onPointerMove={(e) => {
+        const held = drag.current;
+        if (!held || (held.now === null && e.clientX === held.from)) return;
+        const now = (held.now = held.width + e.clientX - held.from);
+        cancelAnimationFrame(held.frame);
+        held.frame = requestAnimationFrame(() => onResize(now, false));
+      }}
+      onLostPointerCapture={() => {
+        const held = drag.current;
+        drag.current = null;
+        if (!held || held.now === null) return;
+        cancelAnimationFrame(held.frame);
+        onResize(held.now, true);
+      }}
+      onDoubleClick={() => onResize(SIDEBAR.usual, true)}
+      onKeyDown={(e) => {
+        const step = e.key === "ArrowLeft" ? -16 : e.key === "ArrowRight" ? 16 : 0;
+        if (step) onResize(width + step, true);
+      }}
+    />
+  );
+}
+
 export function Sidebar({
   accounts,
   activeId,
   visibleIds,
   tabs,
   approvals,
+  chatOnScreen,
+  width,
+  onResize,
   view,
   badges,
   onShow,
@@ -107,6 +222,10 @@ export function Sidebar({
   visibleIds: string[];
   tabs: TabStatus[];
   approvals: Approval[];
+  /** The account whose chat is showing: its requests are answered there. */
+  chatOnScreen: string | null;
+  width: number;
+  onResize: (width: number, done: boolean) => void;
   view: View | null;
   badges: Partial<Record<View, number>>;
   onShow: (tabId: string, accountId: string) => void;
@@ -141,7 +260,7 @@ export function Sidebar({
       </header>
 
       <div className="side-scroll">
-        <NeedsYou accounts={accounts} approvals={approvals} tabs={tabs} onReveal={(t) => onShow(t.tab_id, t.account_id)} />
+        <NeedsYou accounts={accounts} approvals={approvals.filter((r) => !r.account || r.account !== chatOnScreen)} tabs={tabs} onShow={onShow} />
 
         {accounts.map((a) => {
           const chat = tabs.find((t) => t.kind === "chat" && t.account_id === a.id);
@@ -216,6 +335,7 @@ export function Sidebar({
           </button>
         ))}
       </nav>
+      <Edge width={width} onResize={onResize} />
     </aside>
   );
 }
