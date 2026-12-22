@@ -16,6 +16,13 @@
   /* Overridden wherever something belongs to one Muse. */
   --hue: #b7b7c8;
   --ink-on-hue: #111218;
+  /* One per account, in order (hueFor in storage.ts). Light themes darken
+     them: the same six colours, readable as text on a light surface. */
+  --muse-1: #9db4ff; --muse-2: #f2a7c3; --muse-3: #86d3b1;
+  --muse-4: #cdb0f7; --muse-5: #8fd0e6; --muse-6: #e6c98f;
+  /* Past --text: bold words and a hovered primary button. */
+  --bright: #ffffff;
+  --scrim: rgba(6, 7, 10, 0.72);
 
   --r-s: 6px;
   --r: 9px;
@@ -73,6 +80,13 @@ button:disabled, select:disabled { cursor: not-allowed; opacity: 0.4; }
 /* Themes: Settings > Appearance sets data-theme on <html> in both the app
    window and every chat. Studio is the default above; each theme only
    recolours the same tokens, so chrome, chat and widgets follow together. */
+:root:is([data-theme="ivory"], [data-theme="paper"]) {
+  --muse-1: #3a4fb8; --muse-2: #a02c5e; --muse-3: #1d6646;
+  --muse-4: #6b3fa8; --muse-5: #1a5d74; --muse-6: #75510e;
+  --bright: #000000;
+  --scrim: rgba(40, 36, 28, 0.42);
+  --lift: 0 14px 34px -14px rgba(40, 32, 16, 0.24), 0 1px 4px rgba(40, 32, 16, 0.08);
+}
 :root[data-theme="oled"] {
   --canvas: #000000; --panel: #0a0a0c; --raised: #121215; --high: #1c1c20;
   --line: rgba(255,255,255,0.08); --edge: rgba(255,255,255,0.16);
@@ -104,14 +118,14 @@ button:disabled, select:disabled { cursor: not-allowed; opacity: 0.4; }
 :root[data-theme="ivory"] {
   --canvas: #f4efe4; --panel: #fbf7ec; --raised: #efe7d6; --high: #e2d7bf;
   --line: rgba(90,70,40,0.14); --edge: rgba(90,70,40,0.26);
-  --text: #2b2417; --soft: #5c5138; --faint: #857650;
-  --wait: #9a6408; --bad: #b03a2e; --good: #2e7d4f; --focus: #8a5a14;
+  --text: #2b2417; --soft: #5c5138; --faint: #6c5f3d;
+  --wait: #855405; --bad: #b03a2e; --good: #256b43; --focus: #8a5a14;
   --ink-on-hue: #fbf7ec; color-scheme: light;
 }
 :root[data-theme="paper"] {
   --canvas: #f6f6f4; --panel: #ffffff; --raised: #efefec; --high: #e2e2de;
   --line: rgba(20,20,20,0.10); --edge: rgba(20,20,20,0.20);
-  --text: #1a1a18; --soft: #4c4c48; --faint: #767670;
+  --text: #1a1a18; --soft: #4c4c48; --faint: #666660;
   --wait: #96600a; --bad: #b32d2d; --good: #1a7550; --focus: #14532d;
   --ink-on-hue: #ffffff; color-scheme: light;
 }

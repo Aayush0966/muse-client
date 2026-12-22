@@ -65,8 +65,9 @@ export function faviconFor(url: string): string | null {
 }
 
 /** Each Muse keeps one colour everywhere, so you can tell whose work is whose. */
-const MUSE_HUES = ["#9db4ff", "#f2a7c3", "#86d3b1", "#cdb0f7", "#8fd0e6", "#e6c98f"];
+/** How many --muse-N colours tokens.css defines; each theme sets its own. */
+const MUSE_HUES = 6;
 export function hueFor(accounts: Account[], id: string): string {
   const at = accounts.findIndex((a) => a.id === id);
-  return MUSE_HUES[Math.max(at, 0) % MUSE_HUES.length];
+  return `var(--muse-${(Math.max(at, 0) % MUSE_HUES) + 1})`;
 }

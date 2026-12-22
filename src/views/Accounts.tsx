@@ -147,7 +147,7 @@ export function Accounts({
   useTauriEvent("login://changed", () => void refresh());
 
   return (
-    <section className="group">
+    <section id="accounts" className="group">
       <h2>
         Accounts
         <button className="button small" onClick={onAdd}>

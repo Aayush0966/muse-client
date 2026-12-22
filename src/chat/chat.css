@@ -82,10 +82,10 @@ article:hover .meta, article:focus-within .meta { opacity: 1; }
 .body ul, .body ol { margin-bottom: 0; padding-left: 22px; }
 .body li + li { margin-top: 5px; }
 .body li::marker { color: color-mix(in srgb, var(--hue) 80%, var(--faint)); }
-.body strong { font-weight: 650; color: #fff; }
+.body strong { font-weight: 650; color: var(--bright); }
 .body blockquote { margin-left: 0; margin-right: 0; padding: 2px 14px; border-radius: var(--r); background: var(--panel); color: var(--soft); }
 .body hr { border: 0; border-top: 1px solid var(--line); }
-.body a { color: color-mix(in srgb, var(--hue) 70%, #fff); text-underline-offset: 3px; text-decoration-color: color-mix(in srgb, var(--hue) 45%, transparent); }
+.body a { color: color-mix(in srgb, var(--hue) 70%, var(--bright)); text-underline-offset: 3px; text-decoration-color: color-mix(in srgb, var(--hue) 45%, transparent); }
 .body a:hover { text-decoration-color: currentColor; }
 /* A link's Copy button floats after it while pointing at it, without moving
    the text around it. */
@@ -140,7 +140,7 @@ iframe { display: block; width: 100%; height: 340px; border: 0; border-radius: v
 .chip:disabled { opacity: 0.55; box-shadow: inset 0 0 0 1px var(--line); }
 .chip.picked, .chip.picked:disabled { opacity: 1; background: color-mix(in srgb, var(--hue) 20%, var(--panel)); box-shadow: inset 0 0 0 1px var(--hue); }
 .chip.allow { background: var(--text); box-shadow: none; color: var(--ink-on-hue); }
-.chip.allow:hover:not(:disabled) { background: #fff; box-shadow: none; }
+.chip.allow:hover:not(:disabled) { background: var(--bright); box-shadow: none; }
 .chip.quiet-chip { background: transparent; box-shadow: inset 0 0 0 1px var(--line); color: var(--soft); font-weight: 500; }
 
 
@@ -199,9 +199,9 @@ textarea::placeholder { color: var(--faint); }
 #chats-menu button b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* Open chats: a strip under the header, only while more than one is open.
    Switching tabs never stops the chat left behind. */
-#chat-tabs { flex: none; display: flex; gap: 6px; padding: 0 18px 10px; overflow-x: auto; scrollbar-width: none; }
+#chat-tabs { flex: none; display: flex; gap: 6px; padding: 10px 18px; overflow-x: auto; scrollbar-width: none; }
 #chat-tabs[hidden] { display: none; }
-.chat-tab { display: flex; align-items: center; gap: 7px; flex: none; max-width: 220px; height: 30px; padding: 0 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--soft); font-size: 12.5px; white-space: nowrap; transition: border-color var(--move), color var(--move), background var(--move); }
+.chat-tab { display: flex; align-items: center; gap: 7px; flex: none; max-width: 220px; height: 30px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); color: var(--soft); font-size: 12.5px; white-space: nowrap; transition: border-color var(--move), color var(--move), background var(--move); }
 .chat-tab:hover { border-color: var(--edge); color: var(--text); }
 .chat-tab[aria-current="true"] { background: color-mix(in srgb, var(--hue) 14%, var(--raised)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 55%, transparent); color: var(--text); }
 .chat-tab-name { overflow: hidden; text-overflow: ellipsis; }
@@ -292,7 +292,7 @@ article.found > .body { box-shadow: 0 0 0 2px var(--hue); border-radius: var(--r
 .hit-text { font-size: 13px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 
 #ask { width: min(380px, calc(100% - 40px)); padding: 20px; border: 0; border-radius: var(--r-xl); background: var(--raised); color: var(--text); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); }
-#ask::backdrop { background: rgba(6, 7, 10, 0.72); }
+#ask::backdrop { background: var(--scrim); }
 #ask form { display: flex; flex-direction: column; gap: 12px; }
 #ask h3 { margin: 0; font: 400 24px/1.2 var(--serif); }
 #ask p { color: var(--soft); font-size: 13.5px; }
@@ -305,7 +305,7 @@ article.found > .body { box-shadow: 0 0 0 2px var(--hue); border-radius: var(--r
 body.dropping #dropzone { display: grid; }
 
 #starters { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; max-width: 420px; }
-#starters .chip { color: var(--soft); font-weight: 500; text-align: center; }
+#starters .chip { text-wrap: balance; color: var(--soft); font-weight: 500; text-align: center; }
 
 .signed-out .dock, .signed-out .tools, .signed-out #log, .signed-out #older { display: none; }
 #signin { margin: auto; display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: 400px; padding: 24px; text-align: center; }
@@ -430,11 +430,12 @@ body.activity-open #activity { display: flex; }
 .task-head b { color: var(--text); font-weight: 550; overflow-wrap: anywhere; }
 .task-state { color: var(--faint); font-size: 11px; }
 .task.failed .task-state { color: var(--bad); }
-.task.running .task-state { color: var(--wait); }
+.task.running .task-state { color: var(--hue); }
 #activity .step-head { flex-wrap: wrap; gap: 2px 7px; padding: 4px; }
 #activity .step-head b { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 #activity .step-detail { flex: 1 0 100%; order: 1; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; max-height: 12em; overflow: auto; }
-#activity .step-name { display: none; }
+/* Too narrow for these beside the title: they are in its tooltip. */
+#activity :is(.step-name, .step-clock, .step-where) { display: none; }
 #activity .step-full { display: none; }
 #activity .step pre { margin-left: 4px; }
 .task-now, .task-quiet, .task-none { padding: 4px 8px; }

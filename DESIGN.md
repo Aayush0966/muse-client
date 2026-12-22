@@ -10,9 +10,9 @@ Direction chosen by the owner: **dark studio**. Filtered with
 
 | Decision | Reason |
 |---|---|
-| Dark only | It sits all day beside editors and terminals; a bright window next to them tires the eyes. |
+| Dark by default, light themes on request | It sits all day beside editors and terminals; a bright window next to them tires the eyes. Ivory and Paper are for bright rooms. |
 | Three surface levels (canvas, panel, raised) and a fourth for dialogs | Depth says what is background, what is content and what you can act on, without shadows everywhere. |
-| One colour per Muse, nowhere else a brand accent | Colour answers one question: whose is this? |
+| One colour per Muse, nowhere else a brand accent | Colour answers one question: whose is this? Light themes use a darker cut of the same six, so names and status stay readable. |
 | Amber means "needs you" and nothing else | The one thing worth interrupting for must not be confused with an identity colour. |
 | Newsreader for headings and Muse names, Figtree for everything else | A Muse is someone you talk to, so its name is set like a name; controls stay plain and legible. |
 | Radii: 6 small controls, 9 controls, 12 containers, 18 composer and dialogs | Shape grows with the size of the thing; nothing is a pill by default. |

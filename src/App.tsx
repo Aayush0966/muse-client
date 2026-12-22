@@ -4,7 +4,8 @@ import "@fontsource-variable/figtree";
 import "@fontsource-variable/newsreader";
 import "@fontsource-variable/newsreader/wght-italic.css";
 import "./App.css";
-import { Avatars } from "./components/bits";
+import { Avatars, Favicon, Mark } from "./components/bits";
+import { Icon } from "./components/icons";
 import { Palette, type Command } from "./components/Palette";
 import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
@@ -227,20 +228,28 @@ export default function App() {
           key: t.tab_id,
           label: t.kind === "chat" ? `Chat with ${nameOf(a.id)}` : t.title || shortUrl(t.url) || "New tab",
           hint: t.kind === "chat" ? "Chat" : `${a.label}, ${shortUrl(t.url) || "new tab"}`,
+          icon:
+            t.kind === "chat" ? (
+              <Mark name={museNameOf(a.id) || a.label} hue={hueFor(accounts, a.id)} size={20} account={a.id} />
+            ) : (
+              <Favicon url={t.url} />
+            ),
           run: () => show(t.tab_id, a.id),
         })),
     ),
-    { key: "new", label: "New tab", hint: "Action", run: () => newTab(activeId) },
+    { key: "new", label: "New tab", hint: "Action", icon: <Icon name="plus" />, run: () => newTab(activeId) },
     {
       key: "pause",
       label: paused ? "Let Muse act again" : "Pause Muse everywhere",
       hint: "Action",
+      icon: <Icon name={paused ? "play" : "pause"} />,
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
     ...(["skills", "usage", "settings", "debug"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
+      icon: <Icon name={v} />,
       run: () => openView(v),
     })),
   ];
