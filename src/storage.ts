@@ -5,6 +5,22 @@ export const STORAGE_ACTIVE = "muse-client.activeId";
 export const STORAGE_FINISHED = "muse-client.finished";
 // Over page tabs only. Must match TOOLBAR_HEIGHT in src-tauri/src/lib.rs.
 export const TOOLBAR_HEIGHT_PX = 48;
+// A page opens beside the chat, with a gap to drag between them; in a window
+// narrower than this it covers the chat. Must match GUTTER, BESIDE and SPLIT
+// in src-tauri/src/lib.rs.
+export const GUTTER_PX = 10;
+export const BESIDE_PX = 900;
+const SPLIT = 0.44;
+const STORAGE_SPLIT = "muse-client.split";
+
+/** The chat's part of the window while a page is open beside it. */
+export function loadSplit(): number {
+  const saved = Number(localStorage.getItem(STORAGE_SPLIT));
+  return saved >= 0.28 && saved <= 0.72 ? saved : SPLIT;
+}
+export function saveSplit(split: number) {
+  localStorage.setItem(STORAGE_SPLIT, String(split));
+}
 
 export function loadAccounts(): Account[] {
   try {

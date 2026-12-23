@@ -202,7 +202,7 @@ fn split(command: &str) -> Result<Vec<String>, String> {
 }
 
 /// Keys, credentials and the like: never read or changed for Muse.
-fn secret_file(path: &Path) -> bool {
+pub(crate) fn secret_file(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
     let ends = [".pem", ".key", ".p12", ".pfx", ".keystore", ".kdbx", ".gpg", ".asc"];
     let starts = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];

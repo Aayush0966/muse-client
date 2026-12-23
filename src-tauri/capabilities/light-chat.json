@@ -40,6 +40,10 @@
     "allow-code-run",
     "allow-widget-state-backend",
     "allow-chat-always-allow",
-    "allow-chat-save-page"
+    "allow-chat-save-page",
+    "allow-chat-pages",
+    "allow-chat-page-show",
+    "allow-chat-page-close",
+    "allow-chat-page-look"
   ]
 }

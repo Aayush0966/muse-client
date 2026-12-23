@@ -39,6 +39,14 @@ Settings has the same choices, and **Sign out**.
   tool rounds, shell jobs and dictation, and the status clears at once. The
   tools it runs are listed between its messages. muse.ai keeps no record of them, so
   you only see the ones that happened while the app was running.
+- **Turns:** what Muse says and does for one request is one turn. Short lines
+  said in passing ("Reading all the links.") and tool steps fold into one line
+  that opens; while Muse works it shows the last three. A reply that is longer,
+  asks something, holds a file or comes last stays a message
+  (`src/chat/turns.ts`).
+- **Pages:** the Activity panel lists the pages Muse has open, with a live
+  picture of the one it works in (Linux). A click opens it beside the chat, or
+  over it in a window narrower than 900 px.
 - **Several tasks at once:** Muse is an agent that runs many tasks in one
   conversation, so a message sent while it works is taken on alongside the
   current task, not queued behind it. The box says so while Muse works.
@@ -49,7 +57,7 @@ Settings has the same choices, and **Sign out**.
   across restarts. Requests Muse starts in its own threads (a subagent, a
   connector action such as GitHub) follow the preset of the chat that is
   working. **Always allow <service>** on an approval card remembers a rule
-  for that Muse (Settings → Always allowed lists and removes them).
+  for that Muse (Settings → What Muse can do lists and removes them).
 - **Asking the other Muse** shows as a card in the asking chat: the question
   and the other Muse's answer.
 - **Quick ask:** Ctrl+Shift+Space opens a small window from anywhere: pick a
@@ -112,7 +120,7 @@ runs it, shows it as a step, and sends the result back as a message. Limits:
 - Pausing Muse or taking over a tab blocks it, and **Stop** ends it.
 - **Computer tools** (Work chats only): `read_file`, `list_dir`, `write_file`,
   `edit_file`, `run_command`, `git_status`, `git_diff`. They work only inside
-  the folders listed in **Settings → Computer access** (none by default).
+  the folders listed in **Settings → What Muse can do** (none by default).
   Reads and read-only commands (ls, cat, grep, rg, find, git status/diff/log…)
   (and `ls -R`) run at once; writes, edits and any other command ask you
   with the exact path or command, unless the chat is set to **Approve all in
@@ -124,7 +132,13 @@ runs it, shows it as a step, and sends the result back as a message. Limits:
   lists only the names; Muse asks `computer_help` for the arguments. Results
   are about 3500 characters at most, with an offset for the next part. Every
   call is listed under **Debug** (`src-tauri/src/computer.rs`).
-- **Settings → Let Muse use this app** turns it off.
+- **Full shell** (the same setting, off by default) runs any command as you,
+  through the relay only. With **Approve all**, commands run without asking,
+  except ones that delete, publish, change the system, pipe into a shell, hide
+  characters or name a file that can hold secrets. The check reads the
+  command's words: it cannot see what a script does
+  (`docs/outbound-channel.md`).
+- **Settings → What Muse can do → Let Muse use this app** turns it all off.
 
 Muse reads web pages, and a hostile page could try to talk it into asking for
 something. The permissions above are what stand in the way, so be careful with

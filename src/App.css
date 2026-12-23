@@ -33,26 +33,11 @@ kbd { font: 500 11.5px var(--sans); color: var(--soft); box-shadow: inset 0 0 0 
 .live-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--hue); animation: live 1.4s ease-in-out infinite; }
 @keyframes live { 50% { opacity: 0.3; } }
 
-.tabs { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; }
-.tab-strip { display: flex; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
-.tab { flex: 0 1 190px; min-width: 46px; display: flex; align-items: center; height: 40px; border-radius: var(--r); color: var(--soft); transition: background var(--move), color var(--move); }
-.tab:hover { background: var(--soft-fill); color: var(--text); }
-.tab.shown { background: var(--glass); box-shadow: var(--glass-edge); color: var(--text); }
-.tab-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 9px; height: 100%; padding: 0 14px; border-radius: inherit; }
-.tab-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; font-size: 13.5px; }
-.tab.asleep .tab-main { opacity: 0.65; }
-/* Takes room only while pointed at, so titles get the whole tab. */
-.tab-close { flex: none; display: grid; place-items: center; width: 0; height: 28px; overflow: hidden; border-radius: var(--r-s); opacity: 0; }
-.tab:hover .tab-close, .tab-close:focus-visible { width: 28px; margin-right: 6px; opacity: 1; }
-.tab:hover .tab-main { padding-right: 4px; }
-.tab-close:hover { background: var(--high); }
+.top-gap { flex: 1; }
 .favicon { flex: none; width: 16px; height: 16px; border-radius: 4px; }
 .favicon.blank { display: grid; place-items: center; background: var(--high); color: var(--soft); font-size: 10px; font-weight: 700; line-height: 1; text-transform: uppercase; }
 
 /* Little room, or large text: names go, then the words in the menu. */
-@container (max-width: 1240px) {
-  .tabs:has(.tab) ~ .top-muses .muse-name { display: none; }
-}
 @container (max-width: 1080px) {
   .top-nav button { padding: 0 13px; }
   .muse { padding: 0 6px; }
@@ -280,7 +265,17 @@ select.field option { background: var(--raised); }
 [data-density="compact"] .palette-list button { min-height: 30px; padding: 3px 12px; }
 
 /* ----------------------------------------------------------- toolbar ---- */
+/* The page beside the chat: this bar, and the native page under it. */
+.beside { position: relative; flex: 1; }
+.beside-edge { position: absolute; inset: 0 auto 0; cursor: ew-resize; touch-action: none; }
+.beside-edge::before { content: ""; position: absolute; inset: calc(50% - 26px) 3px auto; height: 52px; border-radius: 4px; background: var(--edge); transition: background var(--move); }
+.beside-edge:hover::before, .beside-edge:active::before { background: var(--hue, var(--text)); }
 .toolbars { display: flex; flex: none; }
+.page-tabs { flex: 0 3 auto; display: flex; gap: 2px; min-width: 38px; max-width: 30%; overflow-x: auto; scrollbar-width: none; padding: 3px; border-radius: var(--r); background: var(--glass); box-shadow: var(--glass-edge); }
+.page-tabs button { position: relative; flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: calc(var(--r) - 3px); opacity: 0.7; transition: background var(--move), opacity var(--move); }
+.page-tabs button:hover { opacity: 1; }
+.page-tabs button[aria-selected="true"] { opacity: 1; background: var(--soft-fill); }
+.page-tabs :is(.live-dot, .dot) { position: absolute; top: 3px; right: 3px; width: 7px; height: 7px; }
 .toolbar {
   position: relative; flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 0 16px;
   container-type: inline-size;
@@ -291,12 +286,12 @@ select.field option { background: var(--raised); }
 .tab-actor { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--soft); font-size: 13.5px; }
 .tab-actor.working { color: var(--actor-hue); font-weight: 600; }
 .address {
-  flex: 1; min-width: 40px; height: 38px; padding: 0 16px; border: 1px solid transparent; border-radius: var(--r);
+  flex: 1; min-width: min(130px, 30%); height: 38px; padding: 0 16px; border: 1px solid transparent; border-radius: var(--r);
   background: var(--glass); color: var(--soft); outline: none; text-overflow: ellipsis; transition: border-color var(--move);
 }
 .address:hover { border-color: var(--line); }
 .address:focus { border-color: var(--focus); color: var(--text); }
-@container (max-width: 520px) {
+@container (max-width: 680px) {
   .toolbar .button .label { display: none; }
   .toolbar .button { width: 40px; padding: 0; flex: none; }
 }
@@ -312,19 +307,19 @@ select.field option { background: var(--raised); }
 .page-head p { color: var(--text); max-width: 54ch; margin-top: 10px; font-size: 16px; line-height: 1.6; }
 .page-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .filter { width: 200px; }
-.group { display: flex; flex-direction: column; gap: 10px; scroll-margin-top: 24px; }
+.group { display: flex; flex-direction: column; gap: 10px; }
 /* A long screen's sections, always in reach: beside it, or across the top. */
 .page-column.with-sections { max-width: 1040px; display: grid; grid-template-columns: 164px minmax(0, 1fr); column-gap: 36px; align-items: start; }
 .with-sections > .page-head { grid-column: 1 / -1; }
-.page-sections { display: flex; flex-direction: column; gap: 34px; min-width: 0; }
+.page-sections { grid-column: -2 / -1; display: flex; flex-direction: column; gap: 34px; min-width: 0; }
 .sections { position: sticky; top: 24px; z-index: 1; display: flex; flex-direction: column; gap: 2px; margin-left: -10px; }
 .sections button { padding: 9px 14px; border-radius: var(--r); color: var(--soft); font-weight: 550; white-space: nowrap; transition: background var(--move), color var(--move); }
 .sections button:hover { background: var(--soft-fill); color: var(--text); }
 .sections button[aria-current="true"] { background: var(--glass); box-shadow: var(--glass-edge); color: var(--text); }
 @container (max-width: 760px) {
   .page-column.with-sections { grid-template-columns: minmax(0, 1fr); row-gap: 20px; }
-  .sections { top: 0; flex-direction: row; margin: 0 -10px; padding: 8px 0; overflow-x: auto; scrollbar-width: none; background: var(--canvas); }
-  .with-sections .group { scroll-margin-top: 64px; }
+  .sections { top: 0; flex-direction: row; margin: 0 -6px; padding: 4px; overflow-x: auto; scrollbar-width: none; border-radius: var(--r-l); background: var(--panel); box-shadow: var(--glass-edge); }
+  .sections button[aria-current="true"] { background: var(--soft-fill); box-shadow: none; }
 }
 .group > h2 { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 34px; font: var(--title-weight) 23px var(--title); }
 .group > h2 .button { font: 600 13px var(--sans); }
@@ -364,6 +359,7 @@ select.field option { background: var(--raised); }
 
 /* One card per account: who it is, then how its chat is shown. */
 .account { display: flex; flex-direction: column; background: var(--glass); border-radius: var(--r-xl); box-shadow: var(--glass-edge); overflow: hidden; }
+.account-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; }
 .account-head { display: flex; align-items: center; gap: 14px; padding: 18px 20px; }
 .account-head .mark { --size: 54px; }
 .account-who { flex: 1; min-width: 0; display: flex; flex-direction: column; }
@@ -391,6 +387,11 @@ select.field option { background: var(--raised); }
 .activity b { font-weight: 550; color: var(--soft); }
 .activity b.allowed { color: var(--good); }
 .activity b.denied { color: var(--bad); }
+.item-fold > summary { display: flex; align-items: center; justify-content: space-between; padding: 16px 20px; font-weight: 600; font-size: 15px; list-style: none; }
+.item-fold > summary::-webkit-details-marker { display: none; }
+.item-fold > summary::after { content: ""; width: 7px; height: 7px; margin-right: 6px; border: solid var(--soft); border-width: 0 1.8px 1.8px 0; transform: rotate(45deg); transition: transform var(--move); }
+.item-fold[open] > summary::after { transform: rotate(-135deg); }
+.item-fold > .shortcuts { padding: 2px 20px 20px; }
 .shortcuts { display: grid; grid-template-columns: max-content 1fr; align-items: center; gap: 10px 20px; margin: 0; }
 .shortcuts dt kbd { color: var(--soft); font-size: 11.5px; padding: 3px 8px; }
 .shortcuts dd { margin: 0; color: var(--soft); }

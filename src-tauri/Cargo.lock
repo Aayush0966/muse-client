@@ -2860,7 +2860,6 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "gtk",
- "notify-rust",
  "percent-encoding",
  "prost",
  "prost-types",
@@ -2880,6 +2879,7 @@ dependencies = [
  "webkit2gtk",
  "wreq",
  "wreq-util",
+ "zbus 6.6.0",
 ]
 
 [[package]]

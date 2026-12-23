@@ -5,10 +5,11 @@ import "./App.css";
 import { Avatars, Favicon, Mark } from "./components/bits";
 import { Icon } from "./components/icons";
 import { Palette, type Command } from "./components/Palette";
-import { Toolbar } from "./components/Toolbar";
+import { PageBar } from "./components/PageBar";
 import { TopBar } from "./components/TopBar";
 import { useCommand, useTauriEvent } from "./hooks";
 import {
+  BESIDE_PX,
   hueFor,
   loadAccounts,
   loadFinished,
@@ -17,7 +18,6 @@ import {
   STORAGE_ACCOUNTS,
   STORAGE_ACTIVE,
   STORAGE_FINISHED,
-  TOOLBAR_HEIGHT_PX,
 } from "./storage";
 import type { Account, Approvals, Meeting, TabStatus, View } from "./types";
 import { inMeeting, MeetingView } from "./views/MeetingView";
@@ -243,7 +243,8 @@ export default function App() {
   });
 
   // The chat on screen shows its own requests; the rest wait on Now.
-  const seen = view === "chat" && shown?.kind === "chat" && shown.signed_in ? activeId : null;
+  const chatInView = shown?.kind === "chat" || window.innerWidth >= BESIDE_PX;
+  const seen = view === "chat" && chatInView && chatOf(activeId)?.signed_in ? activeId : null;
   const waiting =
     pending.filter((r) => !r.account || r.account !== seen).length + tabs.filter((t) => t.attention && !(view === "chat" && t === shown)).length;
 
@@ -302,7 +303,6 @@ export default function App() {
         meeting={inMeeting(meeting)}
         view={view}
         onShow={show}
-        onNewTab={newTab}
         onView={openView}
         onPalette={() => setPalette(true)}
       />
@@ -329,11 +329,10 @@ export default function App() {
             }}
           />
         )}
-        {/* The chat has its own header and covers this whole area (lib.rs). */}
+        {/* The chat has its own header and covers its part of this area; the
+            page beside it starts under this bar (lib.rs). */}
         {view === "chat" && shown?.kind === "page" && (
-          <div className="toolbars" style={{ height: TOOLBAR_HEIGHT_PX }}>
-            <Toolbar accounts={accounts} tab={shown} hue={hueFor(accounts, activeId)} />
-          </div>
+          <PageBar accounts={accounts} pages={tabs.filter((t) => t.kind === "page" && t.account_id === activeId)} tab={shown} hue={hueFor(accounts, activeId)} onShow={show} />
         )}
       </main>
 

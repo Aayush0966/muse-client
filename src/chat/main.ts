@@ -17,8 +17,11 @@ import { drawActivity, startClock, tasks } from "./activity";
 import { idleWork, onEvent, onTick, statusLine, type WorkState } from "./working";
 import { canRun, run } from "./run";
 import { fileFeed, framesIn, isSubmit, type Keep, LiveText, liveFrame, usesNetwork } from "./sandbox";
-import { stepsView, type Step } from "./steps";
-import { askCard, isAsk } from "./askcard";
+import type { Step } from "./steps";
+import { startTrailClock, trailView } from "./trail";
+import { plan } from "./turns";
+import { createPages } from "./pages";
+import { askCard } from "./askcard";
 import { askView, parseAsk } from "./ask";
 import { collectPages, isPage, pageTitle, writing } from "./page";
 import { pageShown, pageUpdated, viewPage, type Page } from "./viewer";
@@ -206,6 +209,14 @@ scroller.addEventListener(
   },
   { passive: true },
 );
+
+// A question or a longer draft takes room from the messages, and fonts arrive
+// late: the newest one stays in sight.
+const stay = () => {
+  if (stuck) scroller.scrollTop = scroller.scrollHeight;
+};
+new ResizeObserver(stay).observe(scroller);
+void document.fonts.ready.then(stay);
 
 function problem(text: unknown) {
   const node = $("problem");
@@ -637,7 +648,6 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   if (quoted?.text) node.append(el("blockquote", "quoted", quoted.text.slice(0, 160)));
   if (message.push) node.append(el("span", "note", `${museName()} wrote first`));
   if (message.uses?.length) node.append(usesView(message.uses));
-  if (message.role === "assistant" && message.text) node.append(msgHead());
   let links: string[] = [];
   if (message.text) {
     const body = el("div", "body");
@@ -717,7 +727,7 @@ function usesView(titles: string[]): HTMLElement {
   return row;
 }
 
-/** Who said it, above an assistant reply's card. */
+/** Whose turn it is, once above everything in it. */
 function msgHead(): HTMLElement {
   const head = el("div", "msg-head");
   const mark = el("span", "mark");
@@ -733,9 +743,10 @@ function msgHead(): HTMLElement {
 
 const day = (ms: number) => new Date(ms).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
 
-/** Runs of tool steps, kept so what is unfolded stays so. */
+/** Trails, asks and turn heads, kept so what is unfolded stays so. */
 const stepNodes = new Map<string, { key: string; node: HTMLElement }>();
 const dayNodes = new Map<string, HTMLElement>();
+/** Trails and steps the user opened. */
 const unfolded = new Set<string>();
 
 /** Put `nodes` in the log, moving only what moved, so players keep playing. */
@@ -746,7 +757,7 @@ function place(nodes: Node[]) {
   while (log.childNodes.length > nodes.length) log.lastChild!.remove();
 }
 
-function drawLog(messages: Message[], steps: Step[], more: boolean) {
+function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolean, doing: string) {
   // A browser task is re-sent as it progresses; only the latest card stays.
   const latest = new Map<string, number>();
   for (const m of messages) if (m.card?.id) latest.set(m.card.id, m.seq);
@@ -768,57 +779,23 @@ function drawLog(messages: Message[], steps: Step[], more: boolean) {
   }
   // Steps from before what is loaded wait for their messages.
   const from = more ? (messages[0]?.at_ms ?? 0) : 0;
-  const queue = steps.filter((s) => s.at_ms >= from).sort((a, b) => a.at_ms - b.at_ms);
   const nodes: Node[] = [];
-  const groups = new Set<string>();
-  let previous = "";
-  let speaker = "";
-  const date = (ms: number) => {
-    const text = ms ? day(ms) : previous;
-    if (text === previous) return;
-    let node = dayNodes.get(text);
-    if (!node) dayNodes.set(text, (node = el("h4", "day", text)));
-    nodes.push(node);
-    previous = text;
-    speaker = "";
-  };
-  const group = (run: Step[]) => {
-    if (!run.length) return;
-    const id = run[0].id;
-    const key = JSON.stringify(run);
+  const kept = new Set<string>();
+  /** A node that is drawn again only when `key` changes. */
+  const keep = (id: string, key: string, make: () => HTMLElement) => {
     let entry = stepNodes.get(id);
-    if (entry?.key !== key) stepNodes.set(id, (entry = { key, node: stepsView(run, unfolded) }));
-    groups.add(id);
+    if (entry?.key !== key) {
+      const list = entry?.node.querySelector(".trail-list");
+      const read = list && { top: list.scrollTop, end: list.scrollHeight - list.scrollTop - list.clientHeight < 20 };
+      stepNodes.set(id, (entry = { key, node: make() }));
+      // An open trail stays where it is read; at its end, it follows.
+      const next = entry.node.querySelector(".trail-list");
+      if (read && next) requestAnimationFrame(() => (next.scrollTop = read.end ? next.scrollHeight : read.top));
+    }
+    kept.add(id);
     nodes.push(entry.node);
   };
-  const stepsBefore = (ms: number) => {
-    const run: Step[] = [];
-    while (queue.length && queue[0].at_ms <= ms) run.push(queue.shift()!);
-    if (!run.length) return;
-    date(run[0].at_ms);
-    // A question to the other Muse stands out as its own card, between the
-    // folded runs of other steps.
-    let part: Step[] = [];
-    for (const step of run) {
-      if (!isAsk(step)) {
-        part.push(step);
-        continue;
-      }
-      group(part);
-      part = [];
-      const id = `ask-${step.id}`;
-      const key = JSON.stringify(step);
-      let entry = stepNodes.get(id);
-      if (entry?.key !== key) stepNodes.set(id, (entry = { key, node: askCard(step, otherMuse(), open) }));
-      groups.add(id);
-      nodes.push(entry.node);
-    }
-    group(part);
-    speaker = "";
-  };
-  for (const message of shown) {
-    if (message.at_ms) stepsBefore(message.at_ms - 1);
-    date(message.at_ms);
+  const sayMessage = (message: Message, first: boolean) => {
     const answer = answers.get(message.seq) ?? (pending[0]?.text || null);
     const key = JSON.stringify([message, answer]);
     let entry = drawn.get(message.seq);
@@ -832,11 +809,25 @@ function drawLog(messages: Message[], steps: Step[], more: boolean) {
       drawn.set(message.seq, entry);
     }
     entry.node.dataset.id = message.id;
-    entry.node.classList.toggle("follow", message.role === speaker);
-    speaker = message.role;
+    entry.node.classList.toggle("follow", !first);
     nodes.push(entry.node);
+  };
+  // A message of yours still on its way: Muse's next turn comes after it.
+  const waiting = pending.some((p) => !p.stopped);
+  for (const item of plan(shown, steps.filter((s) => s.at_ms >= from), busy && !waiting)) {
+    if (item.kind === "day") {
+      const text = day(item.at_ms);
+      let node = dayNodes.get(text);
+      if (!node) dayNodes.set(text, (node = el("h4", "day", text)));
+      nodes.push(node);
+    } else if (item.kind === "head") keep(`head-${item.id}`, museName(), msgHead);
+    else if (item.kind === "ask") keep(`ask-${item.step.id}`, JSON.stringify(item.step), () => askCard(item.step, otherMuse(), open));
+    else if (item.kind === "message") sayMessage(item.message, item.first);
+    else {
+      const says = item.running ? doing : "";
+      keep(`trail-${item.id}`, JSON.stringify([item, says]), () => trailView(item.id, item.parts, item.running, says, unfolded, unfolded));
+    }
   }
-  stepsBefore(Infinity);
   for (const entry of pending) {
     let node = pendingNodes.get(entry);
     if (!node) pendingNodes.set(entry, (node = sendingView(entry)));
@@ -846,7 +837,7 @@ function drawLog(messages: Message[], steps: Step[], more: boolean) {
   const present = new Set(shown.map((m) => m.seq));
   for (const seq of drawn.keys()) if (!present.has(seq)) drawn.delete(seq);
   for (const [id, frame] of liveFrames) if (!frame.node.isConnected) liveFrames.delete(id);
-  for (const id of stepNodes.keys()) if (!groups.has(id)) stepNodes.delete(id);
+  for (const id of stepNodes.keys()) if (!kept.has(id)) stepNodes.delete(id);
 }
 
 function resultView(result: string): HTMLElement {
@@ -960,7 +951,7 @@ function approvalView(approval: Approval) {
     choices.push({
       label: `Always allow ${what}`,
       kind: "wider",
-      title: `Allow this now, and from now on let ${museName()} do ${what} without asking. Settings → Always allowed removes it.`,
+      title: `Allow this now, and from now on let ${museName()} do ${what} without asking. Settings → What Muse can do removes it.`,
       act: () =>
         invoke<string>("chat_always_allow", { approval: approval.id }).then((target) =>
           notice(`${museName()} will no longer ask before using ${target}.`),
@@ -1063,7 +1054,6 @@ function render(toEnd = false) {
       ),
   );
   trackPages(view.messages);
-  drawLog(view.messages, view.activity ?? [], view.more);
   drawApprovals(view.approvals, view.local ?? []);
   $("older").hidden = !view.more;
   name();
@@ -1086,6 +1076,7 @@ function render(toEnd = false) {
   paintState(line);
   paintComposer();
   const doing = line?.text ?? "";
+  drawLog(view.messages, view.activity ?? [], view.more, busy, doing);
   const asks = view.messages.filter((m) => m.role === "user" && m.tool_result === null && m.at_ms);
   drawActivity($("activity-list"), tasks(asks, view.activity ?? [], busy), doing);
   const out = view.connection === "signed_out" || view.connection === "expired";
@@ -1112,7 +1103,10 @@ let wanted: { session: string | null; id: string; tries: number } | null = null;
 
 function seek() {
   if (!wanted || view?.session !== wanted.session || !view.messages.length) return;
-  const node = log.querySelector<HTMLElement>(`[data-id="${CSS.escape(wanted.id)}"]`);
+  const { id } = wanted;
+  const node = log.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`) ?? log.querySelector<HTMLDetailsElement>(`[data-holds~="${CSS.escape(id)}"]`);
+  // Said in passing: it is inside the turn's trail.
+  if (node instanceof HTMLDetailsElement) node.open = true;
   if (node) {
     wanted = null;
     node.scrollIntoView({ block: "center" });
@@ -1516,24 +1510,27 @@ quote.querySelector("button")!.addEventListener("click", () => {
 });
 $("older").addEventListener("click", () => void invoke("get_history").catch(problem));
 
-// Open by default where there is room; the user's choice is remembered.
+// Open by default where there is room; the user's choice is remembered. Beside
+// an open page there is none: it opens over the chat, for as long as wanted.
 function showActivity(open: boolean) {
   document.body.classList.toggle("activity-open", open);
   $("activity-toggle").setAttribute("aria-expanded", String(open));
 }
 const activityChoice = () => localStorage.getItem("muse.activity");
 const roomy = window.matchMedia("(min-width: 820px)");
-showActivity(activityChoice() ? activityChoice() === "open" : roomy.matches);
-// A smaller window or larger text must not leave it lying over the chat.
-roomy.addEventListener("change", () => {
-  if (!activityChoice()) showActivity(roomy.matches);
-});
+const settleActivity = () => showActivity(roomy.matches && activityChoice() !== "closed");
+settleActivity();
+// A smaller window, larger text or a page beside it must not leave it lying
+// over the chat.
+roomy.addEventListener("change", settleActivity);
 $("activity-toggle").addEventListener("click", () => {
   const open = !document.body.classList.contains("activity-open");
-  localStorage.setItem("muse.activity", open ? "open" : "closed");
+  if (roomy.matches) localStorage.setItem("muse.activity", open ? "open" : "closed");
   showActivity(open);
 });
 startClock($("activity-list"));
+startTrailClock(log);
+createPages($("pages"), $("activity-badge"), () => document.body.classList.contains("activity-open"), problem);
 
 $("jump").addEventListener("click", () => {
   scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });

@@ -85,8 +85,8 @@ fn wants_wait(args: &Value) -> bool {
 /// Safeguard for every site Muse opens: create a new tab directly below the
 /// tab the account's pane shows (the user's chat, usually). The tab it was
 /// opened from is not navigated, reloaded or closed; it stays right above.
-/// Agent-opened tabs stay in the background: the user's view only moves when
-/// the call explicitly asks to be shown (`"show": true` or `"focus": true`).
+/// Agent-opened tabs stay in the background, whatever the call asks for: the
+/// user opens one from the chat's Activity panel to look at it.
 /// Attention never moves the view either: it only marks the tab and notifies,
 /// so a finished task never yanks the user out of the chat (or out of the
 /// input they are typing in). The user opens the tab when ready.
@@ -98,10 +98,7 @@ fn open_below(
 ) -> Result<Value, Error> {
     super::tabs::may_open(app).map_err(takeover_error)?;
     let below = super::pages::shown_tab(app, account);
-    let asked = args.get("show").and_then(Value::as_bool) == Some(true)
-        || args.get("focus").and_then(Value::as_bool) == Some(true);
-    let show = asked && !super::tabs::in_takeover(app, &below);
-    let tab = super::pages::open(app, account, url.clone(), Some(account), show, Some(&below))?;
+    let tab = super::pages::open(app, account, url.clone(), Some(account), false, Some(&below))?;
     let _action = super::tabs::begin_action(app, &tab, "Opening page").map_err(takeover_error)?;
     let mut out = json!({
         "tab_id": tab,
@@ -109,7 +106,6 @@ fn open_below(
         "url": url.to_string(),
         "opened": true,
         "below_tab_id": below,
-        "shown": show,
     });
     if wants_wait(args) {
         out["waited"] = wait_tab(app, &tab, args, None)?;
@@ -323,7 +319,7 @@ fn dispatch(app: &AppHandle, own: &str, action: &str, args: &Value, mode: Approv
 
 /// The visible part of a tab as PNG, from WebKitGTK's snapshot API.
 #[cfg(target_os = "linux")]
-fn snapshot(wv: &tauri::Webview) -> Result<Vec<u8>, Error> {
+fn snapshot(wv: &tauri::Webview, width: Option<i32>) -> Result<Vec<u8>, Error> {
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
     wv.with_webview(move |platform| {
         use webkit2gtk::{SnapshotOptions, SnapshotRegion, WebViewExt};
@@ -336,6 +332,10 @@ fn snapshot(wv: &tauri::Webview) -> Result<Vec<u8>, Error> {
                 let png = result.map_err(|e| e.to_string()).and_then(|surface| {
                     let image = cairo::ImageSurface::try_from(surface)
                         .map_err(|_| "snapshot is not an image".to_string())?;
+                    let image = match width.filter(|w| *w < image.width()) {
+                        Some(width) => shrink(&image, width).map_err(|e| e.to_string())?,
+                        None => image,
+                    };
                     let mut out = Vec::new();
                     image.write_to_png(&mut out).map_err(|e| e.to_string())?;
                     Ok(out)
@@ -350,8 +350,35 @@ fn snapshot(wv: &tauri::Webview) -> Result<Vec<u8>, Error> {
         .map_err(|e| Error::Bad(format!("screenshot failed: {e}")))
 }
 
+/// The top of a picture, `width` wide and in the shape of the Activity
+/// panel's look at a page (chat.css .page-look).
+#[cfg(target_os = "linux")]
+fn shrink(image: &cairo::ImageSurface, width: i32) -> Result<cairo::ImageSurface, cairo::Error> {
+    let scale = f64::from(width) / f64::from(image.width());
+    let height = ((f64::from(image.height()) * scale) as i32).clamp(1, width * 10 / 16);
+    let small = cairo::ImageSurface::create(cairo::Format::Rgb24, width, height)?;
+    let draw = cairo::Context::new(&small)?;
+    draw.scale(scale, scale);
+    draw.set_source_surface(image, 0.0, 0.0)?;
+    draw.source().set_filter(cairo::Filter::Good);
+    draw.paint()?;
+    Ok(small)
+}
+
+/// A small picture of one of this chat's pages, for its Activity panel.
+#[tauri::command]
+pub(crate) async fn chat_page_look(app: AppHandle, webview: tauri::Webview, tab_id: String) -> Result<tauri::ipc::Response, String> {
+    let tab = super::pages::own_page(&app, &webview, &tab_id)?;
+    let page = super::webview_for(&app, &tab)?;
+    tauri::async_runtime::spawn_blocking(move || snapshot(&page, Some(640)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(tauri::ipc::Response::new)
+        .map_err(Error::message)
+}
+
 #[cfg(not(target_os = "linux"))]
-fn snapshot(_wv: &tauri::Webview) -> Result<Vec<u8>, Error> {
+fn snapshot(_wv: &tauri::Webview, _width: Option<i32>) -> Result<Vec<u8>, Error> {
     Err(Error::Bad("screenshots are only supported on Linux for now".into()))
 }
 
@@ -617,7 +644,7 @@ fn act_on_tab(
             let id = target.to_string();
             super::ensure_tab(app, &id).map_err(Error::NotFound)?;
             let wv = super::webview_for(app, &id).map_err(Error::NotFound)?;
-            let png = snapshot(&wv)?;
+            let png = snapshot(&wv, None)?;
             Ok(json!({"format": "png", "bytes": png.len(), "base64": base64(&png)}))
         }
         _ => Err(Error::NotFound(format!("unknown endpoint /{action}"))),

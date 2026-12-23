@@ -8,6 +8,7 @@ const PATHS = {
   forward: "M9 5l7 7-7 7",
   reload: "M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6",
   close: "M6 6l12 12M18 6L6 18",
+  collapse: "M4 5h16v14H4zM14 5v14M7.500 9.500l2.500 2.500-2.500 2.500",
   plus: "M12 5v14M5 12h14",
   pause: "M9 6v12M15 6v12",
   play: "M8 5l11 7-11 7z",

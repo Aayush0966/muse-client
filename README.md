@@ -12,7 +12,7 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 ## What it does
 
 **Several Muses, side by side**
-- Each account has its own private profile, colour and tabs, and stays signed in.
+- Each account has its own private profile, colour and pages, and stays signed in.
 - One Muse can ask another a question and use the answer.
 
 **Now, on one screen**
@@ -20,10 +20,11 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 
 **A full chat**
 
-![A chat with Iris, with her steps in the Activity panel](docs/images/chat.webp)
+![Iris at work in a chat, with the page she is reading in the Activity panel](docs/images/chat.webp)
 
 - Attach files, preview what Muse makes, search, dictate, and run code blocks in a sandbox.
-- The Activity panel lists each step while Muse works.
+- Everything Muse does for one request is one short turn: what it is doing now, then the answer. Open it to see every step.
+- The Activity panel shows the page Muse is working in, live. Click it to open the page beside the chat.
 - Quick ask puts a question to either Muse from any program.
 
 **In your meetings** (Linux)
@@ -36,7 +37,7 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 - Your own microphone and speakers are not used.
 
 **Muse at work in your app**
-- Muse can open websites in its own tabs, read them and click in them. You can take over a tab, or pause Muse everywhere.
+- Muse can open websites, read them and click in them. Pages never open by themselves on your screen. You can take over a page, or pause Muse everywhere.
 - Choose which skills each Muse has.
 - If you allow it, Muse can read files, edit them and run commands in folders you pick.
 
@@ -44,16 +45,16 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 
 ![Two requests for permission waiting on the Now screen](docs/images/approval.webp)
 
-- Muse asks before it writes a file or runs a command that changes something. You can set a chat to ask less often.
+- Muse asks before it writes a file or runs a command that changes something. Answer in the chat or on the notification, or set a chat to ask less often.
 - Each request shows exactly what will run, and when the request expires.
-- Risky commands such as `rm` and `git push` always ask. `sudo` never runs.
+- Even with **Approve all**, commands that delete, publish, change the system or name a secret file still ask. `sudo` never runs.
 - Computer access and the shell are off until you turn them on.
 
 **Comfortable all day**
 
 ![The Tourmaline, Ruby and Jade themes in Settings](docs/images/themes.webp)
 
-- Three dark themes with their own artwork and fonts: Tourmaline, Ruby and Jade. Choose in **Settings → Themes**.
+- Three dark themes with their own artwork and fonts: Tourmaline, Ruby and Jade. Choose in **Settings → Look**.
 - Four text sizes and a compact layout.
 
 ## Install
@@ -88,15 +89,15 @@ There is no download yet. You can [build it yourself](#build-it-yourself).
 
 1. Open the app and choose **Sign in with muse.ai**.
 2. Add another account in **Settings → Accounts**.
-3. To let Muse work with your files, add a folder in **Settings → Computer access**.
+3. To let Muse work with your files, add a folder in **Settings → What Muse can do**.
 
 ## Shortcuts
 
 | Keys | What they do |
 |---|---|
-| `Ctrl K` | Go to any chat, tab, screen or action |
+| `Ctrl K` | Go to any chat, page, screen or action |
 | `Ctrl 1` to `Ctrl 9` | Switch account |
-| `Ctrl Tab` | New tab |
+| `Ctrl Tab` | New page beside the chat |
 | `Ctrl F` | Search your chats |
 | `Alt A` / `Alt D` | Allow once, or don't allow, the first request waiting |
 | `Ctrl Shift M` | Show or hide the app from anywhere |

@@ -81,7 +81,7 @@ pub(crate) struct View {
     approvals: Vec<Approval>,
     approval_mode: ApprovalMode,
     /// Work mode: app browser, the other Muse, skills, interactive replies.
-    /// Chat mode: discussion and research, caveman style.
+    /// Chat mode: discussion and research.
     work_mode: bool,
     /// "connecting", "online", "offline", "expired" or "signed_out".
     connection: &'static str,
@@ -587,16 +587,13 @@ pub(crate) fn work_mode_now(app: &AppHandle, id: &str) -> bool {
     }
 }
 
-/// This account's open chat approval mode: what the user picked in the
-/// chat ("Ask", "Routine", "Approve all"). An account not loaded yet
-/// has not picked one: ask.
+/// The preset for a call that names no chat (the relay): the chats that are
+/// working decide, the strictest one winning, else the open chat. An account
+/// not loaded yet goes by what was picked in its main chat.
 pub(crate) fn approval_mode_now(app: &AppHandle, id: &str) -> ApprovalMode {
     match existing(app, id) {
-        Some(account) => account
-            .change(|t| t.approval_modes.get(&t.view.session).copied())
-            .flatten()
-            .unwrap_or_default(),
-        None => ApprovalMode::default(),
+        Some(account) => account.change(|t| mode_of_work(t)).unwrap_or_default(),
+        None => kept::<apptools::Memory>(id, "app.json").approvals.get("main").copied().unwrap_or_default(),
     }
 }
 
@@ -1054,8 +1051,14 @@ fn approval_mode_for(track: &Track, approval: &Approval) -> ApprovalMode {
     // A session this app has never seen is a thread Muse started itself (a
     // subagent, a connector action such as GitHub) for one of its chats.
     // Reading it as "Ask" made "Approve all in chat" ask anyway. It belongs to
-    // the chat that is working; with several working, the strictest preset
-    // wins, so one chat's "Approve all" never covers another's work.
+    // the chat that is working.
+    mode_of_work(track)
+}
+
+/// The preset of the chat that is working; with several working, the
+/// strictest wins, so one chat's "Approve all" never covers another's work.
+/// With none, the open chat's.
+fn mode_of_work(track: &Track) -> ApprovalMode {
     let now = Instant::now();
     let mut chats = track.open.clone();
     if !chats.contains(&track.view.session) {

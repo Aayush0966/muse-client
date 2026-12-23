@@ -16,7 +16,10 @@ yellow, orange or brown anywhere, including in artwork.
 | A gem stands for each Muse until it has a picture | You recognise a shape faster than a letter. |
 | The pearl gradient is the main action, or something that needs you, and nothing else | The brightest thing on the screen is always the next thing to do. |
 | A display font per theme for headings and names, a plain one for everything else | Elegance where there is room for it, legibility where you work. |
-| One bar, 64 px, across the window; page tabs add a 48 px address bar | Screens, pages and Muses are always in the same place, and the chat gets the full width. |
+| One bar, 64 px, across the window, with no tabs in it | Screens and Muses are always in the same place. |
+| A page opens beside the chat, only when you click it in Activity | What Muse reads is its business until you want to look. Then you see it next to the conversation. |
+| One request, one turn: name once, work folded into one line, then the answer | The answer is what you came for. The steps are there when you ask for them. |
+| Settings shows one section at a time | Each choice is found by its name, not by scrolling. |
 | Now is the first screen | It answers the first question: what needs me, what is running, what is done. |
 | A request for permission shows in its chat, and on Now with all the others | You can answer where you are, or answer everything in one place. |
 | Every permission card has the same order: allow once, don't allow, then anything wider, quieter | The safe habit works everywhere. Only the one-time answers have keys, and a key does nothing until the card has been up for a moment, so typing never approves. |
