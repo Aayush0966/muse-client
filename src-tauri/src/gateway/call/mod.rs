@@ -77,9 +77,6 @@ pub(crate) fn call_state(app: AppHandle, webview: tauri::Webview) -> std::result
 #[tauri::command]
 pub(crate) async fn call_start(app: AppHandle, webview: tauri::Webview) -> std::result::Result<(), String> {
     let id = service::own(&webview)?;
-    if !opus::available() {
-        return Err("Voice calls require libopus installed when building.".into());
-    }
     if !service::signed_in(&id) {
         return Err("Sign this Muse in first.".into());
     }

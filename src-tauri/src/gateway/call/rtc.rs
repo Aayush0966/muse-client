@@ -372,7 +372,7 @@ pub async fn run_cosmos_call(
     call_result
 }
 
-#[cfg(all(test, has_opus))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::TcpListener;

@@ -48,6 +48,10 @@ cpal = "0.18.2"
 # rust-crypto avoids BoringSSL/AWS-LC symbol clashes with wreq.
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
 aec3 = "0.4"
+# Bundled static libopus for voice calls: release builds must not depend on
+# a system libopus being installed on the build machine (or the user's).
+# The bundled build needs cmake + a C compiler at build time only.
+opusic-sys = { version = "0.7", features = ["bundled"] }
 base64 = "0.23"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
