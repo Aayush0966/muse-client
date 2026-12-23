@@ -103,6 +103,11 @@ pub(crate) fn local_for(app: &AppHandle, account: &str) -> Vec<Request> {
         .unwrap_or_default()
 }
 
+/// This request still waits for an answer.
+pub(crate) fn is_waiting(app: &AppHandle, id: u64) -> bool {
+    app.state::<Approvals>().0.lock().is_ok_and(|i| i.pending.iter().any(|(r, _)| r.id == id))
+}
+
 pub(crate) fn waiting(app: &AppHandle) -> bool {
     app.state::<Approvals>().0.lock().is_ok_and(|i| !i.pending.is_empty())
 }
@@ -223,6 +228,9 @@ fn answer_muse(
             &app, &account, &approval.id, &option.kind, option.scope.as_deref(), Some(&approval),
         ).await {
             crate::debug::error(&format!("Muse approval: {e}"));
+            // The press may have come from a notification, with nothing else
+            // on screen to say that it did not arrive.
+            crate::notify::tab(&app, "Your answer did not reach Muse", "Open the chat to answer again.", &account);
         }
         changed(&app);
     });
