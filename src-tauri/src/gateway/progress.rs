@@ -84,6 +84,191 @@ pub fn derive(connection: &str, working: bool, waiting: bool) -> Phase {
 /// Tool entries kept per account.
 const MOST: usize = 300;
 const MOST_TEXT: usize = 2000;
+const MAX_DRAFTS: usize = 8;
+const MAX_DRAFT_BYTES: usize = 256 * 1024;
+const DRAFT_TTL_MS: i64 = 5 * 60 * 1000;
+
+/// Independent sequence cursors for `chat.subscribe`: user rows, assistant
+/// rows, and live delta/status events each advance their own monotonic counter.
+#[derive(Default, Clone, Debug)]
+pub struct SeqCursors {
+    user: i64,
+    assistant: i64,
+    live: i64,
+}
+
+impl SeqCursors {
+    /// Returns false when `record` repeats a sequence already processed on its
+    /// own stream cursor.
+    pub fn accept(&mut self, record: &Value) -> bool {
+        let Some(seq) = record["seq"].as_i64().filter(|s| *s > 0) else {
+            return true;
+        };
+        let cursor = match record["event"].as_str() {
+            Some("message.user") => &mut self.user,
+            Some("message.assistant") => &mut self.assistant,
+            _ => &mut self.live,
+        };
+        if seq <= *cursor {
+            return false;
+        }
+        *cursor = seq;
+        true
+    }
+}
+
+/// An assistant reply currently streaming over `chat.subscribe`, overlaid onto
+/// the chat view until `chat.history` delivers the finalized row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveDraft {
+    pub id: String,
+    pub norm_id: String,
+    pub session: Option<String>,
+    pub text: String,
+    pub at_ms: i64,
+    pub done: bool,
+}
+
+fn strip_control(text: &str) -> String {
+    text.chars().filter(|&c| !matches!(c as u32, 0x00..=0x08 | 0x0b..=0x1f | 0x7f..=0x9f)).collect()
+}
+
+fn draft_wire_id(record: &Value) -> Option<&str> {
+    let payload = &record["payload"];
+    text(&payload["message_id"]).or_else(|| text(&record["message_id"])).or_else(|| text(&payload["id"]))
+}
+
+/// Fold a streaming delta event (`delta.message_start`, `delta.text_append`,
+/// `delta.message_done`) into `drafts`. Returns `Some(Effect::Show)` for live
+/// text appends (no history poll needed) and `Some(Effect::Read)` when a reply
+/// finishes so history fetches the authoritative message, files, and widgets.
+pub fn apply_delta(record: &Value, now: i64, drafts: &mut Vec<LiveDraft>) -> Option<Effect> {
+    let event = record["event"].as_str()?;
+    if !matches!(event, "delta.message_start" | "delta.text_append" | "delta.message_done") {
+        return None;
+    }
+    let payload = &record["payload"];
+    if payload["role"].as_str() == Some("user") {
+        return Some(Effect::Nothing);
+    }
+    let wire_id = draft_wire_id(record)?;
+    let norm_id = super::chat::normalize_assistant_id(wire_id).to_string();
+    let session = session_of(payload).or_else(|| {
+        (record["is_thread"] == true).then(|| text(&record["session_id"]).map(String::from)).flatten()
+    });
+    let pos = drafts.iter().position(|d| d.session == session && d.norm_id == norm_id);
+    let idx = match pos {
+        Some(i) => i,
+        None => {
+            if drafts.len() >= MAX_DRAFTS {
+                drafts.remove(0);
+            }
+            drafts.push(LiveDraft {
+                id: wire_id.to_string(),
+                norm_id,
+                session,
+                text: String::new(),
+                at_ms: now,
+                done: false,
+            });
+            drafts.len() - 1
+        }
+    };
+    let draft = &mut drafts[idx];
+    match event {
+        "delta.message_start" => {
+            draft.at_ms = now;
+            Some(Effect::Show)
+        }
+        "delta.text_append" => {
+            let chunk = payload["text"].as_str().unwrap_or("");
+            if !draft.done && !chunk.is_empty() {
+                let clean = strip_control(chunk);
+                if draft.text.len() + clean.len() <= MAX_DRAFT_BYTES {
+                    draft.text.push_str(&clean);
+                }
+                draft.at_ms = now;
+                Some(Effect::Show)
+            } else {
+                Some(Effect::Nothing)
+            }
+        }
+        "delta.message_done" => {
+            if let Some(final_text) = payload["display_text"]
+                .as_str()
+                .or_else(|| payload["content"].as_str().filter(|s| !s.is_empty()))
+            {
+                let clean = strip_control(final_text);
+                if clean.len() <= MAX_DRAFT_BYTES {
+                    draft.text = clean;
+                }
+            }
+            draft.done = true;
+            draft.at_ms = now;
+            Some(Effect::Read)
+        }
+        _ => None,
+    }
+}
+
+/// Overlay live streaming drafts onto `messages` for `session`, updating any
+/// unfinished history row with the same normalized ID or appending a live draft
+/// bubble when history hasn't returned the message yet.
+pub fn merge_drafts(
+    messages: &mut Vec<super::chat::Message>,
+    drafts: &[LiveDraft],
+    session: &Option<String>,
+    stopped_before: impl Fn(i64) -> bool,
+) {
+    for draft in drafts {
+        if &draft.session != session || stopped_before(draft.at_ms) {
+            continue;
+        }
+        let clean = super::chat::clean_draft_text(&draft.text);
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(existing) = messages.iter_mut().find(|m| {
+            m.role == "assistant"
+                && !m.id.is_empty()
+                && super::chat::normalize_assistant_id(&m.id) == draft.norm_id
+        }) {
+            if !existing.done && clean.len() > existing.text.len() {
+                existing.text = clean;
+            }
+            continue;
+        }
+        let next_seq = messages.iter().map(|m| m.seq).max().unwrap_or(0) + 1;
+        messages.push(super::chat::Message {
+            seq: next_seq,
+            id: draft.id.clone(),
+            role: "assistant",
+            text: clean,
+            at_ms: draft.at_ms,
+            done: false,
+            ..super::chat::Message::default()
+        });
+    }
+}
+
+/// Drop drafts whose authoritative finished message has landed in `messages`,
+/// or drafts that have gone stale.
+pub fn prune_drafts(drafts: &mut Vec<LiveDraft>, session: &Option<String>, messages: &[super::chat::Message], now: i64) {
+    drafts.retain(|d| {
+        if now - d.at_ms > DRAFT_TTL_MS {
+            return false;
+        }
+        if &d.session != session {
+            return true;
+        }
+        !messages.iter().any(|m| {
+            m.role == "assistant"
+                && m.done
+                && !m.id.is_empty()
+                && super::chat::normalize_assistant_id(&m.id) == d.norm_id
+        })
+    });
+}
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 pub struct Activity {
@@ -266,6 +451,21 @@ pub fn apply(record: &Value, now: i64, status: &mut Option<Status>, log: &mut Ve
             });
             Effect::Show
         }
+        "task.status" => {
+            let task_state = text(&payload["status"]).unwrap_or_default();
+            let code = text(&payload["activity_code"]).unwrap_or(task_state);
+            let words = text(&payload["activity_text"]).map(String::from);
+            let session = session_of(payload);
+            let busy = status_busy(code, words.as_deref());
+            *status = Some(Status {
+                busy,
+                text: words.unwrap_or_else(|| pretty(code)),
+                emoji: text(&payload["activity_emoji"]).map(String::from),
+                at_ms: now,
+                session,
+            });
+            if busy { Effect::Show } else { Effect::Read }
+        }
         "delta.tool_start" => tool(payload, false, now, log),
         "delta.tool_done" => tool(payload, true, now, log),
         "model_lock.updated" => Effect::Nothing,
@@ -373,5 +573,73 @@ mod phase_tests {
         assert_eq!(Phase::worst([Phase::Idle, Phase::Idle]), Phase::Idle);
         assert_eq!(Phase::worst([Phase::Reconnecting, Phase::Idle]), Phase::Reconnecting);
         assert_eq!(Phase::worst([]), Phase::Idle);
+    }
+
+    #[test]
+    fn seq_cursors_dedup_independently_by_stream() {
+        let mut seqs = SeqCursors::default();
+        assert!(seqs.accept(&json!({"event": "message.user", "seq": 10})));
+        assert!(!seqs.accept(&json!({"event": "message.user", "seq": 10})));
+        // An assistant row with a smaller seq than user still passes.
+        assert!(seqs.accept(&json!({"event": "message.assistant", "seq": 5})));
+        assert!(!seqs.accept(&json!({"event": "message.assistant", "seq": 4})));
+        // Live deltas have their own cursor too.
+        assert!(seqs.accept(&json!({"event": "delta.text_append", "seq": 1})));
+        assert!(seqs.accept(&json!({"event": "delta.text_append", "seq": 2})));
+        assert!(!seqs.accept(&json!({"event": "delta.text_append", "seq": 2})));
+        // Events without a positive seq are never dropped.
+        assert!(seqs.accept(&json!({"event": "agent.status"})));
+    }
+
+    #[test]
+    fn live_deltas_stream_merge_and_prune_on_history_done() {
+        let mut drafts = Vec::new();
+        assert_eq!(
+            apply_delta(&json!({"event": "delta.message_start", "payload": {"message_id": "assistant-msg-42"}}), 100, &mut drafts),
+            Some(Effect::Show)
+        );
+        assert_eq!(
+            apply_delta(&json!({"event": "delta.text_append", "payload": {"message_id": "assistant-msg-42", "text": "Hello "}}), 110, &mut drafts),
+            Some(Effect::Show)
+        );
+        assert_eq!(
+            apply_delta(&json!({"event": "delta.text_append", "payload": {"message_id": "42", "text": "world!\n```muse-app\n{\"tool\":\"open\"}"}}), 120, &mut drafts),
+            Some(Effect::Show)
+        );
+        // Incomplete muse-app fence is stripped while streaming.
+        let mut msgs = Vec::new();
+        merge_drafts(&mut msgs, &drafts, &None, |_| false);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text, "Hello world!");
+        assert!(!msgs[0].done);
+
+        // Matches unfinished history row by normalized id (without duplicating).
+        let mut history_draft = vec![super::super::chat::Message {
+            seq: 5,
+            id: "42".into(),
+            role: "assistant",
+            text: "Hello".into(),
+            done: false,
+            ..Default::default()
+        }];
+        merge_drafts(&mut history_draft, &drafts, &None, |_| false);
+        assert_eq!(history_draft.len(), 1);
+        assert_eq!(history_draft[0].text, "Hello world!");
+
+        // Finalizing triggers a history read, and finished history prunes the draft.
+        assert_eq!(
+            apply_delta(&json!({"event": "delta.message_done", "payload": {"message_id": "assistant-msg-42", "display_text": "Hello world!"}}), 130, &mut drafts),
+            Some(Effect::Read)
+        );
+        let history_done = vec![super::super::chat::Message {
+            seq: 5,
+            id: "42".into(),
+            role: "assistant",
+            text: "Hello world!".into(),
+            done: true,
+            ..Default::default()
+        }];
+        prune_drafts(&mut drafts, &None, &history_done, 140);
+        assert!(drafts.is_empty());
     }
 }

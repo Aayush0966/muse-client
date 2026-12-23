@@ -900,6 +900,7 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 /// never hang on a stuck webview.
 fn graceful_exit(app: tauri::AppHandle, code: Option<i32>) {
     pages::save(&app);
+    gateway::call::shut(&app);
     gateway::signin::close(&app, None);
     let mut ids: Vec<String> = app
         .state::<AppState>()
@@ -980,6 +981,7 @@ pub fn run() {
         .manage(update::Updater::default())
         .manage(gateway::service::Light::default())
         .manage(gateway::service::Mic::default())
+        .manage(gateway::call::VoiceCalls::default())
         .manage(meet::Meetings::default())
         // Widgets load from widget://, not srcdoc: a srcdoc document
         // inherits the window's policy (no inline scripts) and stays
@@ -1140,6 +1142,10 @@ pub fn run() {
             gateway::service::muse_usage,
             gateway::service::dictate_start,
             gateway::service::dictate_stop,
+            gateway::call::call_state,
+            gateway::call::call_start,
+            gateway::call::call_stop,
+            gateway::call::call_mute,
             gateway::service::gateway_raw,
             gateway::service::muse_skills,
             gateway::service::muse_skill_add,
@@ -1175,6 +1181,7 @@ pub fn run() {
             // the webviews already gone).
             tauri::RunEvent::Exit => {
                 pages::save(app);
+                gateway::call::shut(app);
                 meet::shut(app);
             }
             _ => {}

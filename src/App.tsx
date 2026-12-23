@@ -311,7 +311,13 @@ export default function App() {
         {view === "now" && <NowView accounts={accounts} tabs={tabs} approvals={pending} finished={finished} onShow={show} />}
         {view === "meetings" && <MeetingView accounts={accounts} tabs={tabs} meeting={meeting} />}
         {view === "skills" && <SkillsView accounts={accounts} activeId={activeId} museNameOf={museNameOf} />}
-        {view === "usage" && <UsageView accounts={accounts} museNameOf={museNameOf} />}
+        {view === "usage" && (
+          <UsageView
+            accounts={accounts}
+            museNameOf={museNameOf}
+            onShow={(id) => show(chatOf(id)?.tab_id ?? id, id)}
+          />
+        )}
         {view === "debug" && <DebugView />}
         {view === "settings" && (
           <SettingsView

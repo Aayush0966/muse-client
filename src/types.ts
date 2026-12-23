@@ -104,7 +104,7 @@ export type UpdateState = {
 };
 // Mirrors Usage in src-tauri/src/gateway/usage.rs.
 export type Meter = { label: string; value: string; percent: number | null };
-export type Usage = { plan: string; main: Meter; extra: Meter | null; note: string | null };
+export type Usage = { plan: string; main: Meter; extra: Meter | null; note: string | null; delta_today?: number | null };
 
 /** When a Muse in a call speaks: asked by name, told by the user, or also by itself. */
 export type MeetingWhen = "asked" | "told" | "helpful";

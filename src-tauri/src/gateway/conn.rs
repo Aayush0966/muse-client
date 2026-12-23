@@ -21,10 +21,16 @@ use super::proto;
 use super::routes::{self, Route};
 
 const HOST: &str = "hatch.metaaivm.com";
+const APP_ID: &str = "hatch-web";
 const PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
 /// A Noise message holds 65535 bytes including a 16 byte tag; leave room for
 /// the transport frame around each piece.
 const CHUNK: usize = 65_000;
+/// Large request bodies go as 16 KiB BodyChunk frames instead of inline,
+/// staying well under the VM's 256 KiB per-message transport cap.
+const MAX_INLINE_BODY: usize = 64 * 1024;
+const REQUEST_CHUNK: usize = 16 * 1024;
+const MAX_STREAMS: usize = 64;
 const MAX_REPLY: usize = 96 * 1024 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const PING_EVERY: Duration = Duration::from_secs(25);
@@ -102,6 +108,38 @@ pub fn request_id() -> String {
     format!("{:016x}{:016x}", random_id(), random_id())
 }
 
+/// Build the ServiceFrame(s) for one outgoing request, splitting large bodies
+/// into 16 KiB BodyChunk frames so no single transport message exceeds limits.
+fn request_frames(stream_id: i64, mut request: proto::ApplicationRequest) -> Vec<proto::ServiceFrame> {
+    if request.body.len() <= MAX_INLINE_BODY {
+        return vec![proto::ServiceFrame { stream_id, kind: Some(proto::Kind::Request(request)) }];
+    }
+    let body = std::mem::take(&mut request.body);
+    request.end_body = false;
+    let mut frames = Vec::with_capacity(1 + body.len().div_ceil(REQUEST_CHUNK));
+    frames.push(proto::ServiceFrame { stream_id, kind: Some(proto::Kind::Request(request)) });
+    let chunks: Vec<&[u8]> = body.chunks(REQUEST_CHUNK).collect();
+    let last = chunks.len().saturating_sub(1);
+    for (i, part) in chunks.into_iter().enumerate() {
+        frames.push(proto::ServiceFrame {
+            stream_id,
+            kind: Some(proto::Kind::BodyChunk(proto::BodyChunk {
+                data: part.to_vec(),
+                end_body: i == last,
+            })),
+        });
+    }
+    frames
+}
+
+fn noise_ws_url(vm: &str, token: &str) -> String {
+    format!(
+        "wss://{HOST}/v1/noise?vm_id={}&auth_token={}&app_id={APP_ID}",
+        percent_encoding::utf8_percent_encode(vm, routes::KEEP),
+        percent_encoding::utf8_percent_encode(token, routes::KEEP),
+    )
+}
+
 async fn open_socket(
     client: &wreq::Client,
     cookies: &str,
@@ -109,11 +147,7 @@ async fn open_socket(
     vm: &str,
     token: &str,
 ) -> Result<wreq::ws::WebSocket> {
-    let url = format!(
-        "wss://{HOST}/v1/noise?vm_id={}&auth_token={}",
-        percent_encoding::utf8_percent_encode(vm, routes::KEEP),
-        percent_encoding::utf8_percent_encode(token, routes::KEEP),
-    );
+    let url = noise_ws_url(vm, token);
     // Errors from the socket are never shown: the address holds the token.
     let fail = |status: Option<u16>| match status {
         Some(s @ 502..=504) => Error::new("connect", Kind::Unavailable, format!("the Muse gateway is unavailable (HTTP {s}); retry in a moment")),
@@ -194,29 +228,40 @@ async fn run(
         tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else { break };
-                let (stream_id, service, kind) = match command {
+                let (service, frames) = match command {
                     Command::Open { stream, service, request, reply } => {
+                        if streams.len() >= MAX_STREAMS {
+                            let _ = reply.send(proto::Kind::Reset(proto::Reset {
+                                code: 429,
+                                reason: "too many concurrent gateway requests".into(),
+                            }));
+                            continue;
+                        }
                         streams.insert(stream, reply);
-                        (stream, service, proto::Kind::Request(request))
+                        (service, request_frames(stream, request))
                     }
                     Command::Cancel { stream, service } => {
                         if streams.remove(&stream).is_none() {
                             continue;
                         }
-                        (stream, service, proto::Kind::Reset(proto::Reset { code: 1, reason: String::new() }))
+                        (service, vec![proto::ServiceFrame {
+                            stream_id: stream,
+                            kind: Some(proto::Kind::Reset(proto::Reset { code: 1, reason: String::new() })),
+                        }])
                     }
                 };
-                let frame = proto::ServiceFrame { stream_id, kind: Some(kind) };
-                let envelope = proto::ServiceRequest { service, payload: frame.encode_to_vec() };
                 let mut broken = false;
-                for piece in split(&envelope.encode_to_vec(), random_id()) {
-                    let Ok(length) = noise.write_message(&piece.encode_to_vec(), &mut buffer) else {
-                        broken = true;
-                        break;
-                    };
-                    if sink.send(Message::Binary(buffer[..length].to_vec().into())).await.is_err() {
-                        broken = true;
-                        break;
+                'send: for frame in frames {
+                    let envelope = proto::ServiceRequest { service, payload: frame.encode_to_vec() };
+                    for piece in split(&envelope.encode_to_vec(), random_id()) {
+                        let Ok(length) = noise.write_message(&piece.encode_to_vec(), &mut buffer) else {
+                            broken = true;
+                            break 'send;
+                        };
+                        if sink.send(Message::Binary(buffer[..length].to_vec().into())).await.is_err() {
+                            broken = true;
+                            break 'send;
+                        }
                     }
                 }
                 if broken {
@@ -379,7 +424,10 @@ impl Gateway {
 
     pub fn open_route(&self, route: &Route, params: &Value) -> Result<Call> {
         let (path, body) = routes::request(route, params)?;
-        let mut headers = vec![proto::Header { key: "x-request-id".into(), value: request_id() }];
+        let mut headers = vec![
+            proto::Header { key: "x-request-id".into(), value: request_id() },
+            proto::Header { key: "x-app-id".into(), value: APP_ID.into() },
+        ];
         if !body.is_empty() {
             headers.push(proto::Header { key: "content-type".into(), value: "application/json".into() });
         }
@@ -505,5 +553,43 @@ mod tests {
         assert_eq!(unwrap_reply("a.b", br#"{"ok":true,"result":{"x":1}}"#).unwrap()["x"], 1);
         let error = unwrap_reply("a.b", br#"{"ok":false,"error":"nope"}"#).unwrap_err().to_string();
         assert!(error.contains("a.b") && error.contains("nope"));
+    }
+
+    #[test]
+    fn large_requests_stream_as_body_chunks_and_carry_app_id() {
+        assert!(noise_ws_url("vm1", "tok").ends_with("&app_id=hatch-web"));
+        let small = proto::ApplicationRequest {
+            verb: "POST".into(),
+            path: "/chat/stream".into(),
+            headers: vec![],
+            body: vec![b'a'; 1024],
+            end_body: true,
+        };
+        let frames = request_frames(1, small);
+        assert_eq!(frames.len(), 1);
+        assert!(matches!(&frames[0].kind, Some(proto::Kind::Request(r)) if r.end_body && r.body.len() == 1024));
+
+        let large = proto::ApplicationRequest {
+            verb: "POST".into(),
+            path: "/chat/stream".into(),
+            headers: vec![],
+            body: vec![b'b'; MAX_INLINE_BODY + REQUEST_CHUNK + 5],
+            end_body: true,
+        };
+        let frames = request_frames(2, large);
+        // 1 header frame + ceil((64 KiB + 16 KiB + 5) / 16 KiB) = 1 + 6 = 7 frames.
+        assert_eq!(frames.len(), 7);
+        assert!(matches!(&frames[0].kind, Some(proto::Kind::Request(r)) if !r.end_body && r.body.is_empty()));
+        let mut reassembled = Vec::new();
+        for (i, frame) in frames[1..].iter().enumerate() {
+            match &frame.kind {
+                Some(proto::Kind::BodyChunk(c)) => {
+                    assert_eq!(c.end_body, i + 1 == frames.len() - 1);
+                    reassembled.extend_from_slice(&c.data);
+                }
+                other => panic!("expected BodyChunk, got {other:?}"),
+            }
+        }
+        assert_eq!(reassembled.len(), MAX_INLINE_BODY + REQUEST_CHUNK + 5);
     }
 }

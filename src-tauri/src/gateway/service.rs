@@ -185,6 +185,10 @@ struct Track {
     /// Temporary chats: kept out of every file this app writes, and deleted
     /// when closed (or at the next start, if the app quit first).
     temp: HashSet<String>,
+    /// Live assistant replies streaming over `chat.subscribe`.
+    drafts: Vec<progress::LiveDraft>,
+    /// Per-stream sequence cursors for the current `chat.subscribe` connection.
+    seqs: progress::SeqCursors,
 }
 
 pub(crate) struct Account {
@@ -342,6 +346,7 @@ fn stop(app: &AppHandle, id: &str) {
 pub(crate) fn forget(app: &AppHandle, id: &str) {
     // Or a sign-in still open would save a login for it afterwards.
     super::signin::close(app, Some(id));
+    super::call::stop_if(app, Some(id));
     stop(app, id);
     let _ = std::fs::remove_dir_all(dir(id));
 }
@@ -427,6 +432,7 @@ impl Account {
             .change(|t| {
                 let mut view = t.view.clone();
                 let key = apptools::key(view.session.as_deref());
+                progress::merge_drafts(&mut view.messages, &t.drafts, &view.session, |at| before_stop(t, &key, at));
                 view.status = t.statuses.get(&key).filter(|s| live_busy(t, &key, s)).cloned();
                 let mine: Vec<&Activity> = t.log.iter().filter(|a| a.session == view.session).collect();
                 view.activity = mine[mine.len().saturating_sub(SHOWN_ACTIVITY)..].iter().map(|a| (*a).clone()).collect();
@@ -488,8 +494,15 @@ impl Account {
         let mut own_browser = None;
         let (effect, show) = self
             .change(|t| {
+                if !t.seqs.accept(record) {
+                    return (Effect::Nothing, false);
+                }
                 if record["event"].as_str().is_some_and(|e| e.starts_with("approvals.")) {
                     t.approvals_read = None;
+                }
+                if let Some(effect) = progress::apply_delta(record, ops::now_ms(), &mut t.drafts) {
+                    t.view.working = is_working(t, Instant::now());
+                    return (effect, effect == Effect::Show);
                 }
                 let mut status = None;
                 let effect = progress::apply(record, ops::now_ms(), &mut status, &mut t.log);
@@ -784,7 +797,13 @@ fn working_now(
     // A draft cut off by Stop never finishes in the history: not work.
     let drafting = messages
         .last()
-        .is_some_and(|m| !m.done && ops::now_ms() - m.at_ms < STATUS_MS && !before_stop(track, &key, m.at_ms));
+        .is_some_and(|m| !m.done && ops::now_ms() - m.at_ms < STATUS_MS && !before_stop(track, &key, m.at_ms))
+        || track.drafts.iter().any(|d| {
+            &d.session == session
+                && !d.done
+                && ops::now_ms() - d.at_ms < STATUS_MS
+                && !before_stop(track, &key, d.at_ms)
+        });
     // A send with no reply yet is still working, however long the answer
     // takes: the old five-minute cap flipped the status to "Ready" with no
     // reply and no message, so a stalled run looked finished.
@@ -883,6 +902,9 @@ async fn refresh_background(app: &AppHandle, account: &Account) {
                         if fresh.iter().any(|m| m.role == "user" && m.tool_result.is_none()) {
                             state.rounds = 0;
                         }
+                        if let Some(state) = t.chats.get(&session) {
+                            progress::prune_drafts(&mut t.drafts, &session, &state.messages, ops::now_ms());
+                        }
                         fresh
                     })
                     .unwrap_or_default();
@@ -945,6 +967,7 @@ async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
             }
             let before = t.view.clone();
             let fresh = absorb(t, messages, newest, Instant::now());
+            progress::prune_drafts(&mut t.drafts, &session, &t.view.messages, ops::now_ms());
             if let Some(name) = name {
                 t.view.name = Some(name);
                 t.view.avatar = avatar_revision(&account.id);
@@ -1363,17 +1386,33 @@ async fn next_live(live: &mut Option<Call>) -> Result<Option<Value>> {
     }
 }
 
+/// Require 2 consecutive auth failures before marking a login expired so a
+/// transient proxy/WAF blip reconnects instead of flashing "Sign in again".
+fn connection_after_error(kind: &Kind, auth_failures: &mut u32) -> (&'static str, bool) {
+    if *kind == Kind::Auth {
+        *auth_failures = auth_failures.saturating_add(1);
+        if *auth_failures >= 2 {
+            return ("expired", true);
+        }
+    } else {
+        *auth_failures = 0;
+    }
+    ("offline", false)
+}
+
 async fn watch(app: AppHandle, account: Arc<Account>) {
     let mut live: Option<Call> = None;
     let mut failures = 0u32;
+    let mut auth_failures = 0u32;
     // Last live record; a working chat silent this long has a stalled
     // stream, so drop it and let the loop re-subscribe (history polling
-    // already resyncs content every 1.5s while working).
+    // already resyncs content as a fallback while working).
     let mut last_live = Instant::now();
     while !account.stopped.load(Ordering::Relaxed) {
         let delay = match refresh(&app, &account).await {
             Ok(()) => {
                 failures = 0;
+                auth_failures = 0;
                 refresh_background(&app, &account).await;
                 pick_up(&app, &account);
                 sync_context(&app, &account).await;
@@ -1385,30 +1424,35 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
                     live = None;
                 }
                 if live.is_none() {
-                    // History has the content; live events say when to read it
-                    // and what Muse is doing meanwhile.
+                    // Live deltas stream text directly; history resyncs final
+                    // messages, widgets, files, and missed events.
                     if let Ok(gateway) = account.gateway(&app).await {
                         live = gateway
                             .open("chat.subscribe", &json!({"capabilities": ["chat_cancel", "delta_stream"]}))
                             .ok();
+                        if live.is_some() {
+                            account.change(|t| t.seqs = progress::SeqCursors::default());
+                            last_live = Instant::now();
+                        }
                     }
                 }
                 let working = account.change(|t| any_working(t, Instant::now())).unwrap_or(false);
+                let has_live = live.is_some();
                 if working {
-                    Duration::from_millis(1500)
+                    Duration::from_millis(if has_live { 4_000 } else { 1_500 })
                 } else if crate::tabs::watching(&app, &account.id) {
-                    Duration::from_secs(5)
+                    Duration::from_secs(if has_live { 10 } else { 5 })
                 } else {
-                    Duration::from_secs(15)
+                    Duration::from_secs(if has_live { 20 } else { 15 })
                 }
             }
             Err(error) => {
                 failures += 1;
                 live = None;
-                // A 502 does not close the tunnel, so drop the cached
-                // connection here too: the next refresh reconnects and wakes
-                // the computer instead of failing on the same one.
-                if error.kind.is_transient() {
+                let (connection, expired) = connection_after_error(&error.kind, &mut auth_failures);
+                // A 502 or first auth blip drops the cached connection so the
+                // next refresh reconnects (and wakes or reloads fresh cookies).
+                if error.kind.is_transient() || (error.kind == Kind::Auth && !expired) {
                     account.drop_gateway().await;
                 }
                 let changed = account
@@ -1417,12 +1461,14 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
                         // instead of the raw method error.
                         let message = Some(if error.kind.is_transient() {
                             "Muse's computer is waking up \u{2014} retrying\u{2026}".to_string()
+                        } else if error.kind == Kind::Auth && !expired {
+                            "Checking login\u{2026}".to_string()
                         } else {
                             error.to_string()
                         });
-                        let changed = t.view.error != message;
+                        let changed = t.view.error != message || t.view.connection != connection;
                         t.view.error = message;
-                        t.view.connection = if error.kind == Kind::Auth { "expired" } else { "offline" };
+                        t.view.connection = connection;
                         // A failed refresh is a reconnect, not a finish:
                         // keep the working indicator until real completion.
                         t.view.working = is_working(t, Instant::now());
@@ -1433,13 +1479,19 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
                     crate::debug::error(&format!("Muse light chat: {error}"));
                     account.publish(&app);
                 }
-                // A login that stopped working needs the user, not retries.
-                let slow = if error.kind == Kind::Auth { 300 } else { 3 * u64::from(failures.min(20)) };
+                // First auth miss retries promptly; confirmed expiry waits for the user.
+                let slow = if expired {
+                    300
+                } else if error.kind == Kind::Auth {
+                    2
+                } else {
+                    3 * u64::from(failures.min(20))
+                };
                 Duration::from_secs(slow)
             }
         };
         let until = tokio::time::Instant::now() + delay;
-        // Status and tool events are shown at once; the rest ends the wait.
+        // Status, tools and text deltas are shown at once; the rest ends the wait.
         let mut read = false;
         while !read {
             tokio::select! {
@@ -1459,7 +1511,7 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
         }
         if read {
             // Many events arrive together; read once for all of them.
-            let until = tokio::time::Instant::now() + Duration::from_millis(700);
+            let until = tokio::time::Instant::now() + Duration::from_millis(250);
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep_until(until) => break,
@@ -2146,6 +2198,7 @@ pub(crate) async fn chat_stop(app: AppHandle, webview: tauri::Webview) -> std::r
         t.replied = None;
         let key = apptools::key(session.as_deref());
         t.statuses.remove(&key);
+        t.drafts.retain(|d| d.session != session);
         t.stopped.insert(key.clone(), ops::now_ms());
         t.working_since.remove(&key);
         progress::settle(&mut t.log, &session, ops::now_ms());
@@ -2618,6 +2671,10 @@ fn stop_mic(app: &AppHandle) {
     }
 }
 
+pub(crate) fn stop_mic_for_call(app: &AppHandle) {
+    stop_mic(app);
+}
+
 /// The microphone never stays open for a chat that is not on screen.
 pub(crate) fn mic_only_for(app: &AppHandle, on_screen: &[String]) {
     let hidden = app
@@ -2736,7 +2793,9 @@ pub(crate) async fn light_status(app: AppHandle, accounts: Vec<String>) -> std::
 pub(crate) async fn muse_usage(account: String) -> std::result::Result<super::usage::Usage, String> {
     let id = crate::sanitize_id(&account);
     let jar = login::load(&cookie_file(&id)).map_err(|_| "Sign this account in first.".to_string())?;
-    super::usage::read(&login::header(&jar)).await.map_err(text)
+    let mut usage = super::usage::read(&login::header(&jar)).await.map_err(text)?;
+    usage.delta_today = usage.main.percent.and_then(|p| super::usage::record_today(&id, p));
+    Ok(usage)
 }
 
 /// Open the muse.ai sign-in window for an account.
@@ -2904,6 +2963,7 @@ pub(crate) fn sign_in_failed(app: &AppHandle, id: &str, error: &str) {
 #[tauri::command]
 pub(crate) async fn light_sign_out(app: AppHandle, account: String) -> std::result::Result<(), String> {
     let id = crate::sanitize_id(&account);
+    super::call::stop_if(&app, Some(&id));
     stop(&app, &id);
     match std::fs::remove_file(cookie_file(&id)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
@@ -3183,5 +3243,36 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(std::fs::read(first).unwrap(), b"1");
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn auth_requires_two_strikes_before_expiring() {
+        let mut strikes = 0;
+        assert_eq!(connection_after_error(&Kind::Auth, &mut strikes), ("offline", false));
+        assert_eq!(strikes, 1);
+        assert_eq!(connection_after_error(&Kind::Auth, &mut strikes), ("expired", true));
+        assert_eq!(strikes, 2);
+        // Non-auth error resets auth strike counter.
+        assert_eq!(connection_after_error(&Kind::Unavailable, &mut strikes), ("offline", false));
+        assert_eq!(strikes, 0);
+        assert_eq!(connection_after_error(&Kind::Auth, &mut strikes), ("offline", false));
+    }
+
+    #[test]
+    fn live_draft_counts_as_working_until_stopped_or_done() {
+        let start = Instant::now();
+        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
+        assert!(!is_working(&track, start));
+        track.drafts.push(progress::LiveDraft {
+            id: "assistant-msg-9".into(),
+            norm_id: "9".into(),
+            session: None,
+            text: "Thinking out loud".into(),
+            at_ms: ops::now_ms(),
+            done: false,
+        });
+        assert!(is_working(&track, start));
+        track.stopped.insert(apptools::key(None), ops::now_ms());
+        assert!(!is_working(&track, start));
     }
 }

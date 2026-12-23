@@ -87,6 +87,10 @@ const COMMANDS: &[&str] = &[
     "muse_usage",
     "dictate_start",
     "dictate_stop",
+    "call_state",
+    "call_start",
+    "call_stop",
+    "call_mute",
     "gateway_raw",
     "muse_skills",
     "muse_skill_add",
@@ -125,8 +129,32 @@ fn stamp() {
     }
 }
 
+fn opus() {
+    println!("cargo:rustc-check-cfg=cfg(has_opus)");
+    let Ok(out) = std::process::Command::new("pkg-config").args(["--libs", "opus"]).output() else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let flags = String::from_utf8_lossy(&out.stdout);
+    let mut linked = false;
+    for token in flags.split_whitespace() {
+        if let Some(dir) = token.strip_prefix("-L") {
+            println!("cargo:rustc-link-search=native={dir}");
+        } else if let Some(lib) = token.strip_prefix("-l") {
+            println!("cargo:rustc-link-lib={lib}");
+            linked = true;
+        }
+    }
+    if linked {
+        println!("cargo:rustc-cfg=has_opus");
+    }
+}
+
 fn main() {
     stamp();
+    opus();
     tauri_build::try_build(
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),
     )

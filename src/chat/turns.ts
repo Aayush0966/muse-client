@@ -71,7 +71,8 @@ export function plan<M extends Said>(messages: M[], steps: Step[], busy: boolean
   const close = (last: boolean) => {
     if (!turn.length) return;
     const working = last && busy;
-    const lastStep = turn.reduce((at, e, i) => (e.step ? i : at), -1);
+    const lastAssistant = turn.reduce((at, e, i) => (e.message && e.message.role === "assistant" ? i : at), -1);
+    const lastWorkStep = turn.reduce((at, e, i) => (e.step && e.step.source !== "think" ? i : at), -1);
     let trail: Part[] = [];
     const flush = (running: boolean) => {
       if (!trail.length) return;
@@ -82,14 +83,20 @@ export function plan<M extends Said>(messages: M[], steps: Step[], busy: boolean
     const { message, step } = turn[0];
     items.push({ kind: "head", id: message ? `m${message.seq}` : step!.id });
     turn.forEach(({ message, step }, i) => {
+      // Never fold the final assistant reply of a finished turn into the work
+      // box, even when a trailing status ("is responding") lands a moment later.
+      const folded = !!message && passing(message) && (i < lastAssistant || (working && i < lastWorkStep));
       if (step && !isAsk(step)) trail.push({ step });
-      else if (message && i < lastStep && passing(message)) trail.push({ note: { seq: message.seq, id: message.id, at_ms: message.at_ms, text: plain(message.text) } });
+      else if (folded) trail.push({ note: { seq: message.seq, id: message.id, at_ms: message.at_ms, text: plain(message.text) } });
       else {
         flush(false);
         items.push(step ? { kind: "ask", step } : { kind: "message", message: message!, first: false });
       }
     });
-    flush(working);
+    // Drop a trailing think-only tail (e.g. a late "is responding" status)
+    // after the final reply once the turn is finished.
+    const trailingThinkOnly = !working && lastAssistant >= 0 && trail.every((p) => "step" in p && p.step.source === "think");
+    if (!trailingThinkOnly) flush(working);
     turn = [];
   };
   let today = "";

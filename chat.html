@@ -30,6 +30,9 @@
         <button id="chat-delete" class="icon" type="button" aria-label="Delete chat" title="Delete chat" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13M10 11v5M14 11v5" /></svg>
         </button>
+        <button id="call-toggle" class="icon" type="button" aria-label="Voice call with Muse" title="Voice call with Muse" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5.5 4.5h3.2l1.6 4-2 1.5a13.5 13.5 0 0 0 5.7 5.7l1.5-2 4 1.6v3.2a2 2 0 0 1-2.2 2A16.5 16.5 0 0 1 3.5 6.7a2 2 0 0 1 2-2.2z" /></svg>
+        </button>
         <button id="activity-toggle" class="icon" type="button" aria-label="Activity" title="Show or hide what Muse is doing" aria-controls="activity" aria-expanded="false">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3 7 4-14 3 7h4" /></svg>
           <span id="activity-badge" class="tab-dot working" hidden></span>
@@ -46,6 +49,13 @@
       </nav>
       <div class="thread" id="thread"></div>
     </header>
+    <div id="call-bar" role="status" aria-live="polite" hidden>
+      <span class="call-dot" aria-hidden="true"></span>
+      <span id="call-label">Connecting…</span>
+      <span id="call-timer"></span>
+      <button id="call-mute" type="button" aria-pressed="false">Mute</button>
+      <button id="call-end" type="button" class="end">End call</button>
+    </div>
     <div id="temp-banner" role="status" hidden>
       <span>Temporary chat: nothing is saved here, and it is deleted from Muse when you close it.</span>
       <button id="temp-close" type="button">Close and delete</button>

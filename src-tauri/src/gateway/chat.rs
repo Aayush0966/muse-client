@@ -118,6 +118,18 @@ fn strip_user(message: &mut Message) {
     }
 }
 
+/// Stable key for an assistant message across live delta events and stored
+/// history rows (strips the `assistant-msg-` wire prefix when present).
+pub fn normalize_assistant_id(id: &str) -> &str {
+    id.strip_prefix("assistant-msg-").filter(|rest| !rest.is_empty()).unwrap_or(id)
+}
+
+/// Clean a live streaming draft for display: strips any complete or in-progress
+/// ```muse-app tool blocks so raw JSON never flashes in the chat bubble.
+pub fn clean_draft_text(text: &str) -> String {
+    split_requests(text).0
+}
+
 /// Take the ```muse-app blocks out of a reply: (the rest, the requests). A
 /// block still being written is hidden and not acted on.
 fn split_requests(text: &str) -> (String, Vec<Value>) {

@@ -82,6 +82,15 @@ type View = {
   /** This chat is temporary: nothing kept, deleted when closed. */
   temporary?: boolean;
 };
+type CallView = {
+  account: string;
+  muse: string;
+  phase: "idle" | "connecting" | "active" | "ending" | "error";
+  muted: boolean;
+  since_ms: number | null;
+  speaking: boolean;
+  error: string | null;
+};
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const scroller = $("scroll");
@@ -1538,6 +1547,73 @@ $("jump").addEventListener("click", () => {
 window.addEventListener("storage", identify);
 identify();
 const target = { kind: "Webview" as const, label };
+// Official Muse voice calls (Cosmos WebRTC over ICE-TCP in Rust).
+let activeCall: CallView | null = null;
+const callToggle = $<HTMLButtonElement>("call-toggle");
+const callBar = $("call-bar");
+const callLabel = $("call-label");
+const callTimer = $("call-timer");
+const callMute = $<HTMLButtonElement>("call-mute");
+const callEnd = $<HTMLButtonElement>("call-end");
+
+function formatCallTime(ms: number): string {
+  const secs = Math.max(0, Math.floor(ms / 1000));
+  const mm = String(Math.floor(secs / 60)).padStart(2, "0");
+  const ss = String(secs % 60).padStart(2, "0");
+  return `${mm}:${ss}`;
+}
+
+function renderCall(next: CallView | null) {
+  activeCall = next;
+  const live = !!next && (next.phase === "connecting" || next.phase === "active" || next.phase === "ending");
+  callToggle.setAttribute("aria-pressed", String(live));
+  callToggle.title = live ? "End voice call" : "Voice call with Muse";
+  callBar.hidden = !next;
+  callBar.classList.toggle("connecting", next?.phase === "connecting");
+  callBar.classList.toggle("speaking", next?.phase === "active" && next.speaking);
+  callBar.classList.toggle("error", next?.phase === "error");
+  if (!next) {
+    callTimer.textContent = "";
+    return;
+  }
+  const who = next.muse || museName();
+  if (next.phase === "connecting") callLabel.textContent = `Connecting to ${who}…`;
+  else if (next.phase === "active") callLabel.textContent = next.speaking ? `${who} is speaking` : `In call with ${who}`;
+  else if (next.phase === "ending") callLabel.textContent = "Ending call…";
+  else if (next.phase === "error") callLabel.textContent = next.error || "Voice call failed.";
+  callTimer.textContent = next.phase === "active" && next.since_ms ? formatCallTime(Date.now() - next.since_ms) : "";
+  callMute.hidden = next.phase === "error" || next.phase === "ending";
+  callMute.setAttribute("aria-pressed", String(next.muted));
+  callMute.textContent = next.muted ? "Unmute" : "Mute";
+  callEnd.textContent = next.phase === "error" ? "Dismiss" : "End call";
+}
+
+setInterval(() => {
+  if (activeCall?.phase === "active" && activeCall.since_ms) {
+    callTimer.textContent = formatCallTime(Date.now() - activeCall.since_ms);
+  }
+}, 1000);
+
+callToggle.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  problem(null);
+  if (activeCall && activeCall.phase !== "error") {
+    void invoke("call_stop").catch(problem);
+  } else {
+    void invoke("call_start").catch(problem);
+  }
+});
+callMute.addEventListener("click", (event) => {
+  if (!event.isTrusted || !activeCall) return;
+  void invoke<boolean>("call_mute", { muted: !activeCall.muted }).catch(problem);
+});
+callEnd.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  void invoke("call_stop").catch(problem);
+});
+
+void listen<CallView | null>("call://state", (event) => renderCall(event.payload), { target });
+void invoke<CallView | null>("call_state").then(renderCall).catch(() => {});
 void listen<View>("chat://state", (event) => show(event.payload), { target });
 void listen("chat://compose", () => void join().catch(problem), { target });
 void listen<Parameters<typeof heard>[0]>("dictation://text", (event) => heard(event.payload), { target });

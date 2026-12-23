@@ -1,11 +1,12 @@
 // How much of its plan a Muse has used. muse.ai only serves this through a
 // "server action" of its website, addressed by an id that changes when the
 // site is updated; a changed id is read again from the site's own scripts.
-use std::collections::{HashSet, VecDeque};
-use std::time::Duration;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::auth;
@@ -35,6 +36,75 @@ pub struct Usage {
     pub extra: Option<Meter>,
     /// When the limit resets, as the website words it.
     pub note: Option<String>,
+    /// Plan percentage points consumed today, tracked locally.
+    pub delta_today: Option<f64>,
+}
+
+const MOST_LEDGER_DAYS: usize = 90;
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+struct DayEntry {
+    delta: f64,
+    last: f64,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+struct Ledger {
+    days: HashMap<String, HashMap<String, DayEntry>>,
+}
+
+/// UTC `YYYY-MM-DD` from Unix seconds (Howard Hinnant's civil-from-days).
+fn day_key(secs: i64) -> String {
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn record_in(ledger: &mut Ledger, day: &str, account: &str, percent: f64) -> Option<f64> {
+    let percent = percent.clamp(0.0, 100.0);
+    let today = ledger.days.entry(day.to_string()).or_default();
+    let entry = today.entry(account.to_string()).or_insert(DayEntry { delta: 0.0, last: percent });
+    if percent > entry.last {
+        entry.delta = ((entry.delta + (percent - entry.last)) * 10.0).round() / 10.0;
+    }
+    entry.last = percent;
+    let delta = entry.delta;
+    if ledger.days.len() > MOST_LEDGER_DAYS {
+        let mut keys: Vec<String> = ledger.days.keys().cloned().collect();
+        keys.sort();
+        for old in keys.into_iter().take(ledger.days.len() - MOST_LEDGER_DAYS) {
+            ledger.days.remove(&old);
+        }
+    }
+    (delta > 0.0).then_some(delta)
+}
+
+fn record_file(path: &Path, day: &str, account: &str, percent: f64) -> Option<f64> {
+    let mut ledger: Ledger = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let delta = record_in(&mut ledger, day, account, percent);
+    if let Ok(text) = serde_json::to_string_pretty(&ledger) {
+        let _ = login::write_private(path, text);
+    }
+    delta
+}
+
+/// Record today's observed plan usage for `account` and return how much it grew
+/// today (None if unchanged).
+pub fn record_today(account: &str, percent: f64) -> Option<f64> {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let path = login::config_dir().join("usage-ledger.json");
+    record_file(&path, &day_key(secs), account, percent)
 }
 
 fn failed(detail: impl std::fmt::Display) -> Error {
@@ -65,6 +135,7 @@ fn parse(reply: &str) -> Option<Usage> {
         },
         extra,
         note: text("statusSubtitle"),
+        delta_today: None,
     })
 }
 
@@ -208,5 +279,21 @@ mod tests {
         assert_eq!(action_in("nothing here"), None);
         let page = r#"<script src="/_next/static/immutable/chunks/0yz_g-tr0rx-k.js"></script>"#;
         assert_eq!(scripts_in(page).collect::<Vec<_>>(), ["0yz_g-tr0rx-k.js"]);
+    }
+
+    #[test]
+    fn ledger_tracks_daily_deltas_and_survives_quota_resets() {
+        assert_eq!(day_key(0), "1970-01-01");
+        let mut ledger = Ledger::default();
+        assert_eq!(record_in(&mut ledger, "2026-12-23", "a", 20.0), None);
+        assert_eq!(record_in(&mut ledger, "2026-12-23", "a", 28.5), Some(8.5));
+        // Weekly reset drops percentage back down: today's delta is preserved.
+        assert_eq!(record_in(&mut ledger, "2026-12-23", "a", 2.0), Some(8.5));
+        assert_eq!(record_in(&mut ledger, "2026-12-23", "a", 5.0), Some(11.5));
+        // Rolling retention caps old days.
+        for i in 0..100 {
+            record_in(&mut ledger, &format!("2026-01-{i:03}"), "a", 1.0);
+        }
+        assert!(ledger.days.len() <= MOST_LEDGER_DAYS);
     }
 }
