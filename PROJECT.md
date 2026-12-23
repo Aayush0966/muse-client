@@ -18,7 +18,7 @@ Very, very minimal and very simple. It should not take much RAM or resources. A 
 ### 1. Account switcher
 - Sign in to multiple Muse accounts at once (start with two, support more).
 - Each account lives in its own isolated session — separate cookies and storage per account (separate WebContext per webview), so they never mix.
-- Switch between accounts from a sidebar/dock, instantly, without logging out.
+- Switch between accounts from the bar at the top, instantly, without logging out.
 - Add or remove accounts. Show which account is active.
 - Sessions persist — stay logged in across restarts.
 
@@ -40,7 +40,7 @@ Very, very minimal and very simple. It should not take much RAM or resources. A 
 - If you ever want the cloud Muse to reach the client remotely, that's when you'd need a tunnel (Tailscale/Cloudflare) — but for day-to-day use, the local app handles it.
 
 ### 5. Split view (removed 2026-12-19)
-- Two Muses side by side was built in Phase 2 and removed to keep the app small: one Muse on screen, switch with the sidebar or Ctrl+1..9.
+- Two Muses side by side was built in Phase 2 and removed to keep the app small: one Muse on screen, switch with the top bar or Ctrl+1..9.
 
 ## More ideas
 
@@ -61,9 +61,9 @@ Very, very minimal and very simple. It should not take much RAM or resources. A 
 
 - Tauri v2 app, one window.
 - One chat webview per Muse account, showing the app's own chat page (LIGHT-CHAT.md). Each account has its own profile for sign-in and page tabs.
-- A sidebar/dock for the account switcher and navigation.
+- A bar at the top for the account switcher and navigation.
 - Rust backend: window + webview management, local commands (shell, filesystem).
-- Frontend: the shell UI (sidebar, switcher, skills, usage, settings) + the chat page. muse.ai is only loaded to sign in.
+- Frontend: the shell UI (top bar, Now screen, meetings, skills, usage, settings) + the chat page. muse.ai is only loaded to sign in.
 - Optional local MCP server for computer-control tools.
 - No bundled Chromium. No Electron.
 

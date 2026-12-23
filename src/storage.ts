@@ -1,10 +1,8 @@
-import type { Account } from "./types";
+import type { Account, Finished } from "./types";
 
 export const STORAGE_ACCOUNTS = "muse-client.accounts";
 export const STORAGE_ACTIVE = "muse-client.activeId";
-// Must match SIDEBAR_WIDTH and bounded() in src-tauri/src/agents.rs.
-export const SIDEBAR = { usual: 256, min: 200, max: 420 };
-export const STORAGE_SIDEBAR = "muse-client.sidebar";
+export const STORAGE_FINISHED = "muse-client.finished";
 // Over page tabs only. Must match TOOLBAR_HEIGHT in src-tauri/src/lib.rs.
 export const TOOLBAR_HEIGHT_PX = 48;
 
@@ -27,6 +25,16 @@ export function loadAccounts(): Account[] {
     { id: crypto.randomUUID(), label: "Account 1" },
     { id: crypto.randomUUID(), label: "Account 2" },
   ];
+}
+
+/** What was finished lately, newest first. */
+export function loadFinished(): Finished[] {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_FINISHED) ?? "[]") as Finished[];
+    return Array.isArray(saved) ? saved.filter((f) => f && typeof f.account === "string" && typeof f.at === "number") : [];
+  } catch {
+    return [];
+  }
 }
 
 export function isNewTabUrl(url: string): boolean {
@@ -71,4 +79,10 @@ const MUSE_HUES = 6;
 export function hueFor(accounts: Account[], id: string): string {
   const at = accounts.findIndex((a) => a.id === id);
   return `var(--muse-${(Math.max(at, 0) % MUSE_HUES) + 1})`;
+}
+
+/** The gem that goes with a colour: the first Muse's, the second's, and so on
+    in turn. Shown where a Muse has no picture of its own. */
+export function gemFor(hue: string): string {
+  return `var(--gem-${Number(hue.match(/\d+/)?.[0] ?? 1) % 2 ? 1 : 2})`;
 }

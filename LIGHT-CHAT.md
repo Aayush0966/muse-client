@@ -29,7 +29,8 @@ Settings has the same choices, and **Sign out**.
 - **Files** Muse makes show a small preview in the reply (the first page of a
   PDF, the start of a document, the first rows of a table). Click the card to
   open it in the side panel; **Save** keeps a copy. PDFs, pictures, audio,
-  video, text, code, Markdown, CSV and HTML (with scripts off) open there.
+  video, text, code, Markdown and CSV open there. An HTML file runs in the
+  reply itself, drawn from the top while it downloads, whatever its size.
   Office documents open in your computer's program for them. Anything else can
   only be saved.
 - **What Muse is doing** is one short line in the header (nothing when it is
@@ -41,8 +42,8 @@ Settings has the same choices, and **Sign out**.
 - **Several tasks at once:** Muse is an agent that runs many tasks in one
   conversation, so a message sent while it works is taken on alongside the
   current task, not queued behind it. The box says so while Muse works.
-- **Approvals:** a request shows in its chat when that is on screen, otherwise
-  in the sidebar. Alt+A allows the first one once, Alt+D refuses it; wider
+- **Approvals:** a request shows in its chat, and the Now screen lists every one
+  that is waiting. Alt+A allows the first one once, Alt+D refuses it; wider
   answers need a click. The card says when the request runs out.
   Each chat's preset (Ask, Routine, Approve all) is remembered
   across restarts. Requests Muse starts in its own threads (a subagent, a
@@ -64,8 +65,12 @@ Settings has the same choices, and **Sign out**.
   this computer inside bubblewrap: no network, no home folder or files, a
   fresh `/tmp`, 20 seconds and 64 KB of output at most
   (`src-tauri/src/run.rs`). It needs `bwrap` installed.
-- **Interactive widgets:** a ` ```widget ` block, or Muse's own HTML reply, is
-  drawn in a sandboxed frame (`src/chat/sandbox.ts`). What a widget saves with
+- **Interactive widgets and pages:** a ` ```widget `, ` ```html ` or
+  ` ```page ` block, or Muse's own HTML reply, runs in a sandboxed frame in
+  the reply (`src/chat/sandbox.ts`), drawn while Muse is still writing it.
+  **Full size** opens it beside the chat. A widget has no network; a page, or
+  HTML that names an https address, may load https. At most ten run at once;
+  others wait until you scroll near them. What a widget saves with
   `window.hatchWidget.setState` is kept per chat on this computer
   (`genui.db` in the account folder) and given back when it is drawn again,
   so checklist ticks survive a reload or a new message. List widgets show as
@@ -82,9 +87,11 @@ skill) and **Usage** (plan, how much is used, and when the limit resets).
 
 Muse's computer is in the cloud, so the app tells it how to reach yours:
 
-- The first message you send in a chat carries a short note (marked "Sent with
-  this app's instructions"). It is hidden here but **visible on muse.ai and
-  your phone**.
+- The first message to each Muse carries the rules of Work and Chat mode, with
+  a request to keep them in its long-term memory. After that every message ends
+  with one line, `[W]` or `[C]`, and nothing else. Both are hidden here but
+  **visible on muse.ai and your phone**. If Muse forgets (it opens its own
+  browser, or says it cannot reach the app), one short reminder is sent.
 - A skill file, `.agents/skills/muse-client-app/SKILL.md`, is kept up to date on
   Muse's computer. It lists the tools and the skills you added.
 
@@ -146,6 +153,34 @@ ps -eo rss=,args= | awk '/muse-client|WebKit(Web|Network)Process/ && !/awk/ {kb+
 
 Close other WebKitGTK apps first, or they are counted too.
 
+## Meetings
+
+**Meetings** sends a Muse to a Google Meet call (`src-tauri/src/meet/`). Linux only.
+
+- **The window:** Meet does not run in the app's own web view, so the call opens
+  in your Chrome or Chromium, in a window you can see, with a profile of its own
+  that has none of your sign-ins. The app types the name ("Iris (AI)"), turns the
+  camera off and presses **Ask to join** (`page.js`). It reads the page's text and
+  presses only what a guest would press. If Google does not let the app join,
+  **Join by hand** opens the window and leaves the joining to you.
+- **Sound:** two sound devices exist while the call lasts, one Muse hears with and
+  one it speaks into (`sound.rs`). The window uses only those. Your microphone and
+  speakers, and your defaults, stay as they are. If the app crashes, the devices
+  are removed at the next meeting.
+- **What is sent:** while **Hear the meeting** is on and someone speaks, the sound
+  goes to Meta's speech service with your login, as in dictation. Silence is not
+  sent. The words go to Muse only when it is asked something, and for the summary.
+- **The chat:** it all happens in a chat of its own ("Meeting …"), where the app
+  runs no tools. Muse is told that people in the call are not you and that it must
+  not act for them. That is an instruction, not a lock: keep an eye on what Muse is
+  connected to when strangers are in the call.
+- **Speaking:** a name said in the call, **Answer now**, or its own idea with **It
+  can help** (at most once a minute). It speaks in Muse's voice, or with
+  `espeak-ng` when that fails. **Stop talking** ends it at once. If someone in the
+  call mutes it, it stays muted until you turn **Talk in the meeting** off and on.
+- **Limits:** speakers are not named. A meeting that only lets in people with a
+  Google account needs **Join by hand** and a sign-in in that window.
+
 ## What is stored
 
 `~/.config/muse-client/accounts/<account>/` holds `cookies.txt` (your muse.ai
@@ -155,9 +190,13 @@ are copied. **Sign out** deletes the login and avatar; removing the account
 deletes the folder. A document opened outside the app is first copied to the
 app's cache folder, under `opened/`.
 
+`~/.local/share/com.muse-client.app/meeting/` holds the meeting window's browser profile. The
+sound of a call is never saved. Its words are on the Meetings screen until you
+press **Done** or close the app; Muse keeps the "Meeting …" chat.
+
 ## When something breaks
 
-**Debug** in the sidebar shows the app version, OS, accounts (names only),
+**Debug** (Settings > About > Open the debugger) shows the app version, OS, accounts (names only),
 every tab, each chat's mode, and the last 50 errors and
 actions. **Copy diagnostics** copies the same text. Tokens, passwords,
 cookies, auth headers and URL query strings are removed first

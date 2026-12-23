@@ -1,6 +1,6 @@
 // Muse client — Phases 1–4.
 //
-// One window: a React sidebar (the main webview) plus one child webview per
+// One window: the React interface (the main webview) plus one child webview per
 // Muse account, showing the chat page (gateway/), which talks to Muse
 // directly. muse.ai itself is only loaded to sign in.
 //
@@ -43,6 +43,7 @@ mod debug;
 mod gateway;
 mod widgets;
 mod library;
+mod meet;
 mod muse_tabs;
 mod notify;
 mod pages;
@@ -68,8 +69,11 @@ use tauri::{
 use tauri::webview::WebviewBuilder;
 use url::Url;
 
+// Height of the bar across the top of the window. Must match --top in
+// src/tokens.css.
+const TOP_BAR: f64 = 64.0;
 // Height of the toolbar the shell draws above a page tab. The chat has its
-// own header, so it gets the full height.
+// own header, so it starts right under the bar.
 // Must match TOOLBAR_HEIGHT_PX in src/storage.ts.
 const TOOLBAR_HEIGHT: f64 = 48.0;
 const MUSE_URL: &str = "https://muse.ai";
@@ -92,7 +96,7 @@ struct AppState {
     content_size: Mutex<Option<(f64, f64)>>,
     /// Every account. Its chat webview exists only once it was needed.
     known_ids: Mutex<HashSet<String>>,
-    /// Account id -> the name the user gave it in the sidebar.
+    /// Account id -> the name the user gave it in Settings.
     labels: Mutex<HashMap<String, String>>,
     /// Held while a webview is created, so two callers can't race.
     creating: Mutex<()>,
@@ -260,8 +264,8 @@ fn install_shortcuts(window: &Window) {
     });
 }
 
-/// Where a tab goes, in logical pixels: right of the sidebar, and under the
-/// toolbar if it is a page tab.
+/// Where a tab goes, in logical pixels: under the bar, and under the toolbar
+/// too if it is a page tab.
 fn content_bounds(window: &Window, tab: &str) -> Result<Rect, String> {
     let size = window.inner_size().map_err(|e| e.to_string())?;
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
@@ -277,20 +281,18 @@ fn content_bounds(window: &Window, tab: &str) -> Result<Rect, String> {
         .unwrap_or((room_width, room_height));
     let settings = agents::settings(window.app_handle());
     let (left, top, width, height) =
-        pane((room_width, room_height), f64::from(settings.sidebar_width), settings.zoom(), pages::is_page_id(tab));
+        pane((room_width, room_height), settings.zoom(), pages::is_page_id(tab));
     Ok(Rect {
         position: Position::Logical(LogicalPosition::new(left, top)),
         size: Size::Logical(LogicalSize::new(width, height)),
     })
 }
 
-/// Left, top, width and height of a tab. The sidebar and toolbar are drawn by
-/// the zoomed interface, so they grow with it; the sidebar stops at half the
-/// window, as in App.tsx.
-fn pane(room: (f64, f64), sidebar: f64, zoom: f64, page: bool) -> (f64, f64, f64, f64) {
-    let left = (sidebar * zoom).min(room.0 / 2.0);
-    let top = if page { TOOLBAR_HEIGHT * zoom } else { 0.0 };
-    (left, top, (room.0 - left).max(1.0), (room.1 - top).max(1.0))
+/// Left, top, width and height of a tab. The bar and toolbar are drawn by the
+/// zoomed interface, so they grow with it.
+fn pane(room: (f64, f64), zoom: f64, page: bool) -> (f64, f64, f64, f64) {
+    let top = (TOP_BAR + if page { TOOLBAR_HEIGHT } else { 0.0 }) * zoom;
+    (0.0, top, room.0.max(1.0), (room.1 - top).max(1.0))
 }
 
 /// Text size: zoom the interface and every chat, but not websites.
@@ -916,12 +918,12 @@ pub fn run() {
         .manage(update::Updater::default())
         .manage(gateway::service::Light::default())
         .manage(gateway::service::Mic::default())
-        .manage(widgets::widget_serve::WidgetDocs::default())
+        .manage(meet::Meetings::default())
         // Widgets load from widget://, not srcdoc: a srcdoc document
         // inherits the window's policy (no inline scripts) and stays
         // blank. Served documents carry their own policy instead.
-        .register_uri_scheme_protocol("widget", |ctx, request| {
-            crate::widgets::widget_serve::serve(ctx.app_handle(), request)
+        .register_uri_scheme_protocol("widget", |_, request| {
+            crate::widgets::widget_serve::serve(&request)
         })
         .setup(|app| {
             // Persistent diagnostics first, so startup/login failures land
@@ -990,6 +992,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             debug::debug_report,
             debug::debug_export_logs,
+            meet::meet_state,
+            meet::meet_join,
+            meet::meet_set,
+            meet::meet_say,
+            meet::meet_answer,
+            meet::meet_hush,
+            meet::meet_leave,
+            meet::meet_clear,
             tabs::get_tabs_status,
             tabs::take_over_tab,
             tabs::release_tab,
@@ -1025,10 +1035,10 @@ pub fn run() {
             agents::set_skill_enabled,
             agents::get_settings,
             agents::set_settings,
-            agents::set_sidebar_width,
             agents::open_agent_folder,
             gateway::service::subscribe,
             gateway::service::send_message,
+            gateway::service::start_task,
             gateway::service::get_history,
             gateway::service::chat_sessions,
             gateway::service::chat_switch,
@@ -1045,11 +1055,11 @@ pub fn run() {
             quick::quick_hide,
             gateway::service::chat_approval_mode,
             gateway::service::chat_work_mode,
-            widgets::widget_serve::widget_put,
             widgets::widget_state_load,
             widgets::widget_state_save,
             run::code_run,
             gateway::service::chat_file,
+            gateway::service::chat_file_stream,
             gateway::service::chat_save,
             gateway::service::chat_open,
             gateway::service::light_status,
@@ -1096,7 +1106,10 @@ pub fn run() {
             // Last resort if exit bypassed the handler: the tab list
             // still saves (last_url/pending make it safe even with
             // the webviews already gone).
-            tauri::RunEvent::Exit => pages::save(app),
+            tauri::RunEvent::Exit => {
+                pages::save(app);
+                meet::shut(app);
+            }
             _ => {}
         });
 }
@@ -1107,14 +1120,12 @@ mod tests {
 
     #[test]
     fn panes_leave_room_for_the_zoomed_interface() {
-        // A chat fills the height; a page tab sits under its toolbar.
-        assert_eq!(pane((1200.0, 800.0), 256.0, 1.0, false), (256.0, 0.0, 944.0, 800.0));
-        assert_eq!(pane((1200.0, 800.0), 256.0, 1.0, true), (256.0, 48.0, 944.0, 752.0));
-        assert_eq!(pane((1200.0, 800.0), 256.0, 1.25, true), (320.0, 60.0, 880.0, 740.0));
-        // A wide sidebar never takes more than half of a small window.
-        assert_eq!(pane((900.0, 600.0), 420.0, 1.25, false).0, 450.0);
+        // A chat starts under the bar; a page tab under its toolbar as well.
+        assert_eq!(pane((1200.0, 800.0), 1.0, false), (0.0, 64.0, 1200.0, 736.0));
+        assert_eq!(pane((1200.0, 800.0), 1.0, true), (0.0, 112.0, 1200.0, 688.0));
+        assert_eq!(pane((1200.0, 800.0), 1.25, true), (0.0, 140.0, 1200.0, 660.0));
         // Never a negative size, even before the window has one.
-        assert_eq!(pane((0.0, 0.0), 256.0, 1.0, true), (0.0, 48.0, 1.0, 1.0));
+        assert_eq!(pane((0.0, 0.0), 1.0, true), (0.0, 112.0, 1.0, 1.0));
     }
 
     /// Every registered command must be declared in build.rs COMMANDS

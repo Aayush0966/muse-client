@@ -2,7 +2,7 @@
 
 A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts in one window, watch what each one is doing, and decide what it may do on your computer.
 
-![A chat with Iris, with her tabs in the sidebar and her steps in the Activity panel](docs/images/chat.webp)
+![The Now screen: a box to start a task, and a card for each Muse](docs/images/now.webp)
 
 <sub>The pictures use sample data.</sub>
 
@@ -15,10 +15,25 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 - Each account has its own private profile, colour and tabs, and stays signed in.
 - One Muse can ask another a question and use the answer.
 
+**Now, on one screen**
+- Start a task with either Muse, see what each one is doing, answer what is waiting and read what was finished today.
+
 **A full chat**
+
+![A chat with Iris, with her steps in the Activity panel](docs/images/chat.webp)
+
 - Attach files, preview what Muse makes, search, dictate, and run code blocks in a sandbox.
 - The Activity panel lists each step while Muse works.
 - Quick ask puts a question to either Muse from any program.
+
+**In your meetings** (Linux)
+
+![Iris in a Google Meet call, with what was said beside it](docs/images/meeting.webp)
+
+- Paste a Google Meet link and a Muse joins as a visible guest, for example "Iris (AI)". Someone in the call lets it in.
+- It hears the call and answers aloud when someone says its name. You can also make it speak only when you say so, or let it help by itself.
+- Ask it something privately during the call, and get a summary afterwards.
+- Your own microphone and speakers are not used.
 
 **Muse at work in your app**
 - Muse can open websites in its own tabs, read them and click in them. You can take over a tab, or pause Muse everywhere.
@@ -27,7 +42,7 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 
 **You decide**
 
-![A request for permission waiting in the sidebar while another chat is open](docs/images/approval.webp)
+![Two requests for permission waiting on the Now screen](docs/images/approval.webp)
 
 - Muse asks before it writes a file or runs a command that changes something. You can set a chat to ask less often.
 - Each request shows exactly what will run, and when the request expires.
@@ -36,10 +51,10 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 
 **Comfortable all day**
 
-![Appearance settings in the Paper theme](docs/images/appearance.webp)
+![The Tourmaline, Ruby and Jade themes in Settings](docs/images/themes.webp)
 
-- Seven themes, or one that follows your system.
-- Four text sizes, a compact layout and a sidebar you can resize.
+- Three dark themes with their own artwork and fonts: Tourmaline, Ruby and Jade. Choose in **Settings → Themes**.
+- Four text sizes and a compact layout.
 
 ## Install
 
@@ -58,6 +73,8 @@ This installs `muse-client` to `/usr/local/bin`, with its desktop entry and icon
 | `MUSE_BIN_DIR="$MUSE_PREFIX/bin"` | Puts the program in another folder |
 
 There are also `.deb` and `.AppImage` files on the [releases page](https://github.com/Aayush0966/muse-client/releases/latest). Running code blocks for Python, shell and similar languages needs `bwrap` (bubblewrap).
+
+Meetings need Google Chrome or Chromium and the package `pulseaudio-utils`, which also works with PipeWire. Install `espeak-ng` too: it speaks when Muse's own voice is not available.
 
 ### Windows
 
@@ -91,6 +108,7 @@ On Wayland, the two that work from anywhere depend on your desktop allowing them
 
 - Your sign-ins and settings stay on your computer. Signing out deletes the account's login.
 - What you send, and what Muse reads with its tools, goes to Muse. Dictation goes to Meta's speech service, as it does on the website.
+- In a meeting, what everyone says goes to the same speech service and then to your Muse. Tell the others before it joins: some places require everyone to agree.
 - The optional [relay](docs/relay-deploy.md) lets Muse reach the app through a server you run yourself. It is off until you set it up.
 
 [LIGHT-CHAT.md](LIGHT-CHAT.md) lists what is stored and where.

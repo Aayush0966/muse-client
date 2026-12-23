@@ -1,16 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
 import { Page, Segmented, Switch } from "../components/bits";
 import { useCommand } from "../hooks";
 import { Accounts } from "./Accounts";
 import type { Account, RelayView, Settings, UpdateState } from "../types";
-import { THEMES } from "../theme";
+import { themeOf, THEMES } from "../theme";
 import { KEYS } from "../approval";
 
 /** Every section below, in order; the names are what the docs call them. */
 const SECTIONS = [
+  { id: "themes", name: "Themes" },
   { id: "accounts", name: "Accounts" },
-  { id: "appearance", name: "Appearance" },
+  { id: "layout", name: "Text and layout" },
   { id: "notifications", name: "Notifications" },
   { id: "in-app", name: "Muse in this app" },
   { id: "always-allowed", name: "Always allowed" },
@@ -370,12 +371,14 @@ export function SettingsView({
   onAdd,
   onRename,
   onRemove,
+  onDebug,
 }: {
   accounts: Account[];
   museNameOf: (id: string) => string | null | undefined;
   onAdd: () => void;
   onRename: (id: string, label: string) => void;
   onRemove: (id: string) => void;
+  onDebug: () => void;
 }) {
   const [settings, refresh] = useCommand<Settings>("get_settings", {}, "settings://changed");
   const [reset, setReset] = useState("");
@@ -385,30 +388,33 @@ export function SettingsView({
 
   return (
     <Page title="Settings" intro="Your accounts, and how Muse reaches you." sections={SECTIONS}>
+      {settings && (
+        <section id="themes" className="group">
+          <h2>Themes</h2>
+          <div className="themes" role="radiogroup" aria-label="Theme">
+            {THEMES.map((t) => {
+              const picked = themeOf(settings.theme) === t.id;
+              return (
+                <button key={t.id} type="button" role="radio" aria-checked={picked} data-theme={t.id} className="theme-card" onClick={() => change({ theme: t.id })}>
+                  <span className="theme-art" aria-hidden="true">
+                    <i className="mark" style={{ "--gem": "var(--gem-1)" } as CSSProperties} />
+                    <i className="mark" style={{ "--gem": "var(--gem-2)" } as CSSProperties} />
+                  </span>
+                  <span className="theme-text">
+                    <strong>{t.label}</strong>
+                    <span>{t.about}</span>
+                  </span>
+                  <span className="theme-picked">{picked ? "In use" : "Use"}</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
       <Accounts accounts={accounts} museNameOf={museNameOf} onAdd={onAdd} onRename={onRename} onRemove={onRemove} />
       {settings && (
-        <section id="appearance" className="group">
-          <h2>Appearance</h2>
-          <div className="themes" role="radiogroup" aria-label="Theme">
-            {THEMES.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                role="radio"
-                aria-checked={(settings.theme ?? "studio") === t.id}
-                className={(settings.theme ?? "studio") === t.id ? "theme-card picked" : "theme-card"}
-                onClick={() => change({ theme: t.id })}
-              >
-                <span className="theme-swatch" aria-hidden="true">
-                  <i style={{ background: t.swatch[0] }} />
-                  <i style={{ background: t.swatch[1] }} />
-                  <i style={{ background: t.swatch[2] }} />
-                </span>
-                <strong>{t.label}</strong>
-                <span>{t.about}</span>
-              </button>
-            ))}
-          </div>
+        <section id="layout" className="group">
+          <h2>Text and layout</h2>
           <div className="list">
             <article className="item">
               <div className="item-text">
@@ -429,7 +435,7 @@ export function SettingsView({
             </article>
             <Option
               title="Compact layout"
-              about="Less space between messages, tabs and rows, so more fits. Drag the sidebar's edge to resize it."
+              about="Less space between messages, tabs and rows, so more fits."
               on={!!settings.compact}
               onChange={(on) => change({ compact: on })}
             />
@@ -539,6 +545,15 @@ export function SettingsView({
         <h2>About</h2>
         <div className="list">
           <Updates />
+          <article className="item">
+            <div className="item-text">
+              <strong>When something goes wrong</strong>
+              <span>What the app knows about itself, with secrets removed, to copy or save for whoever is helping you.</span>
+            </div>
+            <button className="button small" onClick={onDebug}>
+              Open the debugger
+            </button>
+          </article>
         </div>
       </section>
     </Page>

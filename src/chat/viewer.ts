@@ -3,7 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { el, markdown } from "./markdown";
 import type { Pdf } from "./pdf";
-import { pageFrame } from "./sandbox";
+import { fileFeed, LiveText, liveFrame } from "./sandbox";
 
 export type MuseFile = { path: string; kind: "image" | "audio" | "video" | "file"; name: string; bytes: number | null };
 
@@ -14,8 +14,11 @@ const OUTSIDE = new Set("rtf epub doc docx xls xlsx ppt pptx odt ods odp".split(
 const IMAGE = new Set("png jpg jpeg gif webp bmp svg avif".split(" "));
 const AUDIO = new Set("mp3 wav ogg flac m4a opus".split(" "));
 const VIDEO = new Set("mp4 webm mov mkv".split(" "));
-/** More than this is cut, so a huge file cannot freeze the page. */
-const MOST_TEXT = 400_000;
+/** Text is put on the page this much at a time, as you scroll to it, so a
+    huge file cannot freeze the page. */
+const TEXT_STEP = 100_000;
+/** Markdown longer than this is shown as the text it is. */
+const MOST_MARKDOWN = 1_000_000;
 const MOST_ROWS = 500;
 
 export const extension = (name: string) => {
@@ -93,7 +96,36 @@ export function closeViewer() {
   if (before instanceof HTMLElement) before.focus();
 }
 
+/** Text of any length: more of it is added as the end comes near. */
+function longText(text: string): HTMLElement {
+  const node = el("pre");
+  let at = 0;
+  const more = () => {
+    let end = Math.min(text.length, at + TEXT_STEP);
+    if (end < text.length) end = Math.max(at + 1, text.lastIndexOf("\n", end) + 1 || end);
+    if (end <= at) end = Math.min(text.length, at + TEXT_STEP);
+    node.append(el("span", "text-step", text.slice(at, end)));
+    at = end;
+    if (at >= text.length) return;
+    const mark = el("span", "text-more");
+    node.append(mark);
+    const seen = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((e) => e.isIntersecting)) return;
+        seen.disconnect();
+        mark.remove();
+        more();
+      },
+      { root: $("view-body"), rootMargin: "1200px" },
+    );
+    seen.observe(mark);
+  };
+  more();
+  return node;
+}
+
 async function draw(file: MuseFile, as: Exclude<How, "outside" | null>): Promise<Node> {
+  if (as === "page") return liveFrame({ feed: fileFeed(file.path), page: true, fill: true, label: file.name });
   const bytes = await invoke<ArrayBuffer>("chat_file", { path: file.path });
   if (as === "pdf") {
     const { openPdf } = await import("./pdf");
@@ -124,33 +156,26 @@ async function draw(file: MuseFile, as: Exclude<How, "outside" | null>): Promise
     media.src = url;
     return media;
   }
-  let text = new TextDecoder().decode(bytes);
-  const cut = text.length > MOST_TEXT;
-  if (cut) text = text.slice(0, MOST_TEXT);
-  let node: HTMLElement;
-  if (as === "page") {
-    // Scripts run, sandboxed on widget:// (srcdoc inherits the window CSP
-    // and stays blank). No same-origin, forms or navigation.
-    node = await pageFrame(text, file.name);
-  } else if (as === "markdown") {
-    node = el("div", "body");
+  const text = new TextDecoder().decode(bytes);
+  if (as === "markdown" && text.length <= MOST_MARKDOWN) {
+    const node = el("div", "body");
     node.append(markdown(text, (link) => void invoke("chat_open", { url: link }).catch(() => {})));
-  } else if (as === "table") {
-    node = el("div", "table");
+    return node;
+  }
+  if (as === "table") {
+    const node = el("div", "table");
     const table = el("table");
-    for (const [i, row] of rows(text, extension(file.name) === "tsv" ? "\t" : ",").entries()) {
+    const all = rows(text, extension(file.name) === "tsv" ? "\t" : ",");
+    for (const [i, row] of all.entries()) {
       const tr = el("tr");
       tr.append(...row.map((value) => el(i === 0 ? "th" : "td", "", value)));
       table.append(tr);
     }
+    if (all.length >= MOST_ROWS) node.append(el("p", "note", `The first ${MOST_ROWS} rows. Save the file to see all of them.`));
     node.append(table);
-  } else {
-    node = el("pre", "", text);
+    return node;
   }
-  if (!cut) return node;
-  const both = document.createDocumentFragment();
-  both.append(el("p", "note", "Only the beginning is shown. Save the file to read all of it."), node);
-  return both;
+  return longText(text);
 }
 
 /** Files larger than this get no preview; they still open in the panel. */
@@ -165,9 +190,7 @@ async function drawPreview(file: MuseFile, as: How, box: HTMLElement) {
     box.replaceChildren(canvas, el("span", "preview-more", `${pages} ${pages === 1 ? "page" : "pages"}`));
     return;
   }
-  // A page preview needs the whole document: cutting it mid-script leaves
-  // a blank frame. Other kinds only show the first lines.
-  const text = new TextDecoder().decode(bytes.slice(0, as === "page" ? MOST_TEXT : 60_000));
+  const text = new TextDecoder().decode(bytes.slice(0, 60_000));
   if (as === "markdown") {
     const body = el("div", "body");
     body.append(markdown(text.slice(0, 2_500), () => {}));
@@ -180,11 +203,6 @@ async function drawPreview(file: MuseFile, as: How, box: HTMLElement) {
       table.append(tr);
     }
     box.replaceChildren(table);
-  } else if (as === "page") {
-    // Same sandboxed page as the panel, scaled down; clicks open the panel.
-    const frame = await pageFrame(text, file.name, true);
-    frame.setAttribute("tabindex", "-1");
-    box.replaceChildren(frame);
   } else {
     box.replaceChildren(el("pre", "", text.split("\n").slice(0, PREVIEW_LINES).join("\n")));
   }
@@ -272,18 +290,10 @@ export async function viewPage(page: Page, index: number, problem: (e: unknown) 
   $("view-body").className = mode === "code" ? "text" : "page";
   openPanel();
   if (mode === "code") {
-    $("view-body").replaceChildren(el("pre", "", html));
+    $("view-body").replaceChildren(longText(html));
     return;
   }
-  $("view-body").replaceChildren(el("div", "page-loading"));
-  try {
-    const frame = await pageFrame(html, page.title);
-    frame.addEventListener("load", () => frame.classList.add("ready"), { once: true });
-    setTimeout(() => frame.classList.add("ready"), 1500);
-    if (showing === key) $("view-body").replaceChildren(frame);
-  } catch (e) {
-    if (showing === key) $("view-body").replaceChildren(el("p", "note", `Could not show this page: ${e}`));
-  }
+  $("view-body").replaceChildren(liveFrame({ feed: new LiveText(html).feed, page: true, fill: true, label: page.title }));
 }
 
 /** A new version of the page on screen: show it. */
@@ -347,7 +357,7 @@ window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") closeViewer();
 });
 
-// The wheel must scroll the sidebar even over a PDF page, whose text layer
+// The wheel must scroll this panel even over a PDF page, whose text layer
 // swallows the native scroll in this webview. Nested scrollers (code
 // blocks, tables) keep their own wheel until they reach their end.
 $("view-body").addEventListener(

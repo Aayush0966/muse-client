@@ -10,7 +10,7 @@ use serde::Serialize;
 use tokio::io::AsyncReadExt;
 
 /// The most code one run takes.
-const MOST_CODE: usize = 200_000;
+const MOST_CODE: usize = 16 * 1024 * 1024;
 /// The most output kept from each stream.
 const MOST_OUTPUT: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);

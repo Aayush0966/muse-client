@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main sidebar webview",
+  "description": "Capability for the main interface webview",
   "webviews": [
     "main"
   ],
@@ -41,7 +41,15 @@
     "allow-set-skill-enabled",
     "allow-get-settings",
     "allow-set-settings",
-    "allow-set-sidebar-width",
+    "allow-start-task",
+    "allow-meet-state",
+    "allow-meet-join",
+    "allow-meet-set",
+    "allow-meet-say",
+    "allow-meet-answer",
+    "allow-meet-hush",
+    "allow-meet-leave",
+    "allow-meet-clear",
     "allow-open-agent-folder",
     "allow-light-status",
     "allow-light-sign-in",

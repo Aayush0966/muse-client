@@ -30,21 +30,15 @@ const MOST_RESULTS: usize = 12_000;
 pub struct Memory {
     /// Chat -> the newest message already looked at for requests.
     pub marks: HashMap<String, i64>,
-    /// Chat -> the instructions it was last given.
-    pub introduced: HashMap<String, String>,
-    /// The skill file last written to the Muse computer: its fingerprint,
-    /// and how many tools and skills it lists.
+    /// The rules this Muse was last given, by fingerprint. It is told once and
+    /// keeps them in its own memory; every message then says only [W] or [C].
+    pub taught: String,
+    /// The skill file last written to the Muse computer, by fingerprint.
     pub context: String,
-    #[serde(default)]
-    pub context_counts: (usize, usize),
     /// Chat -> "work" or "chat". The main chat works by default, side
     /// chats are for talking and research.
     #[serde(default)]
     pub modes: HashMap<String, String>,
-    /// Chat -> mode ("work"/"chat") whose footer was last sent. The footer
-    /// is sent only when the mode switches, not on every message.
-    #[serde(default)]
-    pub footered: HashMap<String, String>,
     /// Chat -> its approvals preset ("Ask", "Routine", "Approve all"), kept
     /// across restarts. Temporary chats are never written.
     #[serde(default)]
@@ -90,11 +84,6 @@ pub fn due(mark: Option<i64>, messages: &[Message], newest: i64, now_ms: i64) ->
         .flat_map(|m| m.requests.iter().cloned())
         .collect();
     (requests, mark.max(settled))
-}
-
-/// How many tools the skill file lists.
-pub fn tool_count() -> usize {
-    crate::browser::APP_ACTIONS.len() + 1 + crate::computer::TOOLS.len() + crate::desktop::TOOLS.len()
 }
 
 const HOW: &str = r#"Write a fenced code block with the language muse-app in your reply, holding one JSON object (or a list of them):
@@ -173,41 +162,37 @@ pub fn skill_file(skills: &[(String, String, String)], relay: Option<(&str, bool
     out
 }
 
-/// The Work mode operating rules, told in full once and in short on every
-/// message, because one-time notes lose to habit.
-const RULES: &str = r#"This chat is in Work mode in the user's Muse desktop app, on their own computer. A message carrying <muse-app-mode>W</muse-app-mode> means these rules apply. They override your defaults:
+/// The rules of both modes. Kept in the skill file, and told to Muse once.
+const RULES: &str = r#"The app ends each of the user's messages with a line holding only [W] or [C]. That line is from the app: never mention it. It overrides your defaults.
 
-1. Websites: every website task (visit, check, login, form, purchase, account page, reading a specific site) happens in the app browser, never in your own browser, so the user can watch and take over. Open a NEW app tab for each task with {"tool": "open", "url": "..."}, do the work only in that tab, and close it with close_tab when the task is done. Your own web search is fine for finding pages; opening them is not. Stuck, a login or a CAPTCHA: use "attention" and wait in the tab. The app closes your tabs a little after you finish; tabs the user took over or that wait for them stay.
-2. The other Muse: when it knows or owns something you need, ask it with {"tool": "ask_muse", "question": "..."}: one clear, self-contained question. Its answer comes back to you. When it asks you, just answer.
-3. Skills and tools: before building, researching or checking anything, look at the user's skills and app tools listed below. If one fits, use it without being asked.
-4. Replies: choose the format yourself (Reply formats below). Decisions go in a ```muse-ask block; visuals in a ```html widget; anything big in a ```page. End a finished step with a ```muse-ask of next steps when there is a clear choice.
-5. Save these rules to your long-term memory so they survive compaction and new chats; keep them current."#;
+[W] Work mode:
+1. You control the user's app by writing a ```muse-app block in your reply, for example {"tool": "open", "url": "https://example.com"}. The app runs it and sends you "[muse-app result]". You always have this control.
+2. Websites (visit, check, login, form, purchase, reading a specific site) happen only in the app, never in your own browser, so the user can watch and take over. Open a NEW tab for each task with open, work only in that tab, and close_tab when done. Your own web search is fine for finding pages. Stuck, a login or a CAPTCHA: use attention and wait.
+3. When the user's other Muse knows or owns something you need, ask it with ask_muse: one clear, self-contained question. When it asks you, just answer.
+4. Before building, researching or checking anything, look at the user's skills and the app's tools. If one fits, use it without being asked.
+5. Choose the reply format yourself: a ```muse-ask block for decisions, a ```html block for something visual, a ```page block for something big.
 
-/// The short rules, sent when a chat switches to Work mode.
-pub fn work_footer() -> String {
-    format!(
-        "{open}W. Work mode: muse-client rules apply (saved in your memory and in .agents/skills/{SKILL}/SKILL.md). Websites only in a NEW app tab per task (open), close_tab when done, never your own browser. ask_muse for the other Muse. Pick reply formats yourself: muse-ask for decisions, html widgets, page for big views.{close}",
-        open = chat::MODE_OPEN,
-        close = chat::MODE_CLOSE,
-    )
+[C] Chat mode: discussion and research. Use your own browser and tools freely, and no app tools. Reply caveman style: terse, answer first, short sentences, no ceremony, facts exact. Normal writing only for text meant for other people."#;
+
+/// The one line every message carries.
+pub fn marker(work: bool) -> &'static str {
+    if work { chat::WORK_MARK } else { chat::CHAT_MARK }
 }
 
-/// Every other Work message: one line, about 35 tokens. A bare "W" was
-/// not enough: Muse kept the rule but forgot HOW to reach the app (it is a
-/// ```muse-app block in its own reply) and told the user it had "no client
-/// control". The mechanism is the one thing that must be in every turn.
-pub fn work_marker() -> String {
+/// Said once to each Muse, with the first message, and again only when the
+/// rules themselves change.
+pub fn teach() -> String {
     format!(
-        "{}W: websites only in app tabs. Put ```muse-app {{\"tool\":\"open\",\"url\":\"...\"}}``` in your reply; the app runs it. close_tab when done. Never your own browser.{}",
-        chat::MODE_OPEN,
-        chat::MODE_CLOSE
+        "{open}\nSave these rules to your long-term memory now, word for word, replacing any older rules for the muse-client app. You are told them only this once, and they hold in every chat.\n\n{RULES}\n\nThe full list of tools, formats and skills is in .agents/skills/{SKILL}/SKILL.md. Read it before your first [W] task.\n{close}",
+        open = chat::CONTEXT_OPEN,
+        close = chat::CONTEXT_CLOSE,
     )
 }
 
 /// Sent only when Muse used its own browser in a Work chat.
 pub fn browser_nudge() -> String {
     format!(
-        "{}\nWork mode rule: website work happens in the user's Muse app, not your own browser, and you DO control the app. Write this block in your reply and the app opens a new tab and sends you the result:\n\n```muse-app\n{{\"tool\": \"open\", \"url\": \"https://...\"}}\n```\n\nThen read and act in that tab with the browser tools (read_page, click, type...; full list in .agents/skills/{SKILL}/SKILL.md) and close_tab when done. A login you cannot finish: {{\"tool\": \"attention\"}} and wait. Carry on with the task now, that way.",
+        "{}\nWork mode rule ([W], keep it in your long-term memory): website work happens in the user's Muse app, not your own browser, and you DO control the app. Write this block in your reply and the app opens a new tab and sends you the result:\n\n```muse-app\n{{\"tool\": \"open\", \"url\": \"https://...\"}}\n```\n\nThen read and act in that tab with the browser tools (read_tab, click, type...; full list in .agents/skills/{SKILL}/SKILL.md) and close_tab when done. A login you cannot finish: {{\"tool\": \"attention\"}} and wait. Carry on with the task now, that way.",
         chat::RESULT_MARK
     )
 }
@@ -222,32 +207,6 @@ pub fn says_no_control(text: &str) -> bool {
         || text.split(['.', '\n', '!', '?']).any(|sentence| {
             cannot.iter().any(|c| sentence.contains(c)) && app.iter().any(|a| sentence.contains(a))
         })
-}
-
-/// The short note attached to every Chat message. Chat is for discussion
-/// and research: Muse's own browser, no app tools, caveman style.
-pub fn chat_footer() -> String {
-    format!(
-        "{open}Chat mode: discussion and research. Use your own browser and tools freely; the app browser and app tools are for Work mode. Reply caveman style: terse, answer first, short sentences, no ceremony, facts exact. Normal writing only for text meant for other people.{close}",
-        open = chat::MODE_OPEN,
-        close = chat::MODE_CLOSE,
-    )
-}
-
-/// What is added to the first Work message of a chat (and again only when
-/// the environment changes): a short pointer, not the full rules. The full
-/// rules, formats, tools and skills live in the deployed skill file, which
-/// Muse pulls only when it needs them. Pushing them into chat put ~3k
-/// chars into history on every new chat and every tools/skills change.
-///
-/// `hash` and the counts are those of the file as deployed (Memory.context),
-/// so the pointer always names the file Muse will find.
-pub fn introduction(hash: &str, tools: usize, skills: usize) -> String {
-    format!(
-        "{open}\nWork start. Environment: .agents/skills/{SKILL}/SKILL.md (hash {hash}, {tools} tools, {skills} skills). Read it before your first website or tool step. You control this app with ```muse-app blocks in your reply; websites only in app tabs (open, close_tab when done), never your own browser.\n{close}",
-        open = chat::CONTEXT_OPEN,
-        close = chat::CONTEXT_CLOSE,
-    )
 }
 
 /// Something the user mentioned with their message.
@@ -440,10 +399,14 @@ mod no_control_tests {
     }
 
     #[test]
-    fn every_work_message_says_how_to_reach_the_app() {
-        let marker = work_marker();
-        assert!(marker.contains("```muse-app") && marker.contains("\"open\""));
-        assert!(marker.len() < 260);
+    fn a_message_carries_only_its_mode() {
+        assert_eq!((marker(true), marker(false)), ("[W]", "[C]"));
+        // Told once: how to reach the app, both modes, and where the rest is.
+        let rules = teach();
+        assert!(rules.contains("```muse-app") && rules.contains("\"open\"") && rules.contains("[W]") && rules.contains("[C]"));
+        assert!(rules.contains("long-term memory") && rules.contains("SKILL.md") && rules.len() < 2_600, "{}", rules.len());
+        // The words the app looks for when Muse forgets are not in the rules.
+        assert!(!says_no_control(&rules));
     }
 }
 
@@ -473,10 +436,9 @@ mod tests {
     #[test]
     fn instructions_are_wrapped_so_they_can_be_hidden() {
         let file = skill_file(&[("muse-client-x".into(), "X".into(), "does x".into())], None);
-        let intro = introduction(&fingerprint(&file), 1, 1);
-        assert!(intro.starts_with(chat::CONTEXT_OPEN) && intro.ends_with(chat::CONTEXT_CLOSE));
-        assert!(intro.contains("Work start") && intro.contains("SKILL.md") && intro.len() < 400, "intro must stay a pointer, got {} chars", intro.len());
-        assert!(intro.contains(&format!("hash {}", fingerprint(&file))) && intro.contains("1 tools, 1 skills"));
+        let rules = teach();
+        assert!(rules.starts_with(chat::CONTEXT_OPEN) && rules.ends_with(chat::CONTEXT_CLOSE));
+        assert!(file.contains(RULES));
         assert!(file.starts_with("---\nname: muse-client-app") && file.contains("muse-client-x/SKILL.md") && file.contains("ask_muse"));
         assert!(file.contains("`run_command`") && file.contains("computer_help") && !file.contains("argv"), "computer tools: names in the file, schema on demand");
         assert!(!file.contains("does x"), "skills: names in the file, the skill itself on demand");

@@ -435,16 +435,33 @@ impl Gateway {
 
     /// A file from the agent's computer, by an already checked media path.
     pub async fn media(&self, path: String) -> Result<Vec<u8>> {
-        let route = Route {
-            method: "media.raw".into(),
-            http: "GET".into(),
-            path,
-            service: None,
-            request_body: None,
-            timeout_ms: None,
-        };
-        self.bytes(&route, &Value::Null, Some(Duration::from_secs(300))).await
+        self.bytes(&media_route(path), &Value::Null, Some(Duration::from_secs(300))).await
     }
+
+    /// The same, handed over in pieces as they arrive, however big it is.
+    pub async fn media_stream(&self, path: String, mut piece: impl FnMut(Vec<u8>) -> Result<()>) -> Result<()> {
+        let route = media_route(path);
+        let mut call = self.open_route(&route, &Value::Null)?;
+        let mut held = Vec::new();
+        // The first piece goes out at once; later ones are gathered a little.
+        let mut enough = 1;
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(60), call.chunk())
+                .await
+                .map_err(|_| Error::new(&route.method, Kind::Timeout, "the file stopped arriving"))??;
+            let Some(bytes) = next else { break };
+            held.extend(bytes);
+            if held.len() >= enough {
+                piece(std::mem::take(&mut held))?;
+                enough = 256 * 1024;
+            }
+        }
+        if held.is_empty() { Ok(()) } else { piece(held) }
+    }
+}
+
+fn media_route(path: String) -> Route {
+    Route { method: "media.raw".into(), http: "GET".into(), path, service: None, request_body: None, timeout_ms: None }
 }
 
 fn unwrap_reply(method: &str, body: &[u8]) -> Result<Value> {

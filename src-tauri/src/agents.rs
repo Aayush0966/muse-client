@@ -62,24 +62,19 @@ pub(crate) struct Settings {
     /// Muse may run shell commands here through the relay (shell.rs). Off by
     /// default; every command asks.
     pub(crate) shell_access: bool,
-    /// Appearance theme id (src/theme.ts); "studio" is the original dark.
+    /// Theme id (src/theme.ts). One it does not know paints as the default.
     #[serde(default = "default_theme")]
     pub(crate) theme: String,
     /// Interface and chat zoom, in percent. Websites keep their own size.
     pub(crate) text_size: u32,
     /// Tighter spacing (data-density in tokens.css).
     pub(crate) compact: bool,
-    /// The sidebar's width at 100% text size.
-    pub(crate) sidebar_width: u32,
 }
-
-pub(crate) const SIDEBAR_WIDTH: u32 = 256;
 
 impl Settings {
     /// Keep the window usable whatever was saved or sent.
     fn bounded(mut self) -> Self {
         self.text_size = self.text_size.clamp(80, 150);
-        self.sidebar_width = self.sidebar_width.clamp(200, 420);
         self
     }
 
@@ -89,12 +84,12 @@ impl Settings {
 }
 
 fn default_theme() -> String {
-    "studio".to_string()
+    "tourmaline".to_string()
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { notify_approvals: true, notify_finished: true, keep_running: false, app_tools: true, allowed_folders: Vec::new(), desktop_access: false, shell_access: false, theme: default_theme(), text_size: 100, compact: false, sidebar_width: SIDEBAR_WIDTH }
+        Settings { notify_approvals: true, notify_finished: true, keep_running: false, app_tools: true, allowed_folders: Vec::new(), desktop_access: false, shell_access: false, theme: default_theme(), text_size: 100, compact: false }
     }
 }
 
@@ -206,23 +201,6 @@ pub(crate) fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(),
     crate::gateway::service::publish_all(&app);
     use tauri::Emitter;
     let _ = app.emit("settings://changed", ());
-    Ok(())
-}
-
-/// The sidebar's edge is being dragged: move the pane with it. Saved once,
-/// when the drag is `done`.
-#[tauri::command]
-pub(crate) fn set_sidebar_width(app: AppHandle, width: u32, done: bool) -> Result<(), String> {
-    with(&app, |s| {
-        s.settings.sidebar_width = width;
-        s.settings = s.settings.clone().bounded();
-    })?;
-    super::layout_visible(&app)?;
-    if done {
-        persist(&app);
-        use tauri::Emitter;
-        let _ = app.emit("settings://changed", ());
-    }
     Ok(())
 }
 
@@ -532,11 +510,11 @@ mod tests {
     #[test]
     fn older_settings_load_and_sizes_stay_usable() {
         // Saved before these settings existed: the rest is kept.
-        let old: super::Settings = serde_json::from_str(r#"{"keep_running":true,"theme":"paper"}"#).unwrap();
+        let old: super::Settings = serde_json::from_str(r#"{"keep_running":true,"theme":"paper","sidebar_width":300}"#).unwrap();
         assert!(old.keep_running && !old.compact);
-        assert_eq!((old.text_size, old.sidebar_width, old.zoom()), (100, super::SIDEBAR_WIDTH, 1.0));
-        let wild = super::Settings { text_size: 9000, sidebar_width: 0, ..old }.bounded();
-        assert_eq!((wild.text_size, wild.sidebar_width), (150, 200));
+        assert_eq!((old.text_size, old.zoom()), (100, 1.0));
+        let wild = super::Settings { text_size: 9000, ..old }.bounded();
+        assert_eq!(wild.text_size, 150);
     }
 
     #[test]

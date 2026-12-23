@@ -3,10 +3,8 @@
 // redrawn.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import "@fontsource-variable/figtree";
-import "@fontsource-variable/newsreader";
-import "@fontsource-variable/newsreader/wght-italic.css";
-import { hueFor, STORAGE_ACCOUNTS } from "../storage";
+import "../fonts";
+import { gemFor, hueFor, STORAGE_ACCOUNTS } from "../storage";
 import type { Account, Approval as LocalQuestion } from "../types";
 import { initTheme } from "../theme";
 import { ALLOW, ALWAYS, answerKey, DENY, expiry, inView, KEYS, READ_MS, SESSION } from "../approval";
@@ -18,11 +16,11 @@ import { createPicker } from "./picker";
 import { drawActivity, startClock, tasks } from "./activity";
 import { idleWork, onEvent, onTick, statusLine, type WorkState } from "./working";
 import { canRun, run } from "./run";
-import { htmlFrame, isSubmit, type Keep } from "./sandbox";
+import { fileFeed, framesIn, isSubmit, type Keep, LiveText, liveFrame, usesNetwork } from "./sandbox";
 import { stepsView, type Step } from "./steps";
 import { askCard, isAsk } from "./askcard";
 import { askView, parseAsk } from "./ask";
-import { collectPages, isPage, pageCard, pageTitle, writing } from "./page";
+import { collectPages, isPage, pageTitle, writing } from "./page";
 import { pageShown, pageUpdated, viewPage, type Page } from "./viewer";
 import { extension, how, preview, view as viewFile, type MuseFile } from "./viewer";
 import "./chat.css";
@@ -134,7 +132,7 @@ function otherMuse(): string | null {
 }
 const museName = () => view?.name || account || "Muse";
 
-/** Take this account's colour and name from the interface's account list. */
+/** Take this account's colour, gem and name from the interface's account list. */
 function identify() {
   let accounts: Account[] = [];
   try {
@@ -147,6 +145,7 @@ function identify() {
   if (mine) {
     account = mine.label;
     document.documentElement.style.setProperty("--hue", hueFor(accounts, id));
+    document.documentElement.style.setProperty("--gem", gemFor(hueFor(accounts, id)));
   }
   name();
 }
@@ -164,7 +163,7 @@ function name() {
         img.src = portrait;
         mark.replaceChildren(img);
       }
-    } else mark.textContent = muse.charAt(0).toUpperCase();
+    } else mark.replaceChildren();
   }
   box.placeholder = `Message ${muse}`;
   box.setAttribute("aria-label", `Message ${muse}`);
@@ -354,9 +353,13 @@ function keepFor(message: Message, slot: string): Keep {
   };
 }
 
-const keepScrolled = () => {
+/** Something in the chat grew or shrank: stay at the newest message, or at
+    what is being read when the change was above it. */
+const keepScrolled = (by = 0, where?: HTMLElement) => {
   if (stuck) scroller.scrollTop = scroller.scrollHeight;
+  else if (by && where && !CSS.supports("overflow-anchor", "auto") && where.getBoundingClientRect().top < scroller.getBoundingClientRect().top) scroller.scrollTop += by;
 };
+framesIn(scroller);
 setRunner({ can: canRun, run: (code, language) => run(code, language, keepScrolled) });
 
 /** A file's bytes as an object URL, fetched once. */
@@ -489,7 +492,11 @@ function fileView(file: MuseFile): HTMLElement {
     });
     wrap.append(play);
   }
-  const look = preview(file);
+  // An HTML file runs right here, as it downloads.
+  const look =
+    how(file) === "page"
+      ? liveFrame({ id: file.path, feed: fileFeed(file.path), page: true, label: file.name, resized: keepScrolled })
+      : preview(file);
   if (look) wrap.append(look);
   wrap.append(caption);
   return wrap;
@@ -534,18 +541,67 @@ function choiceView(message: Message, options: string[], picked: string | null, 
     quiet placeholder, never as raw code. */
 function liveBlock(message: Message, answer: string | null, index: number, source: string, complete: boolean, lang: string): HTMLElement | null {
   if (lang === "muse-ask") {
-    if (!complete) return writing("question");
+    if (!complete) return writing();
     const questions = parseAsk(source);
     return questions ? askView(questions, answer, (text) => void send(text, message.id || null)) : null;
   }
-  if (!complete) return writing(lang === "page" ? "page" : "widget");
-  if (isPage(lang, source)) {
-    const title = pageTitle(source);
-    const page = pages.get(title);
-    const at = page ? page.versions.indexOf(source) : -1;
-    return pageCard(source, at + 1, () => openPage(title, source));
+  return frameFor(message, String(index), source, complete, isPage(lang, source) || (lang === "html" && usesNetwork(source)));
+}
+
+/** Frames in the chat, by message and place. A message is drawn again
+    whenever it changes, but a running frame stays where it is: moving one in
+    the page would start it over. */
+type Frame = { node: HTMLElement; text: LiveText; page: boolean };
+const liveFrames = new Map<string, Frame>();
+
+function frameFor(message: Message, slot: string, source: string, done: boolean, page: boolean): HTMLElement {
+  const id = `${view?.session ?? "main"}|${message.id || message.seq}#${slot}`;
+  const had = liveFrames.get(id);
+  if (had && had.page === page) {
+    had.text.update(source, done);
+    // Its place in the new drawing; settle() puts the frame itself there.
+    if (had.node.isConnected) {
+      const stand = el("i", "live-here");
+      stand.dataset.live = id;
+      return stand;
+    }
+    return had.node;
   }
-  return htmlFrame(source, { keep: keepFor(message, String(index)), resized: keepScrolled });
+  const text = new LiveText(source, done);
+  const node = liveFrame({
+    id,
+    feed: text.feed,
+    page,
+    keep: keepFor(message, slot),
+    label: page ? "Page" : "Interactive reply",
+    tools: [
+      ["Full size", () => openPage(pageTitle(text.text), text.text)],
+      ["Copy code", () => void navigator.clipboard.writeText(text.text).then(() => notice("Copied."), problem)],
+    ],
+    resized: keepScrolled,
+  });
+  liveFrames.set(id, { node, text, page });
+  return node;
+}
+
+/** Make `now` read like `next`, leaving the live frames in it untouched. */
+function settle(now: HTMLElement, next: HTMLElement) {
+  now.className = next.className;
+  const want = [...next.childNodes].map((node) => {
+    if (!(node instanceof HTMLElement)) return node;
+    if (node.dataset.live) return liveFrames.get(node.dataset.live)?.node ?? node;
+    const old = node.classList.contains("body") ? now.querySelector<HTMLElement>(":scope > .body") : null;
+    if (!old || !node.querySelector(":scope > .live-here")) return node;
+    settle(old, node);
+    return old;
+  });
+  const keep = new Set<Node>(want);
+  for (const node of [...now.childNodes]) if (!keep.has(node)) node.remove();
+  let at = now.firstChild;
+  for (const node of want) {
+    if (node === at) at = at.nextSibling;
+    else now.insertBefore(node, at);
+  }
 }
 
 /** Pages in this chat, by title (page.ts), and how many versions each had. */
@@ -558,8 +614,8 @@ function openPage(title: string, source: string) {
   void viewPage(page, at >= 0 ? at : page.versions.length - 1, problem);
 }
 
-/** New pages open beside the chat by themselves; a new version of the page
-    on screen replaces it. Only for pages that arrive while you watch. */
+/** Pages run in the reply itself. When one is also open beside the chat, a
+    new version replaces it there. */
 function trackPages(messages: Message[]) {
   pages = collectPages(messages.filter((m) => m.role === "assistant" && m.done && m.text.includes("```")).map((m) => m.text));
   const before = pageCounts;
@@ -572,7 +628,6 @@ function trackPages(messages: Message[]) {
   for (const [title, page] of pages) {
     if ((before.get(title) ?? 0) >= page.versions.length) continue;
     if (pageShown() === title) pageUpdated(page, problem);
-    else void viewPage(page, page.versions.length - 1, problem);
   }
 }
 
@@ -601,7 +656,7 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   if (message.html !== null) {
     // Interactive HTML: scripts run in a sandbox with no access to the
     // app, the chat, or the user's files. The widget reports its height.
-    node.append(htmlFrame(message.html, { keep: keepFor(message, "html"), resized: keepScrolled }));
+    node.append(frameFor(message, "html", message.html, message.done, usesNetwork(message.html)));
   }
   if (message.voices.length) {
     const row = el("div", "choices");
@@ -671,8 +726,6 @@ function msgHead(): HTMLElement {
     img.alt = "";
     img.src = portrait;
     mark.append(img);
-  } else {
-    mark.textContent = museName().slice(0, 1);
   }
   head.append(mark, el("span", "", museName()));
   return head;
@@ -770,7 +823,11 @@ function drawLog(messages: Message[], steps: Step[], more: boolean) {
     const key = JSON.stringify([message, answer]);
     let entry = drawn.get(message.seq);
     if (entry?.key !== key) {
-      const node = message.tool_result === null ? draw(message, answer, byId) : resultView(message.tool_result);
+      let node = message.tool_result === null ? draw(message, answer, byId) : resultView(message.tool_result);
+      if (entry && node.querySelector(".live-here")) {
+        settle(entry.node, node);
+        node = entry.node;
+      }
       entry = { key, node };
       drawn.set(message.seq, entry);
     }
@@ -788,6 +845,7 @@ function drawLog(messages: Message[], steps: Step[], more: boolean) {
   place(nodes);
   const present = new Set(shown.map((m) => m.seq));
   for (const seq of drawn.keys()) if (!present.has(seq)) drawn.delete(seq);
+  for (const [id, frame] of liveFrames) if (!frame.node.isConnected) liveFrames.delete(id);
   for (const id of stepNodes.keys()) if (!groups.has(id)) stepNodes.delete(id);
 }
 

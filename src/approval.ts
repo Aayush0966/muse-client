@@ -1,7 +1,6 @@
 // What every permission card has in common, so a request reads and answers the
-// same in the chat (chat/main.ts) and in the sidebar (Sidebar.tsx). A request
-// shows in one of them only: in its chat when that is on screen, else in the
-// sidebar.
+// same in the chat (chat/main.ts) and on the Now screen (NowView.tsx). A request
+// shows in its chat; the Now screen lists every one that is waiting.
 
 export const ALLOW = "Allow once";
 export const DENY = "Don't allow";

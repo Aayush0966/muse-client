@@ -75,6 +75,9 @@ pub const USE_OPEN: &str = "<muse-app-use>";
 pub const USE_CLOSE: &str = "</muse-app-use>";
 pub const MODE_OPEN: &str = "<muse-app-mode>";
 pub const MODE_CLOSE: &str = "</muse-app-mode>";
+/// The last line of a message: which mode its chat is in.
+pub const WORK_MARK: &str = "[W]";
+pub const CHAT_MARK: &str = "[C]";
 pub const RESULT_MARK: &str = "[muse-app result]";
 /// The code block language Muse writes its requests in.
 pub const FENCE: &str = "muse-app";
@@ -101,7 +104,14 @@ fn strip_user(message: &mut Message) {
         return;
     }
     message.intro = !take_blocks(&mut message.text, CONTEXT_OPEN, CONTEXT_CLOSE).is_empty();
+    // Messages sent before 0.2.22 carried a longer note.
     take_blocks(&mut message.text, MODE_OPEN, MODE_CLOSE);
+    for mark in [WORK_MARK, CHAT_MARK] {
+        if let Some(rest) = message.text.strip_suffix(mark).filter(|rest| rest.is_empty() || rest.ends_with('\n')) {
+            message.text = rest.trim_end().to_string();
+            break;
+        }
+    }
     for block in take_blocks(&mut message.text, USE_OPEN, USE_CLOSE) {
         // Each line names one thing in quotes.
         message.uses.extend(block.lines().filter_map(|l| l.split('"').nth(1).map(String::from)));
@@ -953,6 +963,16 @@ mod tests {
         // A user cannot be made to run anything, nor can their own text.
         let user = to_message(&said("user", json!({"display_text": "```muse-app\n{\"tool\":\"open\"}\n```"}))).unwrap();
         assert!(user.requests.is_empty());
+    }
+
+    #[test]
+    fn the_mode_mark_is_hidden_and_only_on_its_own_line() {
+        let shown = |text: &str| to_message(&said("user", json!({"display_text": text}))).unwrap().text;
+        assert_eq!(shown("Book it\n\n[W]"), "Book it");
+        assert_eq!(shown("Book it\n\n[C]"), "Book it");
+        // The user's own words stay, also when they look like a mark.
+        assert_eq!(shown("press [W]"), "press [W]");
+        assert_eq!(shown("[W]\nis a key\n\n[C]"), "[W]\nis a key");
     }
 
     #[test]
