@@ -3055,7 +3055,7 @@ dependencies = [
 
 [[package]]
 name = "muse-client"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "aec3",
  "base64 0.23.1",
