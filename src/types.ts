@@ -106,9 +106,7 @@ export type UpdateState = {
 export type Meter = { label: string; value: string; percent: number | null };
 export type Usage = { plan: string; main: Meter; extra: Meter | null; note: string | null; delta_today?: number | null };
 
-/** When a Muse in a call speaks: asked by name, told by the user, or also by itself. */
-export type MeetingWhen = "asked" | "told" | "helpful";
-/** A Muse in a Google Meet call (src-tauri/src/meet/mod.rs). */
+/** A Muse silently listening to a Google Meet call (src-tauri/src/meet/mod.rs). */
 export type Meeting = {
   id: number;
   account: string;
@@ -121,13 +119,13 @@ export type Meeting = {
   note: string;
   since: number;
   hear: boolean;
-  talk: boolean;
-  when: MeetingWhen;
   thinking: boolean;
-  speaking: boolean;
-  /** The line being said now. */
+  /** Live words being spoken in the call right now. */
   now: string;
-  lines: { who: "call" | "muse" | "you"; text: string; at: number; aloud: boolean }[];
+  /** Live streaming reply from Muse to your private question. */
+  reply_now: string;
+  lines: { who: "call"; text: string; at: number }[];
+  chat: { who: "you" | "muse"; text: string; at: number }[];
   summary: string;
   session: string | null;
 };

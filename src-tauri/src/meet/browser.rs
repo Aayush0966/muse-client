@@ -32,9 +32,6 @@ pub(super) struct Step {
     pub(super) note: String,
     #[serde(default)]
     pub(super) title: String,
-    /// Someone in the call muted Muse.
-    #[serde(default)]
-    pub(super) muted: bool,
 }
 
 pub(super) struct Browser {
@@ -102,12 +99,18 @@ impl Browser {
         }
         let mut child = command
             .arg(format!("--user-data-dir={}", profile.display()))
-            .args(["--no-first-run", "--no-default-browser-check", "--disable-sync", "--window-size=1000,720"])
+            .args([
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-sync",
+                "--disable-blink-features=AutomationControlled",
+                "--use-fake-ui-for-media-stream",
+                "--window-size=1000,720",
+            ])
             .arg("--autoplay-policy=no-user-gesture-required")
             .args(more)
             .arg(format!("--app={url}"))
             .env("PULSE_SINK", sound::HEARS)
-            .env("PULSE_SOURCE", sound::MIC)
             .env("PULSE_PROP", sound::MARK)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -134,11 +137,7 @@ impl Browser {
                 }
             }
         });
-        let mut pipe = Pipe { to, from: receive, next: 0, page: None };
-        // The microphone only (it is Muse's voice); camera, notifications and
-        // everything else are refused without a question.
-        let origin = url::Url::parse(url).map_err(|e| e.to_string())?.origin().ascii_serialization();
-        pipe.call("Browser.grantPermissions", json!({"origin": origin, "permissions": ["audioCapture"]}), false).await?;
+        let pipe = Pipe { to, from: receive, next: 0, page: None };
         Ok(Browser { child, pipe: Some(pipe) })
     }
 
@@ -152,12 +151,12 @@ impl Browser {
     }
 
     /// One step towards the call (page.js). None when joining by hand.
-    pub(super) async fn step(&mut self, name: &str, talk: bool, leave: bool) -> Result<Option<Step>, String> {
+    pub(super) async fn step(&mut self, name: &str, leave: bool) -> Result<Option<Step>, String> {
         let Some(pipe) = self.pipe.as_mut() else { return Ok(None) };
         if pipe.page.is_none() {
             pipe.attach().await?;
         }
-        let want = json!({"name": name, "talk": talk, "leave": leave});
+        let want = json!({"name": name, "leave": leave});
         let script = json!({"expression": format!("({})({want})", PAGE.trim_end()), "returnByValue": true});
         let answer = match pipe.call("Runtime.evaluate", script, true).await {
             Ok(answer) => answer,
@@ -171,12 +170,6 @@ impl Browser {
             format!("the meeting page could not be read: {}", answer["exceptionDetails"]["exception"]["description"].as_str().unwrap_or("no answer"))
         })?;
         serde_json::from_str(text).map(Some).map_err(|e| e.to_string())
-    }
-
-    /// Run something else in the page, as the people in a call would.
-    #[cfg(test)]
-    pub(super) async fn script(&mut self, code: &str) -> Result<Value, String> {
-        self.pipe.as_mut().ok_or("no page")?.call("Runtime.evaluate", json!({"expression": code}), true).await
     }
 
     pub(super) async fn close(mut self) {

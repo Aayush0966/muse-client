@@ -56,8 +56,6 @@ const COMMANDS: &[&str] = &[
     "meet_join",
     "meet_set",
     "meet_say",
-    "meet_answer",
-    "meet_hush",
     "meet_leave",
     "meet_clear",
     "quick_accounts",

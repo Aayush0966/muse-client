@@ -1,6 +1,8 @@
 // What Muse is doing right now, from the live subscription: its status line
 // and the tools it runs on its own computer. History does not keep these, so
 // the app keeps the tool list itself.
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -12,9 +14,14 @@ use serde_json::Value;
 /// "Working — online" with a timer while Muse sat idle.
 const IDLE: &[&str] = &[
     "", "idle", "done", "ready", "complete", "completed", "finished", "stopped", "cancelled", "canceled", "error",
-    "failed", "aborted", "interrupted", "online", "available", "connected", "offline", "away", "inactive", "asleep",
-    "sleeping", "paused", "none", "null",
+    "errored", "failed", "aborted", "interrupted", "succeeded", "success", "ended", "terminated", "online",
+    "available", "connected", "offline", "away", "inactive", "asleep", "sleeping", "paused", "none", "null",
 ];
+
+/// Status words that only mean Muse is writing out its reply text (not running
+/// a long background tool or subagent). Once the reply finishes or goes silent
+/// with no streaming draft, these clear instead of hanging for hours.
+const RESPONDING: &[&str] = &["responding", "is_responding", "replying", "is_replying", "streaming"];
 
 fn normal(word: &str) -> String {
     word.trim().trim_end_matches(['.', '…']).to_lowercase().replace([' ', '-'], "_")
@@ -22,6 +29,10 @@ fn normal(word: &str) -> String {
 
 pub fn code_busy(code: &str) -> bool {
     !IDLE.contains(&normal(code).as_str())
+}
+
+pub fn is_responding_word(word: &str) -> bool {
+    RESPONDING.contains(&normal(word).as_str())
 }
 
 /// A status line whose words are only a presence or idle word ("Online",
@@ -86,34 +97,88 @@ const MOST: usize = 300;
 const MOST_TEXT: usize = 2000;
 const MAX_DRAFTS: usize = 8;
 const MAX_DRAFT_BYTES: usize = 256 * 1024;
-const DRAFT_TTL_MS: i64 = 5 * 60 * 1000;
+/// A live streaming draft with no delta updates for this long is stale.
+pub const DRAFT_ACTIVE_MS: i64 = 45_000;
+/// An empty `delta.message_start` that never gets text chunks (e.g. hidden or
+/// tool-only turn) expires quickly so it never holds the working indicator up.
+pub const DRAFT_EMPTY_TTL_MS: i64 = 15_000;
 
-/// Independent sequence cursors for `chat.subscribe`: user rows, assistant
-/// rows, and live delta/status events each advance their own monotonic counter.
 #[derive(Default, Clone, Debug)]
-pub struct SeqCursors {
+struct SessionSeq {
     user: i64,
     assistant: i64,
-    live: i64,
+    delta: i64,
+}
+
+/// Per-session sequence cursors for `chat.subscribe`: deduplicates replayed
+/// user rows, assistant rows, and text deltas independently per chat session,
+/// while NEVER dropping idempotent status/tool/approval/session updates.
+#[derive(Default, Clone, Debug)]
+pub struct SeqCursors {
+    sessions: HashMap<Option<String>, SessionSeq>,
 }
 
 impl SeqCursors {
     /// Returns false when `record` repeats a sequence already processed on its
-    /// own stream cursor.
-    pub fn accept(&mut self, record: &Value) -> bool {
+    /// session's message/delta cursor. Status and lifecycle events always pass.
+    pub fn accept(&mut self, session: &Option<String>, record: &Value) -> bool {
         let Some(seq) = record["seq"].as_i64().filter(|s| *s > 0) else {
             return true;
         };
+        let entry = self.sessions.entry(session.clone()).or_default();
         let cursor = match record["event"].as_str() {
-            Some("message.user") => &mut self.user,
-            Some("message.assistant") => &mut self.assistant,
-            _ => &mut self.live,
+            Some("message.user") => &mut entry.user,
+            Some("message.assistant") => &mut entry.assistant,
+            Some("delta.message_start" | "delta.text_append" | "delta.message_done") => &mut entry.delta,
+            // agent.status, task.status, approvals.*, sessions.updated, tool
+            // updates, etc. are idempotent state updates and may carry their
+            // own seq space; never drop an idle transition.
+            _ => return true,
         };
         if seq <= *cursor {
             return false;
         }
         *cursor = seq;
         true
+    }
+}
+
+/// If `record` explicitly marks a non-thread session, return its `session_id`
+/// so the caller can learn the account's main session id.
+pub fn main_session_hint(record: &Value) -> Option<String> {
+    let payload = &record["payload"];
+    let not_thread = payload["is_thread"] == Value::Bool(false) || record["is_thread"] == Value::Bool(false);
+    if !not_thread {
+        return None;
+    }
+    text(&payload["session_id"]).or_else(|| text(&record["session_id"])).map(String::from)
+}
+
+/// Resolve which chat session a live record belongs to (`None` = main chat).
+/// Handles both `payload.is_thread` and top-level `record.is_thread`, plus
+/// events like `task.status` that send `session_id` without `is_thread`.
+pub fn resolve_session(
+    record: &Value,
+    main_session_id: Option<&str>,
+    is_known_thread: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let payload = &record["payload"];
+    let flag = payload["is_thread"].as_bool().or_else(|| record["is_thread"].as_bool());
+    let sid = text(&payload["session_id"]).or_else(|| text(&record["session_id"]));
+    match (flag, sid) {
+        (Some(false), _) => None,
+        (Some(true), Some(id)) => Some(id.to_string()),
+        (Some(true), None) => None,
+        (None, Some(id)) => {
+            if main_session_id == Some(id) {
+                None
+            } else if is_known_thread(id) || main_session_id.is_some() {
+                Some(id.to_string())
+            } else {
+                None
+            }
+        }
+        (None, None) => None,
     }
 }
 
@@ -129,6 +194,16 @@ pub struct LiveDraft {
     pub done: bool,
 }
 
+/// Whether a live draft is still actively streaming (unfinished and recently
+/// updated on the delta stream).
+pub fn draft_live(draft: &LiveDraft, now: i64) -> bool {
+    if draft.done {
+        return false;
+    }
+    let limit = if draft.text.trim().is_empty() { DRAFT_EMPTY_TTL_MS } else { DRAFT_ACTIVE_MS };
+    now - draft.at_ms < limit
+}
+
 fn strip_control(text: &str) -> String {
     text.chars().filter(|&c| !matches!(c as u32, 0x00..=0x08 | 0x0b..=0x1f | 0x7f..=0x9f)).collect()
 }
@@ -139,10 +214,13 @@ fn draft_wire_id(record: &Value) -> Option<&str> {
 }
 
 /// Fold a streaming delta event (`delta.message_start`, `delta.text_append`,
-/// `delta.message_done`) into `drafts`. Returns `Some(Effect::Show)` for live
-/// text appends (no history poll needed) and `Some(Effect::Read)` when a reply
-/// finishes so history fetches the authoritative message, files, and widgets.
-pub fn apply_delta(record: &Value, now: i64, drafts: &mut Vec<LiveDraft>) -> Option<Effect> {
+/// `delta.message_done`) into `drafts` using an already-resolved `session`.
+pub fn apply_delta_in(
+    record: &Value,
+    session: Option<String>,
+    now: i64,
+    drafts: &mut Vec<LiveDraft>,
+) -> Option<Effect> {
     let event = record["event"].as_str()?;
     if !matches!(event, "delta.message_start" | "delta.text_append" | "delta.message_done") {
         return None;
@@ -153,9 +231,6 @@ pub fn apply_delta(record: &Value, now: i64, drafts: &mut Vec<LiveDraft>) -> Opt
     }
     let wire_id = draft_wire_id(record)?;
     let norm_id = super::chat::normalize_assistant_id(wire_id).to_string();
-    let session = session_of(payload).or_else(|| {
-        (record["is_thread"] == true).then(|| text(&record["session_id"]).map(String::from)).flatten()
-    });
     let pos = drafts.iter().position(|d| d.session == session && d.norm_id == norm_id);
     let idx = match pos {
         Some(i) => i,
@@ -211,6 +286,12 @@ pub fn apply_delta(record: &Value, now: i64, drafts: &mut Vec<LiveDraft>) -> Opt
     }
 }
 
+#[cfg(test)]
+pub fn apply_delta(record: &Value, now: i64, drafts: &mut Vec<LiveDraft>) -> Option<Effect> {
+    let session = resolve_session(record, None, |_| false);
+    apply_delta_in(record, session, now, drafts)
+}
+
 /// Overlay live streaming drafts onto `messages` for `session`, updating any
 /// unfinished history row with the same normalized ID or appending a live draft
 /// bubble when history hasn't returned the message yet.
@@ -255,17 +336,19 @@ pub fn merge_drafts(
 /// or drafts that have gone stale.
 pub fn prune_drafts(drafts: &mut Vec<LiveDraft>, session: &Option<String>, messages: &[super::chat::Message], now: i64) {
     drafts.retain(|d| {
-        if now - d.at_ms > DRAFT_TTL_MS {
+        let ttl = if d.text.trim().is_empty() { DRAFT_EMPTY_TTL_MS } else { DRAFT_ACTIVE_MS };
+        if now - d.at_ms > ttl {
             return false;
         }
         if &d.session != session {
             return true;
         }
+        let empty = d.text.trim().is_empty();
         !messages.iter().any(|m| {
             m.role == "assistant"
                 && m.done
-                && !m.id.is_empty()
-                && super::chat::normalize_assistant_id(&m.id) == d.norm_id
+                && ((!m.id.is_empty() && super::chat::normalize_assistant_id(&m.id) == d.norm_id)
+                    || ((d.done || empty) && m.at_ms + 5_000 >= d.at_ms))
         })
     });
 }
@@ -297,7 +380,17 @@ pub struct Status {
     pub emoji: Option<String>,
     pub at_ms: i64,
     #[serde(skip)]
+    pub code: String,
+    #[serde(skip)]
     pub session: Option<String>,
+}
+
+impl Status {
+    /// True when this status only says Muse is composing/streaming its final
+    /// reply text ("is responding"), as opposed to running tools or subagents.
+    pub fn is_responding(&self) -> bool {
+        is_responding_word(&self.code) || is_responding_word(&self.text)
+    }
 }
 
 /// What a live record means for the screen.
@@ -348,10 +441,6 @@ fn object(value: &Value) -> Value {
     }
 }
 
-fn session_of(payload: &Value) -> Option<String> {
-    (payload["is_thread"] == true).then(|| text(&payload["session_id"]).map(String::from)).flatten()
-}
-
 pub fn upsert(log: &mut Vec<Activity>, next: Activity) {
     match log.iter_mut().find(|a| a.id == next.id) {
         Some(found) => *found = next,
@@ -361,13 +450,13 @@ pub fn upsert(log: &mut Vec<Activity>, next: Activity) {
     log.drain(..over);
 }
 
-fn tool(payload: &Value, done: bool, now: i64, log: &mut Vec<Activity>) -> Effect {
+fn tool(payload: &Value, session: Option<String>, done: bool, now: i64, log: &mut Vec<Activity>) -> Effect {
     let Some(id) = text(&payload["tool_id"]).or_else(|| text(&payload["message_id"])) else {
         return Effect::Nothing;
     };
     let mut entry = log.iter().find(|a| a.id == id).cloned().unwrap_or_else(|| Activity {
         id: id.to_string(),
-        session: session_of(payload),
+        session,
         at_ms: payload["started_at_ms"].as_i64().unwrap_or(now),
         source: "muse".into(),
         state: "running".into(),
@@ -412,15 +501,21 @@ fn tool(payload: &Value, done: bool, now: i64, log: &mut Vec<Activity>) -> Effec
     Effect::Show
 }
 
-/// Fold one record of `chat.subscribe` into the status and tool list.
-pub fn apply(record: &Value, now: i64, status: &mut Option<Status>, log: &mut Vec<Activity>) -> Effect {
+/// Fold one record of `chat.subscribe` into the status and tool list, using an
+/// already-resolved `session`.
+pub fn apply_in(
+    record: &Value,
+    session: Option<String>,
+    now: i64,
+    status: &mut Option<Status>,
+    log: &mut Vec<Activity>,
+) -> Effect {
     let Some(event) = record["event"].as_str() else { return Effect::Nothing };
     let payload = &record["payload"];
     match event {
         "agent.status" => {
             let code = text(&payload["activity_code"]).unwrap_or_default();
             let words = text(&payload["activity_text"]).map(String::from);
-            let session = session_of(payload);
             let busy = status_busy(code, words.as_deref());
             // Keep each new thinking line in the timeline, once.
             if busy {
@@ -447,6 +542,7 @@ pub fn apply(record: &Value, now: i64, status: &mut Option<Status>, log: &mut Ve
                 text: words.unwrap_or_else(|| pretty(code)),
                 emoji: text(&payload["activity_emoji"]).map(String::from),
                 at_ms: now,
+                code: code.to_string(),
                 session,
             });
             Effect::Show
@@ -455,22 +551,31 @@ pub fn apply(record: &Value, now: i64, status: &mut Option<Status>, log: &mut Ve
             let task_state = text(&payload["status"]).unwrap_or_default();
             let code = text(&payload["activity_code"]).unwrap_or(task_state);
             let words = text(&payload["activity_text"]).map(String::from);
-            let session = session_of(payload);
-            let busy = status_busy(code, words.as_deref());
+            // A terminal task status ("completed", "failed", "errored", ...)
+            // always ends work even if an older activity_code rides along.
+            let task_idle = !task_state.is_empty() && !code_busy(task_state);
+            let busy = !task_idle && status_busy(code, words.as_deref());
             *status = Some(Status {
                 busy,
                 text: words.unwrap_or_else(|| pretty(code)),
                 emoji: text(&payload["activity_emoji"]).map(String::from),
                 at_ms: now,
+                code: if task_idle { task_state } else { code }.to_string(),
                 session,
             });
             if busy { Effect::Show } else { Effect::Read }
         }
-        "delta.tool_start" => tool(payload, false, now, log),
-        "delta.tool_done" => tool(payload, true, now, log),
+        "delta.tool_start" => tool(payload, session, false, now, log),
+        "delta.tool_done" => tool(payload, session, true, now, log),
         "model_lock.updated" => Effect::Nothing,
         _ => Effect::Read,
     }
+}
+
+#[cfg(test)]
+pub fn apply(record: &Value, now: i64, status: &mut Option<Status>, log: &mut Vec<Activity>) -> Effect {
+    let session = resolve_session(record, None, |_| false);
+    apply_in(record, session, now, status, log)
 }
 
 /// Tool names that mean Muse is driving its own browser, not searching.
@@ -481,9 +586,14 @@ fn browser_tool(name: &str) -> bool {
 }
 
 /// A record saying Muse started its own browser: the chat it did it in.
-pub fn own_browser(record: &Value) -> Option<Option<String>> {
+pub fn own_browser_in(record: &Value, session: Option<String>) -> Option<Option<String>> {
     let payload = &record["payload"];
-    (record["event"] == "delta.tool_start" && text(&payload["name"]).is_some_and(browser_tool)).then(|| session_of(payload))
+    (record["event"] == "delta.tool_start" && text(&payload["name"]).is_some_and(browser_tool)).then_some(session)
+}
+
+#[cfg(test)]
+pub fn own_browser(record: &Value) -> Option<Option<String>> {
+    own_browser_in(record, resolve_session(record, None, |_| false))
 }
 
 /// Nothing is still running once Muse stopped.
@@ -576,19 +686,61 @@ mod phase_tests {
     }
 
     #[test]
-    fn seq_cursors_dedup_independently_by_stream() {
+    fn seq_cursors_dedup_independently_by_session_and_never_drop_status() {
         let mut seqs = SeqCursors::default();
-        assert!(seqs.accept(&json!({"event": "message.user", "seq": 10})));
-        assert!(!seqs.accept(&json!({"event": "message.user", "seq": 10})));
+        let main = None;
+        let side = Some("side-1".to_string());
+        assert!(seqs.accept(&main, &json!({"event": "message.user", "seq": 10})));
+        assert!(!seqs.accept(&main, &json!({"event": "message.user", "seq": 10})));
         // An assistant row with a smaller seq than user still passes.
-        assert!(seqs.accept(&json!({"event": "message.assistant", "seq": 5})));
-        assert!(!seqs.accept(&json!({"event": "message.assistant", "seq": 4})));
+        assert!(seqs.accept(&main, &json!({"event": "message.assistant", "seq": 5})));
+        assert!(!seqs.accept(&main, &json!({"event": "message.assistant", "seq": 4})));
         // Live deltas have their own cursor too.
-        assert!(seqs.accept(&json!({"event": "delta.text_append", "seq": 1})));
-        assert!(seqs.accept(&json!({"event": "delta.text_append", "seq": 2})));
-        assert!(!seqs.accept(&json!({"event": "delta.text_append", "seq": 2})));
-        // Events without a positive seq are never dropped.
-        assert!(seqs.accept(&json!({"event": "agent.status"})));
+        assert!(seqs.accept(&main, &json!({"event": "delta.text_append", "seq": 50})));
+        assert!(!seqs.accept(&main, &json!({"event": "delta.text_append", "seq": 50})));
+        // A side chat with smaller seq numbers is never blocked by main chat.
+        assert!(seqs.accept(&side, &json!({"event": "delta.text_append", "seq": 1})));
+        assert!(seqs.accept(&side, &json!({"event": "message.assistant", "seq": 2})));
+        // Status/task transitions are NEVER dropped even with lower or equal seqs.
+        assert!(seqs.accept(&main, &json!({"event": "agent.status", "seq": 1})));
+        assert!(seqs.accept(&main, &json!({"event": "agent.status", "seq": 1})));
+        assert!(seqs.accept(&main, &json!({"event": "task.status", "seq": 1})));
+        assert!(seqs.accept(&main, &json!({"event": "agent.status"})));
+    }
+
+    #[test]
+    fn task_status_completed_overrides_responding_and_resolves_side_session() {
+        let rec = json!({
+            "event": "task.status",
+            "payload": {"status": "completed", "activity_code": "responding", "activity_text": "is responding", "session_id": "side-1"}
+        });
+        let session = resolve_session(&rec, Some("main-1"), |s| s == "side-1");
+        assert_eq!(session.as_deref(), Some("side-1"));
+        let (mut status, mut log) = (None, Vec::new());
+        assert_eq!(apply_in(&rec, session, 1000, &mut status, &mut log), Effect::Read);
+        let status = status.unwrap();
+        assert!(!status.busy, "completed task must not stay busy");
+        assert_eq!(status.session.as_deref(), Some("side-1"));
+        assert!(!code_busy("errored"));
+    }
+
+    #[test]
+    fn empty_draft_expires_quickly_and_prunes_on_finished_reply() {
+        let mut drafts = Vec::new();
+        apply_delta(&json!({"event": "delta.message_start", "payload": {"message_id": "hidden-1"}}), 1_000, &mut drafts);
+        assert!(draft_live(&drafts[0], 5_000));
+        assert!(!draft_live(&drafts[0], 1_000 + DRAFT_EMPTY_TTL_MS + 1));
+        let done = vec![super::super::chat::Message {
+            seq: 10,
+            id: "visible-2".into(),
+            role: "assistant",
+            text: "Done boss".into(),
+            at_ms: 1_500,
+            done: true,
+            ..Default::default()
+        }];
+        prune_drafts(&mut drafts, &None, &done, 2_000);
+        assert!(drafts.is_empty(), "empty hidden draft pruned once a real finished reply lands");
     }
 
     #[test]

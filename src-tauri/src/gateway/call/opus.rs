@@ -12,10 +12,11 @@ fn failed(detail: impl std::fmt::Display) -> Error {
 
 mod sys {
     pub use opusic_sys::{
-        OPUS_APPLICATION_VOIP, OPUS_OK, OPUS_SET_BITRATE_REQUEST, OPUS_SET_INBAND_FEC_REQUEST,
-        OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_VOICE, OpusDecoder, OpusEncoder, opus_decode,
-        opus_decoder_create, opus_decoder_destroy, opus_encode, opus_encoder_create,
-        opus_encoder_ctl, opus_encoder_destroy,
+        OPUS_APPLICATION_VOIP, OPUS_OK, OPUS_SET_BITRATE_REQUEST, OPUS_SET_COMPLEXITY_REQUEST,
+        OPUS_SET_INBAND_FEC_REQUEST, OPUS_SET_PACKET_LOSS_PERC_REQUEST, OPUS_SET_SIGNAL_REQUEST,
+        OPUS_SIGNAL_VOICE, OpusDecoder, OpusEncoder, opus_decode, opus_decoder_create,
+        opus_decoder_destroy, opus_encode, opus_encoder_create, opus_encoder_ctl,
+        opus_encoder_destroy,
     };
 }
 
@@ -38,7 +39,9 @@ impl Encoder {
         }
         unsafe {
             let _ = sys::opus_encoder_ctl(raw, sys::OPUS_SET_BITRATE_REQUEST, 32_000i32);
+            let _ = sys::opus_encoder_ctl(raw, sys::OPUS_SET_COMPLEXITY_REQUEST, 6i32);
             let _ = sys::opus_encoder_ctl(raw, sys::OPUS_SET_INBAND_FEC_REQUEST, 1i32);
+            let _ = sys::opus_encoder_ctl(raw, sys::OPUS_SET_PACKET_LOSS_PERC_REQUEST, 5i32);
             let _ =
                 sys::opus_encoder_ctl(raw, sys::OPUS_SET_SIGNAL_REQUEST, sys::OPUS_SIGNAL_VOICE);
         }

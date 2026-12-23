@@ -1,7 +1,7 @@
 // Full-duplex 48 kHz mono audio I/O for official Muse voice calls:
-// cpal microphone + speaker, linear resampling to/from the OS device rate,
-// WebRTC AEC3 + NS + AGC2 (via pure-Rust `aec3`) on its own worker thread so
-// OS audio callbacks never block on DSP, and a Cosmos DTX-aware playout buffer.
+// cpal microphone + speaker, zero-drift 48 kHz fast path + clean linear
+// resampling for other rates, WebRTC AEC3 + NS + AGC2 on a dedicated worker
+// thread, and an adaptive Cosmos DTX playout buffer with click-free fades.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
@@ -18,10 +18,14 @@ use super::opus::{CALL_RATE, FRAME_SAMPLES};
 
 /// 10 ms block at 48 kHz mono (what AEC3 operates on).
 const BLOCK_SAMPLES: usize = 480;
-/// Cap buffered playback at 800 ms so lag never snowballs.
-const MAX_PLAYOUT_SAMPLES: usize = CALL_RATE as usize * 8 / 10;
-/// Start playing once 60 ms of audio is queued (absorbs TCP burst jitter).
-const PREFILL_SAMPLES: usize = CALL_RATE as usize * 6 / 100;
+/// Cap buffered playback at 900 ms so lag never snowballs.
+const MAX_PLAYOUT_SAMPLES: usize = CALL_RATE as usize * 9 / 10;
+/// Base prefill (120 ms) absorbs Cosmos's 40 ms TCP bursts + network jitter.
+const BASE_PREFILL_SAMPLES: usize = CALL_RATE as usize * 12 / 100;
+/// Adaptive ceiling (400 ms) when network jitter causes mid-sentence underruns.
+const MAX_PREFILL_SAMPLES: usize = CALL_RATE as usize * 40 / 100;
+/// 4 ms fade ramp (192 samples at 48 kHz) eliminates clicks/pops on pauses.
+const FADE_SAMPLES: usize = 192;
 
 fn failed(detail: impl std::fmt::Display) -> Error {
     Error::failed("voice.audio", detail)
@@ -38,6 +42,7 @@ fn build_aec() -> Result<LinearPipeline> {
 /// Resamples interleaved multi-channel `f32` audio into 48 kHz mono `f32`.
 struct InputResampler {
     channels: usize,
+    native_48k: bool,
     step: f64,
     due: f64,
     sum: f32,
@@ -47,12 +52,32 @@ struct InputResampler {
 impl InputResampler {
     fn new(channels: u16, rate: u32) -> Self {
         let step = rate as f64 / CALL_RATE as f64;
-        Self { channels: channels.max(1) as usize, step, due: step, sum: 0.0, count: 0 }
+        Self {
+            channels: channels.max(1) as usize,
+            native_48k: rate == CALL_RATE,
+            step,
+            due: step,
+            sum: 0.0,
+            count: 0,
+        }
     }
 
     fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        if self.native_48k {
+            if self.channels == 1 {
+                out.extend(input.iter().map(|s| s.clamp(-1.0, 1.0)));
+            } else {
+                let inv = 1.0 / self.channels as f32;
+                for frame in input.chunks_exact(self.channels) {
+                    let mono = frame.iter().sum::<f32>() * inv;
+                    out.push(mono.clamp(-1.0, 1.0));
+                }
+            }
+            return;
+        }
+        let inv = 1.0 / self.channels as f32;
         for frame in input.chunks_exact(self.channels) {
-            self.sum += frame.iter().sum::<f32>() / self.channels as f32;
+            self.sum += frame.iter().sum::<f32>() * inv;
             self.count += 1;
             self.due -= 1.0;
             while self.due <= 0.0 {
@@ -68,9 +93,10 @@ impl InputResampler {
     }
 }
 
-/// Resamples 48 kHz mono `f32` into the speaker's native sample rate via linear
-/// interpolation.
+/// Resamples 48 kHz mono `f32` into the speaker's native sample rate, with a
+/// zero-drift direct passthrough when the speaker already runs at 48 kHz.
 struct OutputResampler {
+    native_48k: bool,
     step: f64,
     pos: f64,
     prev: f32,
@@ -81,6 +107,7 @@ struct OutputResampler {
 impl OutputResampler {
     fn new(device_rate: u32) -> Self {
         Self {
+            native_48k: device_rate == CALL_RATE,
             step: CALL_RATE as f64 / device_rate.max(8_000) as f64,
             pos: 0.0,
             prev: 0.0,
@@ -89,7 +116,11 @@ impl OutputResampler {
         }
     }
 
+    #[inline]
     fn next_sample(&mut self, mut pull_48k: impl FnMut() -> f32) -> f32 {
+        if self.native_48k {
+            return pull_48k().clamp(-1.0, 1.0);
+        }
         if !self.primed {
             self.prev = pull_48k();
             self.curr = pull_48k();
@@ -107,25 +138,49 @@ impl OutputResampler {
     }
 }
 
-/// DTX-friendly playout queue for incoming Cosmos audio (48 kHz mono `f32`).
+/// Adaptive, click-free playout queue for Cosmos Opus DTX audio (48 kHz mono).
+/// Starts after `target_prefill` samples (120 ms default), ramps up gently if
+/// packets arrive late mid-sentence, eases back after clean pauses, and applies
+/// a 4 ms fade-in/out on silence transitions so there are never clicks or pops.
 struct Playout {
     buf: VecDeque<f32>,
     playing: bool,
+    target_prefill: usize,
     first_queued: Option<Instant>,
+    last_push: Option<Instant>,
+    fade_in: usize,
+    last_sample: f32,
+    fade_out_left: usize,
 }
 
 impl Playout {
     fn new() -> Self {
-        Self { buf: VecDeque::with_capacity(MAX_PLAYOUT_SAMPLES), playing: false, first_queued: None }
+        Self {
+            buf: VecDeque::with_capacity(MAX_PLAYOUT_SAMPLES),
+            playing: false,
+            target_prefill: BASE_PREFILL_SAMPLES,
+            first_queued: None,
+            last_push: None,
+            fade_in: 0,
+            last_sample: 0.0,
+            fade_out_left: 0,
+        }
     }
 
     fn push_pcm_i16(&mut self, samples: &[i16]) {
         if samples.is_empty() {
             return;
         }
-        if self.buf.is_empty() {
-            self.first_queued = Some(Instant::now());
+        let now = Instant::now();
+        // Clean pause between sentences: ease prefill target back toward base.
+        if self.last_push.is_some_and(|t| now.duration_since(t).as_millis() >= 600) {
+            self.target_prefill = (self.target_prefill.saturating_sub(CALL_RATE as usize / 25))
+                .max(BASE_PREFILL_SAMPLES);
         }
+        if self.buf.is_empty() {
+            self.first_queued = Some(now);
+        }
+        self.last_push = Some(now);
         for &s in samples {
             if self.buf.len() >= MAX_PLAYOUT_SAMPLES {
                 self.buf.pop_front();
@@ -134,21 +189,51 @@ impl Playout {
         }
     }
 
+    /// Called when Cosmos sends a 1-byte DTX end-of-speech marker: flush any
+    /// queued tail immediately instead of waiting for prefill.
+    fn flush_dtx(&mut self) {
+        if !self.buf.is_empty() && !self.playing {
+            self.playing = true;
+            self.fade_in = 0;
+        }
+    }
+
     fn pop_sample(&mut self) -> f32 {
         if !self.playing {
-            let ready = self.buf.len() >= PREFILL_SAMPLES
-                || self.first_queued.is_some_and(|at| at.elapsed().as_millis() >= 100 && !self.buf.is_empty());
+            // Smoothly decay out if we just stopped playing.
+            if self.fade_out_left > 0 {
+                self.fade_out_left -= 1;
+                let gain = self.fade_out_left as f32 / FADE_SAMPLES as f32;
+                return self.last_sample * gain;
+            }
+            let ready = self.buf.len() >= self.target_prefill
+                || self.first_queued.is_some_and(|at| at.elapsed().as_millis() >= 200 && !self.buf.is_empty());
             if !ready {
                 return 0.0;
             }
             self.playing = true;
+            self.fade_in = 0;
         }
         match self.buf.pop_front() {
-            Some(s) => s,
+            Some(mut s) => {
+                if self.fade_in < FADE_SAMPLES {
+                    s *= self.fade_in as f32 / FADE_SAMPLES as f32;
+                    self.fade_in += 1;
+                }
+                self.last_sample = s;
+                s
+            }
             None => {
+                // Mid-sentence underrun (we pushed audio recently): raise prefill
+                // so the next burst doesn't stutter.
+                if self.last_push.is_some_and(|t| t.elapsed().as_millis() < 180) {
+                    self.target_prefill = (self.target_prefill + CALL_RATE as usize / 16)
+                        .min(MAX_PREFILL_SAMPLES);
+                }
                 self.playing = false;
                 self.first_queued = None;
-                0.0
+                self.fade_out_left = FADE_SAMPLES;
+                self.last_sample
             }
         }
     }
@@ -189,7 +274,7 @@ impl DuplexAudio {
         let shared_thread = shared.clone();
         let (stop_tx, stop_rx) = std_mpsc::channel();
         let (ready_tx, ready_rx) = std_mpsc::channel::<Result<()>>();
-        let (aec_tx, aec_rx) = std_mpsc::sync_channel::<AecMsg>(128);
+        let (aec_tx, aec_rx) = std_mpsc::sync_channel::<AecMsg>(256);
 
         // Single-threaded AEC3 worker owns LinearPipeline (no Mutex in RT callbacks).
         let (aec_ready_tx, aec_ready_rx) = std_mpsc::channel::<Result<()>>();
@@ -270,6 +355,13 @@ impl DuplexAudio {
     pub fn play(&self, pcm: &[i16]) {
         if let Ok(mut playout) = self.shared.playout.lock() {
             playout.push_pcm_i16(pcm);
+        }
+    }
+
+    /// Flush any queued tail on a Cosmos 1-byte DTX stop packet.
+    pub fn flush_dtx(&self) {
+        if let Ok(mut playout) = self.shared.playout.lock() {
+            playout.flush_dtx();
         }
     }
 
@@ -398,17 +490,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn playout_prefills_then_drains_cleanly_on_dtx_pause() {
+    fn playout_prefills_fades_and_drains_cleanly_on_dtx_pause() {
         let mut p = Playout::new();
         assert_eq!(p.pop_sample(), 0.0);
-        // Push 100 ms of signal (> 60 ms prefill).
-        p.push_pcm_i16(&vec![16384i16; 4800]);
-        let first = p.pop_sample();
-        assert!(first > 0.4, "expected audio after prefill, got {first}");
-        for _ in 1..4800 {
-            assert!(p.pop_sample() > 0.4);
+        // Push 140 ms of signal (> 120 ms base prefill).
+        p.push_pcm_i16(&vec![16384i16; 6720]);
+        // First sample fades in from 0 (no pop).
+        assert_eq!(p.pop_sample(), 0.0);
+        for _ in 1..FADE_SAMPLES {
+            let _ = p.pop_sample();
         }
-        // DTX pause returns silence cleanly without hanging.
+        // Full volume after ramp.
+        assert!(p.pop_sample() > 0.45);
+        for _ in (FADE_SAMPLES + 1)..6720 {
+            assert!(p.pop_sample() > 0.45);
+        }
+        // Underrun fades smoothly down to 0 without a hard step.
+        let _ = p.pop_sample();
+        for _ in 0..FADE_SAMPLES {
+            let _ = p.pop_sample();
+        }
         assert_eq!(p.pop_sample(), 0.0);
     }
 

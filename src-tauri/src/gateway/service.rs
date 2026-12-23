@@ -37,6 +37,10 @@ const MAX_AVATAR: usize = 25 * 1024 * 1024;
 /// guards a missed idle event. Ten minutes hid long subagent runs:
 /// the status expired, the working bar vanished, work looked stopped.
 const STATUS_MS: i64 = 2 * 60 * 60 * 1000;
+/// A silent "is responding" status (with no active draft or tool) expires
+/// quickly so a missed/reordered idle event never leaves "Working / is
+/// responding" stuck underneath a finished reply.
+const RESPONDING_MS: i64 = 20_000;
 /// After Stop, Muse's own wind-down can still report "busy" or start a tool
 /// for a few seconds. None of that is work the user asked for: Stop means
 /// the status clears at once and stays clear.
@@ -494,28 +498,85 @@ impl Account {
         let mut own_browser = None;
         let (effect, show) = self
             .change(|t| {
-                if !t.seqs.accept(record) {
+                if t.main_session_id.is_none() {
+                    if let Some(main_id) = progress::main_session_hint(record) {
+                        t.main_session_id = Some(main_id);
+                    }
+                }
+                let session = progress::resolve_session(record, t.main_session_id.as_deref(), |id| {
+                    let s = Some(id.to_string());
+                    t.view.session == s
+                        || t.open.contains(&s)
+                        || t.chats.contains_key(&s)
+                        || t.titles.contains_key(&s)
+                        || t.temp.contains(id)
+                        || t.statuses.contains_key(id)
+                });
+                if !t.seqs.accept(&session, record) {
                     return (Effect::Nothing, false);
                 }
+                let now_ms = ops::now_ms();
                 if record["event"].as_str().is_some_and(|e| e.starts_with("approvals.")) {
                     t.approvals_read = None;
                 }
-                if let Some(effect) = progress::apply_delta(record, ops::now_ms(), &mut t.drafts) {
+                if let Some(effect) = progress::apply_delta_in(record, session.clone(), now_ms, &mut t.drafts) {
+                    let key = apptools::key(session.as_deref());
+                    match record["event"].as_str() {
+                        Some("delta.message_start" | "delta.text_append") => {
+                            // Keep an active "is responding" status fresh while
+                            // text chunks are genuinely streaming in.
+                            if let Some(s) = t.statuses.get_mut(&key).filter(|s| s.busy && s.is_responding()) {
+                                s.at_ms = now_ms;
+                            }
+                        }
+                        Some("delta.message_done") => {
+                            let still_drafting =
+                                t.drafts.iter().any(|d| d.session == session && progress::draft_live(d, now_ms));
+                            let tool_running = t.log.iter().any(|a| a.session == session && tool_live(t, a));
+                            if !still_drafting && !tool_running && t.statuses.get(&key).is_some_and(|s| s.busy && s.is_responding()) {
+                                t.statuses.remove(&key);
+                            }
+                        }
+                        _ => {}
+                    }
                     t.view.working = is_working(t, Instant::now());
                     return (effect, effect == Effect::Show);
                 }
+                let log_before = t.log.len();
                 let mut status = None;
-                let effect = progress::apply(record, ops::now_ms(), &mut status, &mut t.log);
-                own_browser = progress::own_browser(record);
+                let effect = progress::apply_in(record, session.clone(), now_ms, &mut status, &mut t.log);
+                own_browser = progress::own_browser_in(record, session);
                 // A background chat starting or stopping moves its tab dot,
                 // even when nothing on screen changed.
                 let mut show = false;
                 if let Some(status) = status {
                     show = t.open.contains(&status.session);
-                    if !status.busy && progress::settle(&mut t.log, &status.session, ops::now_ms()) {
+                    let key = apptools::key(status.session.as_deref());
+                    let was_busy = t.statuses.get(&key).is_some_and(|s| s.busy);
+                    if !status.busy {
+                        if progress::settle(&mut t.log, &status.session, now_ms) {
+                            t.log_dirty = true;
+                        }
+                        t.drafts.retain(|d| d.session != status.session);
+                        // A genuine busy -> idle transition completes any pending
+                        // send wait (e.g. cancelled server-side or push-only reply).
+                        if was_busy {
+                            let now = Instant::now();
+                            if t.view.session == status.session {
+                                if t.sent.is_some() && t.replied.is_none() {
+                                    t.replied = Some(now);
+                                }
+                            } else if let Some(state) = t.chats.get_mut(&status.session) {
+                                if state.sent.is_some() && state.replied.is_none() {
+                                    state.replied = Some(now);
+                                }
+                            }
+                        }
+                    }
+                    if t.log.len() != log_before {
                         t.log_dirty = true;
                     }
-                    t.statuses.insert(apptools::key(status.session.as_deref()), status);
+                    t.statuses.insert(key, status);
                 } else if effect == Effect::Show {
                     t.log_dirty = true;
                 }
@@ -709,9 +770,11 @@ fn before_stop(track: &Track, key: &str, at_ms: i64) -> bool {
 }
 
 /// A live "busy" status that still means work: recent, and not from a run
-/// the user stopped.
+/// the user stopped. Silent "is responding" expires much sooner than tool or
+/// subagent work so a missed idle event cannot stick for hours after a reply.
 fn live_busy(track: &Track, key: &str, status: &progress::Status) -> bool {
-    status.busy && ops::now_ms() - status.at_ms < STATUS_MS && !before_stop(track, key, status.at_ms)
+    let limit = if status.is_responding() { RESPONDING_MS } else { STATUS_MS };
+    status.busy && ops::now_ms() - status.at_ms < limit && !before_stop(track, key, status.at_ms)
 }
 
 /// A Muse tool still running, not one the user stopped.
@@ -794,15 +857,13 @@ fn working_now(
 ) -> bool {
     let recent = |at: Option<Instant>, span: Duration| at.is_some_and(|at| now.duration_since(at) < span);
     let key = apptools::key(session.as_deref());
+    let now_ms = ops::now_ms();
     // A draft cut off by Stop never finishes in the history: not work.
     let drafting = messages
         .last()
-        .is_some_and(|m| !m.done && ops::now_ms() - m.at_ms < STATUS_MS && !before_stop(track, &key, m.at_ms))
+        .is_some_and(|m| !m.done && now_ms - m.at_ms < STATUS_MS && !before_stop(track, &key, m.at_ms))
         || track.drafts.iter().any(|d| {
-            &d.session == session
-                && !d.done
-                && ops::now_ms() - d.at_ms < STATUS_MS
-                && !before_stop(track, &key, d.at_ms)
+            &d.session == session && progress::draft_live(d, now_ms) && !before_stop(track, &key, d.at_ms)
         });
     // A send with no reply yet is still working, however long the answer
     // takes: the old five-minute cap flipped the status to "Ready" with no
@@ -833,11 +894,28 @@ fn fresh_messages(old: &[Message], primed: bool, newest: i64, messages: &[Messag
         .collect()
 }
 
+/// Clear a lingering "is responding" status once a finished assistant reply
+/// has landed in history and no draft or tool is still running for this chat.
+fn clear_responding_if_replied(track: &mut Track, session: &Option<String>, fresh: &[Message], now_ms: i64) {
+    let finished_reply = fresh
+        .iter()
+        .any(|m| m.role == "assistant" && m.done && m.requests.is_empty());
+    if !finished_reply {
+        return;
+    }
+    let key = apptools::key(session.as_deref());
+    let still_drafting = track.drafts.iter().any(|d| &d.session == session && progress::draft_live(d, now_ms));
+    let tool_running = track.log.iter().any(|a| &a.session == session && tool_live(track, a));
+    if !still_drafting && !tool_running && track.statuses.get(&key).is_some_and(|s| s.busy && s.is_responding()) {
+        track.statuses.remove(&key);
+    }
+}
+
 /// Fold a history read into the state; returns the messages that are new.
 fn absorb(track: &mut Track, messages: Vec<Message>, newest: i64, now: Instant) -> Vec<Message> {
     let fresh = fresh_messages(&track.view.messages, track.primed, track.newest, &messages);
     if let Some(baseline) = track.baseline {
-        if track.replied.is_none() && messages.iter().any(|m| chat::is_reply(m, baseline)) {
+        if track.replied.is_none() && messages.iter().any(|m| chat::has_reply(m, baseline)) {
             track.replied = Some(now);
         }
     }
@@ -854,7 +932,7 @@ fn absorb(track: &mut Track, messages: Vec<Message>, newest: i64, now: Instant) 
 fn absorb_state(state: &mut ChatState, messages: Vec<Message>, newest: i64, now: Instant) -> Vec<Message> {
     let fresh = fresh_messages(&state.messages, state.primed, state.newest, &messages);
     if let Some(baseline) = state.baseline {
-        if state.replied.is_none() && messages.iter().any(|m| chat::is_reply(m, baseline)) {
+        if state.replied.is_none() && messages.iter().any(|m| chat::has_reply(m, baseline)) {
             state.replied = Some(now);
         }
     }
@@ -887,15 +965,18 @@ async fn refresh_background(app: &AppHandle, account: &Account) {
             .unwrap_or(PAGE_SIZE);
         match ops::history(&gateway, session.as_deref(), limit).await {
             Ok((messages, newest)) => {
-                let fresh = account
+                let (fresh, status_flipped) = account
                     .change(|t| {
                         // The user switched to it while this was loading; the
                         // on-screen refresh owns it now.
                         if t.view.session == session {
-                            return Vec::new();
+                            return (Vec::new(), false);
                         }
+                        let now = Instant::now();
+                        let now_ms = ops::now_ms();
+                        let was_working = chat_working(t, &session, now);
                         let state = t.chats.entry(session.clone()).or_insert_with(ChatState::fresh);
-                        let fresh = absorb_state(state, messages, newest, Instant::now());
+                        let fresh = absorb_state(state, messages, newest, now);
                         if fresh.iter().any(|m| m.role == "assistant" && (m.requests.is_empty() || !m.text.is_empty())) {
                             state.unread = true;
                         }
@@ -903,15 +984,20 @@ async fn refresh_background(app: &AppHandle, account: &Account) {
                             state.rounds = 0;
                         }
                         if let Some(state) = t.chats.get(&session) {
-                            progress::prune_drafts(&mut t.drafts, &session, &state.messages, ops::now_ms());
+                            progress::prune_drafts(&mut t.drafts, &session, &state.messages, now_ms);
                         }
-                        fresh
+                        clear_responding_if_replied(t, &session, &fresh, now_ms);
+                        let now_working = chat_working(t, &session, now);
+                        (fresh, was_working != now_working)
                     })
                     .unwrap_or_default();
                 if account.change(|t| std::mem::take(&mut t.memory_dirty)) == Some(true) {
                     account.persist();
                 }
                 announce_background(app, account, &fresh);
+                if fresh.is_empty() && status_flipped {
+                    account.publish(app);
+                }
             }
             // The side chat was deleted somewhere else: close its tab.
             Err(e) if e.kind == Kind::Status(404) && session.is_some() => {
@@ -966,13 +1052,16 @@ async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
                 return Vec::new();
             }
             let before = t.view.clone();
-            let fresh = absorb(t, messages, newest, Instant::now());
-            progress::prune_drafts(&mut t.drafts, &session, &t.view.messages, ops::now_ms());
+            let now = Instant::now();
+            let now_ms = ops::now_ms();
+            let fresh = absorb(t, messages, newest, now);
+            progress::prune_drafts(&mut t.drafts, &session, &t.view.messages, now_ms);
+            clear_responding_if_replied(t, &session, &fresh, now_ms);
             if let Some(name) = name {
                 t.view.name = Some(name);
                 t.view.avatar = avatar_revision(&account.id);
             }
-            t.view.working = is_working(t, Instant::now());
+            t.view.working = is_working(t, now);
             if before == t.view { Vec::new() } else { fresh_or_marker(fresh) }
         })
         .unwrap_or_default();
@@ -1681,7 +1770,11 @@ async fn send_with(
         t.baseline = Some(baseline);
         t.sent = Some(Instant::now());
         t.replied = None;
-        t.stopped.remove(&apptools::key(session.as_deref()));
+        let key = apptools::key(session.as_deref());
+        t.stopped.remove(&key);
+        if t.statuses.get(&key).is_some_and(|s| !s.busy) {
+            t.statuses.remove(&key);
+        }
         t.view.working = true;
     });
     account.persist();
@@ -1985,23 +2078,76 @@ pub(crate) async fn side_chat(app: &AppHandle, id: &str, title: &str) -> std::re
     Ok(session)
 }
 
-/// Send `question` to a side chat and wait for the whole reply.
-pub(crate) async fn side_ask(app: &AppHandle, id: &str, session: &str, question: &str, wait: Duration) -> std::result::Result<String, String> {
+/// Send `question` to a side chat and stream the reply as fast as it arrives.
+/// Races live `chat.subscribe` deltas/session updates against a crisp history
+/// check so answers land immediately without waiting for double polls.
+pub(crate) async fn side_ask_stream(
+    app: &AppHandle,
+    id: &str,
+    session: &str,
+    question: &str,
+    wait: Duration,
+    mut on_draft: impl FnMut(&str) + Send,
+) -> std::result::Result<String, String> {
     let gateway = connected(app, id).await.map_err(text)?;
+    let mut live = gateway
+        .open("chat.subscribe", &json!({"capabilities": ["chat_cancel", "delta_stream"]}))
+        .ok();
     let items = ops::items(&gateway, question, &[]).await.map_err(text)?;
     let baseline = ops::send(&gateway, &saved(id).node_id, Some(session), items, None).await.map_err(text)?;
     let end = Instant::now() + wait;
-    let mut count = 0;
+    let mut streamed = String::new();
+    let mut last_sent = String::new();
+    let mut next_poll = tokio::time::Instant::now() + Duration::from_millis(350);
+
     while Instant::now() < end {
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        let mut check_now = false;
+        tokio::select! {
+            biased;
+            record = next_live(&mut live) => match record {
+                Ok(Some(record)) => {
+                    let payload = &record["payload"];
+                    let ev = record["event"].as_str().unwrap_or("");
+                    let for_me = payload["session_id"].as_str() == Some(session)
+                        || record["session_id"].as_str() == Some(session);
+                    if for_me && ev == "delta.text_append" {
+                        if let Some(chunk) = payload["text"].as_str() {
+                            streamed.push_str(chunk);
+                            if streamed != last_sent {
+                                last_sent = streamed.clone();
+                                on_draft(&streamed);
+                            }
+                        }
+                    } else if for_me && matches!(ev, "delta.message_done" | "message.assistant") {
+                        check_now = true;
+                    } else if ev == "sessions.updated" {
+                        check_now = true;
+                    }
+                }
+                _ => {
+                    live = None;
+                }
+            },
+            _ = tokio::time::sleep_until(next_poll) => {
+                check_now = true;
+            }
+        }
+        if !check_now {
+            continue;
+        }
+        next_poll = tokio::time::Instant::now() + Duration::from_millis(450);
         let (messages, _) = ops::history(&gateway, Some(session), 15).await.map_err(text)?;
+        if let Some(draft) = messages.iter().rev().find(|m| m.role == "assistant" && m.seq > baseline && !m.done && !m.text.is_empty()) {
+            if draft.text.len() > last_sent.len() {
+                last_sent = draft.text.clone();
+                on_draft(&last_sent);
+            }
+        }
         let replies: Vec<&str> = messages.iter().filter(|m| chat::is_reply(m, baseline)).map(|m| m.text.as_str()).collect();
         let writing = messages.iter().any(|m| m.role == "assistant" && m.seq > baseline && !m.done);
-        // Complete once two looks in a row see the same finished replies.
-        if !writing && !replies.is_empty() && replies.len() == count {
+        if !writing && !replies.is_empty() {
             return Ok(replies.join("\n\n"));
         }
-        count = if writing { 0 } else { replies.len() };
     }
     Err(format!("no reply within {} seconds", wait.as_secs()))
 }
@@ -2014,17 +2160,6 @@ pub(crate) async fn write_down(
 ) -> std::result::Result<String, String> {
     let cookies = login::header(&login::load(&cookie_file(id)).map_err(text)?);
     super::dictation::transcribe(&cookies, audio, heard).await.map_err(text)
-}
-
-/// `words` in the Muse's own voice, as a sound file.
-pub(crate) async fn speech(app: &AppHandle, id: &str, words: &str) -> std::result::Result<Vec<u8>, String> {
-    let gateway = connected(app, id).await.map_err(text)?;
-    let sound = gateway.bytes(routes::find("voice.speak").map_err(text)?, &json!({"text": words}), None).await.map_err(text)?;
-    // A refusal comes back as JSON, not sound.
-    if sound.first() == Some(&b'{') {
-        return Err(String::from_utf8_lossy(&sound[..sound.len().min(300)]).into_owned());
-    }
-    Ok(sound)
 }
 
 pub(crate) async fn connected(app: &AppHandle, id: &str) -> Result<Gateway> {
@@ -3076,7 +3211,7 @@ mod tests {
         track.view.messages = vec![message(1, "user", true), message(2, "assistant", false)];
         track.statuses.insert(
             apptools::key(None),
-            progress::Status { busy: true, text: "Working".into(), emoji: None, at_ms: ops::now_ms(), session: None },
+            progress::Status { busy: true, text: "Working".into(), emoji: None, at_ms: ops::now_ms(), code: "working".into(), session: None },
         );
         assert!(is_working(&track, now));
         track.statuses.remove(&apptools::key(None));
@@ -3084,7 +3219,7 @@ mod tests {
         // The cut-off draft and a late busy status from the wind-down are not work.
         track.statuses.insert(
             apptools::key(None),
-            progress::Status { busy: true, text: "Working".into(), emoji: None, at_ms: ops::now_ms(), session: None },
+            progress::Status { busy: true, text: "Working".into(), emoji: None, at_ms: ops::now_ms(), code: "working".into(), session: None },
         );
         assert!(!is_working(&track, now));
     }
@@ -3111,6 +3246,7 @@ mod tests {
                 text: "Waiting for subagents".into(),
                 emoji: None,
                 at_ms: ops::now_ms() - 30 * 60 * 1000,
+                code: "working".into(),
                 session: None,
             },
         );
@@ -3274,5 +3410,48 @@ mod tests {
         assert!(is_working(&track, start));
         track.stopped.insert(apptools::key(None), ops::now_ms());
         assert!(!is_working(&track, start));
+    }
+
+    #[test]
+    fn responding_status_clears_on_finished_reply_and_never_sticks_for_minutes() {
+        let start = Instant::now();
+        let now_ms = ops::now_ms();
+        let mut track = Track { limit: PAGE_SIZE, primed: true, newest: 1, ..Track::default() };
+        track.baseline = Some(1);
+        track.sent = Some(start);
+        track.statuses.insert(
+            apptools::key(None),
+            progress::Status {
+                busy: true,
+                text: "is responding".into(),
+                emoji: None,
+                at_ms: now_ms,
+                code: "responding".into(),
+                session: None,
+            },
+        );
+        assert!(is_working(&track, start));
+        // Final assistant reply arrives ("Done boss" / Figma URL) with no explicit idle event.
+        let fresh = absorb(&mut track, vec![message(2, "assistant", true)], 2, start);
+        clear_responding_if_replied(&mut track, &None, &fresh, now_ms);
+        assert!(track.statuses.get(&apptools::key(None)).is_none(), "responding clears once final reply lands");
+        // Settle window still holds briefly, then cleanly goes idle.
+        assert!(is_working(&track, start));
+        assert!(!is_working(&track, start + SETTLE));
+
+        // Even if a late "is responding" arrives AFTER history and no idle follows,
+        // it expires after RESPONDING_MS instead of sticking for 2 hours.
+        track.statuses.insert(
+            apptools::key(None),
+            progress::Status {
+                busy: true,
+                text: "is responding".into(),
+                emoji: None,
+                at_ms: now_ms - RESPONDING_MS - 1_000,
+                code: "responding".into(),
+                session: None,
+            },
+        );
+        assert!(!is_working(&track, start + SETTLE));
     }
 }

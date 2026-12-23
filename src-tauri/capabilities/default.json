@@ -47,8 +47,6 @@
     "allow-meet-join",
     "allow-meet-set",
     "allow-meet-say",
-    "allow-meet-answer",
-    "allow-meet-hush",
     "allow-meet-leave",
     "allow-meet-clear",
     "allow-open-agent-folder",

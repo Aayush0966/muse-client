@@ -1550,9 +1550,12 @@ const target = { kind: "Webview" as const, label };
 // Official Muse voice calls (Cosmos WebRTC over ICE-TCP in Rust).
 let activeCall: CallView | null = null;
 const callToggle = $<HTMLButtonElement>("call-toggle");
-const callBar = $("call-bar");
+const callCard = $("call-card");
+const callDrag = $("call-drag");
+const callWho = $("call-who");
 const callLabel = $("call-label");
 const callTimer = $("call-timer");
+const callMini = $<HTMLButtonElement>("call-mini");
 const callMute = $<HTMLButtonElement>("call-mute");
 const callEnd = $<HTMLButtonElement>("call-end");
 
@@ -1568,17 +1571,18 @@ function renderCall(next: CallView | null) {
   const live = !!next && (next.phase === "connecting" || next.phase === "active" || next.phase === "ending");
   callToggle.setAttribute("aria-pressed", String(live));
   callToggle.title = live ? "End voice call" : "Voice call with Muse";
-  callBar.hidden = !next;
-  callBar.classList.toggle("connecting", next?.phase === "connecting");
-  callBar.classList.toggle("speaking", next?.phase === "active" && next.speaking);
-  callBar.classList.toggle("error", next?.phase === "error");
+  callCard.hidden = !next;
+  callCard.classList.toggle("connecting", next?.phase === "connecting");
+  callCard.classList.toggle("speaking", next?.phase === "active" && next.speaking);
+  callCard.classList.toggle("error", next?.phase === "error");
   if (!next) {
     callTimer.textContent = "";
     return;
   }
   const who = next.muse || museName();
-  if (next.phase === "connecting") callLabel.textContent = `Connecting to ${who}…`;
-  else if (next.phase === "active") callLabel.textContent = next.speaking ? `${who} is speaking` : `In call with ${who}`;
+  callWho.textContent = who;
+  if (next.phase === "connecting") callLabel.textContent = "Connecting…";
+  else if (next.phase === "active") callLabel.textContent = next.speaking ? "Speaking…" : next.muted ? "Muted" : "Listening…";
   else if (next.phase === "ending") callLabel.textContent = "Ending call…";
   else if (next.phase === "error") callLabel.textContent = next.error || "Voice call failed.";
   callTimer.textContent = next.phase === "active" && next.since_ms ? formatCallTime(Date.now() - next.since_ms) : "";
@@ -1587,6 +1591,41 @@ function renderCall(next: CallView | null) {
   callMute.textContent = next.muted ? "Unmute" : "Mute";
   callEnd.textContent = next.phase === "error" ? "Dismiss" : "End call";
 }
+
+// Drag the floating call card anywhere inside the chat window.
+let dragOrigin: { x: number; y: number; left: number; top: number } | null = null;
+callDrag.addEventListener("pointerdown", (event) => {
+  if ((event.target as HTMLElement).closest("button")) return;
+  const rect = callCard.getBoundingClientRect();
+  dragOrigin = { x: event.clientX, y: event.clientY, left: rect.left, top: rect.top };
+  callDrag.setPointerCapture(event.pointerId);
+});
+callDrag.addEventListener("pointermove", (event) => {
+  if (!dragOrigin) return;
+  const maxLeft = Math.max(8, window.innerWidth - callCard.offsetWidth - 8);
+  const maxTop = Math.max(8, window.innerHeight - callCard.offsetHeight - 8);
+  const left = Math.min(maxLeft, Math.max(8, dragOrigin.left + (event.clientX - dragOrigin.x)));
+  const top = Math.min(maxTop, Math.max(8, dragOrigin.top + (event.clientY - dragOrigin.y)));
+  callCard.style.left = `${left}px`;
+  callCard.style.top = `${top}px`;
+  callCard.style.right = "auto";
+  callCard.style.bottom = "auto";
+});
+const endDrag = () => { dragOrigin = null; };
+callDrag.addEventListener("pointerup", endDrag);
+callDrag.addEventListener("pointercancel", endDrag);
+
+callMini.addEventListener("click", () => {
+  const mini = callCard.classList.toggle("mini");
+  callMini.setAttribute("aria-expanded", String(!mini));
+});
+window.addEventListener("resize", () => {
+  if (callCard.hidden || !callCard.style.left) return;
+  const maxLeft = Math.max(8, window.innerWidth - callCard.offsetWidth - 8);
+  const maxTop = Math.max(8, window.innerHeight - callCard.offsetHeight - 8);
+  callCard.style.left = `${Math.min(maxLeft, Math.max(8, parseFloat(callCard.style.left) || 8))}px`;
+  callCard.style.top = `${Math.min(maxTop, Math.max(8, parseFloat(callCard.style.top) || 8))}px`;
+});
 
 setInterval(() => {
   if (activeCall?.phase === "active" && activeCall.since_ms) {

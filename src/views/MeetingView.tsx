@@ -1,20 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
 import { Mark, Segmented } from "../components/bits";
-import { Icon, type IconName } from "../components/icons";
+import { Icon } from "../components/icons";
 import { useCommand } from "../hooks";
 import { hueFor } from "../storage";
-import type { Account, Meeting, MeetingWhen, TabStatus } from "../types";
-
-const WHEN: { value: MeetingWhen; label: string }[] = [
-  { value: "asked", label: "Someone asks it" },
-  { value: "told", label: "I tell it to" },
-  { value: "helpful", label: "It can help" },
-];
+import type { Account, Meeting, TabStatus } from "../types";
 
 export const inMeeting = (m: Meeting | null | undefined) => !!m && !["summary", "over", "failed"].includes(m.phase);
 
 const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+const QUICK_PROMPTS = [
+  "Summarize what was said so far",
+  "What did they just say?",
+  "List any action items or decisions",
+];
 
 /** What is going on, in a few words and one line. */
 function state(m: Meeting): [string, string] {
@@ -22,7 +22,7 @@ function state(m: Meeting): [string, string] {
   switch (m.phase) {
     case "opening":
     case "lobby":
-      return ["Joining the call", m.note || "The meeting opens in its own window."];
+      return ["Joining silently", m.note || "Opening Google Meet with mic and camera off."];
     case "waiting":
       return ["Waiting to be let in", m.note];
     case "summary":
@@ -32,29 +32,8 @@ function state(m: Meeting): [string, string] {
     case "failed":
       return [`${muse} could not join`, m.note];
   }
-  if (m.speaking) return [`${muse} is talking`, m.note];
-  if (m.thinking) return [`${muse} is thinking`, m.note];
-  if (!m.hear) return [`${muse} cannot hear`, m.note || "Turn on hearing to let it follow along."];
-  const how = !m.talk
-    ? "It follows along and stays silent."
-    : m.when === "told"
-      ? "It speaks only when you tell it to."
-      : m.when === "helpful"
-        ? `Say “${muse}” to ask it something. It may also join in by itself.`
-        : `Say “${muse}” to ask it something.`;
-  return [`${muse} is listening`, m.note || how];
-}
-
-function Toggle({ icon, label, on, note, onChange }: { icon: IconName; label: string; on: boolean; note: string; onChange: (on: boolean) => void }) {
-  return (
-    <button type="button" role="switch" aria-checked={on} className="meet-toggle" onClick={() => onChange(!on)}>
-      <Icon name={icon} size={22} />
-      <span>
-        <strong>{label}</strong>
-        <small>{note}</small>
-      </span>
-    </button>
-  );
+  if (!m.hear) return [`${muse} is paused`, m.note || "Turn on hearing to capture the transcript."];
+  return [`${muse} is listening`, m.note || "Silent listener — ask anything privately on the right."];
 }
 
 function useMinutes(since: number, running: boolean) {
@@ -74,8 +53,6 @@ function Join({ accounts, tabs }: { accounts: Account[]; tabs: TabStatus[] }) {
   const nameOf = (a: Account) => chat(a.id)?.muse_name || a.label;
   const [who, setWho] = useState("");
   const [link, setLink] = useState("");
-  const [talk, setTalk] = useState(true);
-  const [when, setWhen] = useState<MeetingWhen>("asked");
   const [problem, setProblem] = useState("");
   const box = useRef<HTMLInputElement>(null);
   useEffect(() => box.current?.focus({ preventScroll: true }), []);
@@ -88,7 +65,7 @@ function Join({ accounts, tabs }: { accounts: Account[]; tabs: TabStatus[] }) {
     if (!chosen || !link.trim()) return;
     setProblem("");
     try {
-      await invoke("meet_join", { account: chosen.id, link, talk, when, byHand });
+      await invoke("meet_join", { account: chosen.id, link, byHand });
     } catch (e) {
       setProblem(String(e));
     }
@@ -103,8 +80,8 @@ function Join({ accounts, tabs }: { accounts: Account[]; tabs: TabStatus[] }) {
           void join(false);
         }}
       >
-        <h1>Bring a Muse to a meeting</h1>
-        <p className="meet-state">It hears the call, answers when asked, and writes a summary afterwards.</p>
+        <h1>Listen to a meeting</h1>
+        <p className="meet-state">Muse joins silently, transcribes live, and answers your questions right here in this tab.</p>
         <span className="meet-ribbon" aria-hidden="true" />
         {blocked ? (
           <p className="meet-blocked" role="status">{blocked}</p>
@@ -119,26 +96,21 @@ function Join({ accounts, tabs }: { accounts: Account[]; tabs: TabStatus[] }) {
         )}
       </form>
       <aside className="meet-side">
-        <section className="meet-card">
-          {ready.length > 1 && (
+        {ready.length > 1 && (
+          <section className="meet-card">
             <div className="meet-choice">
-              <strong>Who goes</strong>
-              <Segmented label="Who goes" value={chosen.id} options={ready.map((a) => ({ value: a.id, label: nameOf(a) }))} onChange={setWho} />
+              <strong>Who listens</strong>
+              <Segmented label="Who listens" value={chosen.id} options={ready.map((a) => ({ value: a.id, label: nameOf(a) }))} onChange={setWho} />
             </div>
-          )}
-          <Toggle icon="mic" label="Talk in the meeting" on={talk} note={talk ? "It introduces itself when it joins" : "Off, it only listens"} onChange={setTalk} />
-          <div className="meet-choice">
-            <strong>Speak when</strong>
-            <Segmented label="When to speak" value={when} options={WHEN} onChange={setWhen} />
-          </div>
-        </section>
+          </section>
+        )}
         <section className="meet-card">
-          <h2>Tell the others first</h2>
+          <h2>Silent listener</h2>
           <p>
-            Everyone sees “{chosen ? nameOf(chosen) : "Muse"} (AI)” in the list, and someone has to let it in. What people say is sent to Meta to be written down, and then to your Muse. Some places
-            require everyone to agree.
+            Everyone sees “{chosen ? nameOf(chosen) : "Muse"} (AI)” in the call with mic and camera permanently off. It never speaks in the meeting — use the private chat here to ask what someone
+            said or get an instant summary.
           </p>
-          <p>Your own microphone and speakers are not used. Join the call yourself as you always do.</p>
+          <p>What people say goes to Meta for live transcription. Tell the others before joining, and join the call yourself as usual.</p>
         </section>
         {!blocked && (
           <button type="button" className="link-button" disabled={!link.trim()} onClick={() => void join(true)} title="Opens the meeting window and leaves the joining to you">
@@ -150,35 +122,104 @@ function Join({ accounts, tabs }: { accounts: Account[]; tabs: TabStatus[] }) {
   );
 }
 
-function Say({ meeting }: { meeting: Meeting }) {
+function MeetingChat({ meeting, hue }: { meeting: Meeting; hue: string }) {
+  const { muse } = meeting;
   const [text, setText] = useState("");
   const [problem, setProblem] = useState("");
-  const inCall = meeting.phase === "in" || meeting.phase === "hand";
-  async function send(aloud: boolean) {
-    if (!text.trim()) return;
+  const list = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+
+  useLayoutEffect(() => {
+    if (list.current && follow.current) list.current.scrollTop = list.current.scrollHeight;
+  }, [meeting.chat.length, meeting.reply_now, meeting.thinking]);
+
+  async function ask(question: string) {
+    const trimmed = question.trim();
+    if (!trimmed) return;
+    setProblem("");
     try {
-      await invoke("meet_say", { text, aloud });
+      await invoke("meet_say", { text: trimmed });
       setText("");
-      setProblem("");
     } catch (e) {
       setProblem(String(e));
     }
   }
+
   return (
-    <form
-      className="meet-say"
-      onSubmit={(e: FormEvent) => {
-        e.preventDefault();
-        void send(false);
-      }}
-    >
-      <input value={text} onChange={(e) => setText(e.target.value)} aria-label={`Message to ${meeting.muse}`} placeholder={`Tell ${meeting.muse} privately`} />
-      <button className="button" disabled={!text.trim()}>Tell {meeting.muse}</button>
-      <button type="button" className="button primary" disabled={!text.trim() || !inCall || !meeting.talk} title="Says your words in the call, exactly as typed" onClick={() => void send(true)}>
-        Say it aloud
-      </button>
-      {problem && <p className="error" role="alert">{problem}</p>}
-    </form>
+    <aside className="meet-side">
+      <section className="meet-card meet-talk meet-chat">
+        <header>
+          <div>
+            <h2>Ask {muse}</h2>
+            <p>Private chat about this meeting</p>
+          </div>
+        </header>
+        <div
+          className="meet-lines"
+          ref={list}
+          tabIndex={0}
+          role="log"
+          aria-label={`Chat with ${muse}`}
+          onScroll={(e) => {
+            const box = e.currentTarget;
+            follow.current = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+          }}
+        >
+          {meeting.chat.length === 0 && !meeting.reply_now && !meeting.thinking && (
+            <div className="meet-empty-chat">
+              <p className="meet-quiet">Ask anything about what’s being said — replies show only here, never in the call.</p>
+              <div className="meet-prompts">
+                {QUICK_PROMPTS.map((q) => (
+                  <button key={q} type="button" className="button small" onClick={() => void ask(q)}>
+                    {q}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {meeting.chat.map((m, i) => (
+            <div key={`${m.at}-${i}`} className={`meet-line from-${m.who}`}>
+              {m.who === "muse" ? (
+                <Mark name={muse} hue={hue} size={34} account={meeting.account} />
+              ) : (
+                <span className="meet-face" aria-hidden="true"><Icon name="chat" size={15} /></span>
+              )}
+              <div>
+                <p className="meet-who">
+                  <strong>{m.who === "muse" ? muse : "You"}</strong> <time>{clock(m.at)}</time>
+                </p>
+                <p className="meet-words">{m.text}</p>
+              </div>
+            </div>
+          ))}
+          {(meeting.reply_now || meeting.thinking) && (
+            <div className="meet-line from-muse unfinished">
+              <Mark name={muse} hue={hue} size={34} account={meeting.account} />
+              <div>
+                <p className="meet-who"><strong>{muse}</strong></p>
+                <p className="meet-words">{meeting.reply_now || "Thinking…"}</p>
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+      <form
+        className="meet-say"
+        onSubmit={(e: FormEvent) => {
+          e.preventDefault();
+          void ask(text);
+        }}
+      >
+        <input
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          aria-label={`Ask ${muse} about the meeting`}
+          placeholder={`Ask ${muse} — e.g. “What did they just say?”`}
+        />
+        <button className="button primary" disabled={!text.trim()}>Ask</button>
+        {problem && <p className="error" role="alert">{problem}</p>}
+      </form>
+    </aside>
   );
 }
 
@@ -190,9 +231,7 @@ function Call({ meeting, accounts }: { meeting: Meeting; accounts: Account[] }) 
   const hue = hueFor(accounts, meeting.account);
   const [title, note] = state(meeting);
   const run = (command: string, args?: Record<string, unknown>) => void invoke(command, args).catch(console.error);
-  const change = (change: Partial<Pick<Meeting, "hear" | "talk" | "when">>) => run("meet_set", change);
 
-  // Follow the talk, unless the reader scrolled up.
   const list = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   useLayoutEffect(() => {
@@ -200,128 +239,116 @@ function Call({ meeting, accounts }: { meeting: Meeting; accounts: Account[] }) 
   }, [meeting.lines.length, meeting.now, meeting.summary]);
 
   const [copied, setCopied] = useState(false);
-  const mood = meeting.speaking ? " talking" : live && meeting.hear && inCall ? " hearing" : live || meeting.phase === "failed" ? "" : " idle";
+
   return (
-    <div className="meet-screen" style={{ "--hue": hue } as CSSProperties}><div className="meet">
-      <section className={`meet-stage${mood}`}>
-        <h1 aria-live="polite">{title}</h1>
-        <p className="meet-state">{note}</p>
-        <span className="meet-ribbon" aria-hidden="true" />
-        {live ? (
-          <>
-            <div className="meet-toggles">
-              <Toggle icon="speaker" label="Hear the meeting" on={meeting.hear} note={meeting.hear ? "On" : "Off, nothing is sent"} onChange={(hear) => change({ hear })} />
-              <Toggle icon="mic" label="Talk in the meeting" on={meeting.talk} note={meeting.talk ? "On" : "Off, replies show here"} onChange={(talk) => change({ talk })} />
-            </div>
-            <div className="meet-choice">
-              <strong>Speak when</strong>
-              <Segmented label="When to speak" value={meeting.when} options={WHEN} onChange={(when) => change({ when })} />
-              {meeting.speaking ? (
-                <button className="button" onClick={() => run("meet_hush")}>Stop talking</button>
-              ) : (
-                <button className="button" disabled={!inCall || meeting.thinking} onClick={() => run("meet_answer")}>Answer now</button>
-              )}
-            </div>
-          </>
-        ) : (
-          <div className="meet-toggles">
-            {meeting.phase === "failed" && (
-              <button
-                className="button primary large"
-                title="Opens the meeting window and leaves the joining to you"
-                onClick={() => run("meet_join", { account: meeting.account, link: meeting.link, talk: meeting.talk, when: meeting.when, byHand: true })}
-              >
-                Join by hand
-              </button>
-            )}
-            <button className={`button large${meeting.phase === "failed" ? "" : " primary"}`} disabled={meeting.phase === "summary"} onClick={() => run("meet_clear")}>Done</button>
+    <div className="meet-screen" style={{ "--hue": hue } as CSSProperties}><div className="meet meet-active">
+      <section className="meet-card meet-talk meet-transcript">
+        <header>
+          <div>
+            <h2>{meeting.title || "Google Meet"}</h2>
+            <p>{inCall ? `${title} · ${minutes}` : `${title}${note ? ` — ${note}` : ""}`}</p>
           </div>
-        )}
-      </section>
-      <aside className="meet-side">
-        <section className="meet-card meet-talk">
-          <header>
-            <div>
-              <h2>{meeting.title || "Google Meet"}</h2>
-              <p>{inCall ? `Google Meet, ${minutes}` : meeting.link}</p>
-            </div>
-            {live && <button className="button" onClick={() => run("meet_leave")}>Leave</button>}
-          </header>
-          <div
-            className="meet-lines"
-            ref={list}
-            tabIndex={0}
-            role="log"
-            aria-label="What was said"
-            onScroll={(e) => {
-              const box = e.currentTarget;
-              follow.current = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-            }}
-          >
-            {meeting.lines.length === 0 && !meeting.now && (
-              <p className="meet-quiet">
-                {live
-                  ? "What people say shows here."
-                  : meeting.phase === "failed"
-                    ? `You can also join by hand: the meeting opens in its own window, and you type “${meeting.shown}” and press the button there yourself. ${muse} hears and talks just the same.`
-                    : "Nothing was said."}
-              </p>
-            )}
-            {meeting.lines.map((l, i) => {
-              const same = l.who === "call" && meeting.lines[i - 1]?.who === "call" && l.at - meeting.lines[i - 1].at < 60_000;
-              return (
-                <div key={`${l.at}-${i}`} className={`meet-line from-${l.who}${same ? " same" : ""}`}>
-                  {l.who === "muse" ? <Mark name={muse} hue={hue} size={38} account={meeting.account} /> : <span className="meet-face" aria-hidden="true"><Icon name={l.who === "you" ? "chat" : "speaker"} size={16} /></span>}
-                  <div>
-                    {!same && (
-                      <p className="meet-who">
-                        <strong>{l.who === "muse" ? muse : l.who === "you" ? "You" : "In the call"}</strong> <time>{clock(l.at)}</time>
-                        {l.who !== "call" && !l.aloud && <em>Only you see this</em>}
-                      </p>
-                    )}
-                    <p className="meet-words">{l.text}</p>
-                    {l.who === "muse" && !l.aloud && inCall && meeting.talk && (
-                      <button className="link-button" onClick={() => run("meet_say", { text: l.text, aloud: true })}>Say it aloud</button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-            {meeting.now && (
-              <div className="meet-line unfinished">
-                <span className="meet-face" aria-hidden="true"><Icon name="speaker" size={16} /></span>
-                <p className="meet-words">{meeting.now}</p>
-              </div>
-            )}
-            {meeting.summary && (
-              <article className="meet-summary">
-                <h3>Summary</h3>
-                <p>{meeting.summary}</p>
+          <div className="meet-head-actions">
+            {live ? (
+              <>
                 <button
-                  className="button small"
-                  onClick={() =>
-                    void navigator.clipboard.writeText(meeting.summary).then(() => {
-                      setCopied(true);
-                      window.setTimeout(() => setCopied(false), 1500);
-                    })
-                  }
+                  type="button"
+                  role="switch"
+                  aria-checked={meeting.hear}
+                  className={`button small${meeting.hear ? " primary" : ""}`}
+                  onClick={() => run("meet_set", { hear: !meeting.hear })}
                 >
-                  {copied ? "Copied" : "Copy"}
+                  {meeting.hear ? "Hearing on" : "Hearing off"}
                 </button>
-              </article>
+                <button className="button small" onClick={() => run("meet_leave")}>Leave</button>
+              </>
+            ) : (
+              <>
+                {meeting.phase === "failed" && (
+                  <button
+                    className="button small primary"
+                    title="Opens the meeting window and leaves the joining to you"
+                    onClick={() => run("meet_join", { account: meeting.account, link: meeting.link, byHand: true })}
+                  >
+                    Join by hand
+                  </button>
+                )}
+                <button className="button small primary" disabled={meeting.phase === "summary"} onClick={() => run("meet_clear")}>Done</button>
+              </>
             )}
           </div>
-          <p className="meet-foot">
-            {live ? `Everyone sees “${meeting.shown}” in the list. What they say goes to Meta to be written down.` : meeting.session && meeting.lines.length > 0 ? `This is also in ${muse}'s list of chats.` : ""}
-          </p>
-        </section>
-        {live && <Say meeting={meeting} />}
-      </aside>
+        </header>
+        {note && inCall && <p className="meet-banner-note">{note}</p>}
+        <div
+          className="meet-lines"
+          ref={list}
+          tabIndex={0}
+          role="log"
+          aria-label="Live transcript"
+          onScroll={(e) => {
+            const box = e.currentTarget;
+            follow.current = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+          }}
+        >
+          {meeting.lines.length === 0 && !meeting.now && (
+            <p className="meet-quiet">
+              {live
+                ? "Live transcript appears here as people speak."
+                : meeting.phase === "failed"
+                  ? `You can join by hand: the meeting opens in Chrome, you sign in or press Ask to join as “${meeting.shown}”, and ${muse} transcribes everything silently.`
+                  : "Nothing was heard in the call."}
+            </p>
+          )}
+          {meeting.lines.map((l, i) => {
+            const same = i > 0 && l.at - meeting.lines[i - 1].at < 60_000;
+            return (
+              <div key={`${l.at}-${i}`} className={`meet-line from-call${same ? " same" : ""}`}>
+                <span className="meet-face" aria-hidden="true"><Icon name="speaker" size={16} /></span>
+                <div>
+                  {!same && (
+                    <p className="meet-who">
+                      <strong>In the call</strong> <time>{clock(l.at)}</time>
+                    </p>
+                  )}
+                  <p className="meet-words">{l.text}</p>
+                </div>
+              </div>
+            );
+          })}
+          {meeting.now && (
+            <div className="meet-line unfinished">
+              <span className="meet-face" aria-hidden="true"><Icon name="speaker" size={16} /></span>
+              <p className="meet-words">{meeting.now}</p>
+            </div>
+          )}
+          {meeting.summary && (
+            <article className="meet-summary">
+              <h3>Summary</h3>
+              <p>{meeting.summary}</p>
+              <button
+                className="button small"
+                onClick={() =>
+                  void navigator.clipboard.writeText(meeting.summary).then(() => {
+                    setCopied(true);
+                    window.setTimeout(() => setCopied(false), 1500);
+                  })
+                }
+              >
+                {copied ? "Copied" : "Copy"}
+              </button>
+            </article>
+          )}
+        </div>
+        <p className="meet-foot">
+          {live ? `Listening silently as “${meeting.shown}” (mic & camera off).` : meeting.session && meeting.lines.length > 0 ? `Saved in ${muse}'s chat list.` : ""}
+        </p>
+      </section>
+      <MeetingChat meeting={meeting} hue={hue} />
     </div></div>
   );
 }
 
-/** A Muse in a Google Meet call (src-tauri/src/meet). */
+/** A Muse silently listening to a Google Meet call (src-tauri/src/meet). */
 export function MeetingView({ accounts, tabs, meeting }: { accounts: Account[]; tabs: TabStatus[]; meeting: Meeting | null }) {
   return meeting ? <Call meeting={meeting} accounts={accounts} /> : <Join accounts={accounts} tabs={tabs} />;
 }

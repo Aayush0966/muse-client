@@ -618,6 +618,21 @@ pub fn is_reply(message: &Message, baseline: i64) -> bool {
     message.role == "assistant" && message.seq > baseline && message.done && !message.push && !message.text.is_empty()
 }
 
+/// A finished assistant reply newer than `baseline`, including file/card/widget
+/// replies without plain text (excludes pushes and bare tool-request wrappers).
+pub fn has_reply(message: &Message, baseline: i64) -> bool {
+    message.role == "assistant"
+        && message.seq > baseline
+        && message.done
+        && !message.push
+        && (!message.text.is_empty()
+            || !message.files.is_empty()
+            || message.card.is_some()
+            || message.html.is_some()
+            || !message.choices.is_empty()
+            || !message.voices.is_empty())
+}
+
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct Decision {
     /// What goes back to the server.

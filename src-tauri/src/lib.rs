@@ -1060,8 +1060,6 @@ pub fn run() {
             meet::meet_join,
             meet::meet_set,
             meet::meet_say,
-            meet::meet_answer,
-            meet::meet_hush,
             meet::meet_leave,
             meet::meet_clear,
             tabs::get_tabs_status,

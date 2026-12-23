@@ -140,6 +140,35 @@ async fn read_rfc4571(stream: &mut tokio::net::tcp::OwnedReadHalf) -> Result<Opt
     Ok(Some(buf))
 }
 
+/// Spawn a cancel-safe RFC 4571 TCP frame reader that pushes complete
+/// datagrams into an unbounded channel so `tokio::select!` never cancels a
+/// mid-frame `read_exact`.
+fn spawn_rfc4571_reader(
+    mut stream: tokio::net::tcp::OwnedReadHalf,
+) -> (mpsc::UnboundedReceiver<Result<Option<Vec<u8>>>>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let handle = tokio::spawn(async move {
+        loop {
+            match read_rfc4571(&mut stream).await {
+                Ok(Some(frame)) => {
+                    if tx.send(Ok(Some(frame))).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = tx.send(Ok(None));
+                    break;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    (rx, handle)
+}
+
 /// Build a str0m Rtc configured for Cosmos Opus PT 111 direct RTP mode.
 fn build_rtc(now: Instant) -> Rtc {
     Rtc::builder()
@@ -250,7 +279,8 @@ pub async fn run_cosmos_call(
             .map_err(|e| failed(format!("Could not connect to Cosmos media server: {e}")))?;
         let _ = tcp.set_nodelay(true);
         let local_addr = tcp.local_addr().map_err(|e| failed(e))?;
-        let (mut tcp_rx, mut tcp_tx) = tcp.into_split();
+        let (tcp_rx, mut tcp_tx) = tcp.into_split();
+        let (mut frame_rx, reader_task) = spawn_rfc4571_reader(tcp_rx);
 
         let remote_ufrag = reply.server_ufrag.unwrap_or(server.server_ufrag);
         {
@@ -281,86 +311,94 @@ pub async fn run_cosmos_call(
         let mut last_speaking = false;
         let connect_deadline = Instant::now() + Duration::from_secs(20);
 
-        loop {
-            let timeout = loop {
-                match rtc.poll_output().map_err(|e| failed(format!("WebRTC error: {e}")))? {
-                    Output::Timeout(t) => break t,
-                    Output::Transmit(t) => {
-                        write_rfc4571(&mut tcp_tx, &t.contents).await?;
-                    }
-                    Output::Event(ev) => match ev {
-                        Event::Connected => {
-                            if !connected {
-                                connected = true;
-                                on_signal(CallSignal::Active);
-                            }
+        let run_loop = async {
+            loop {
+                let timeout = loop {
+                    match rtc.poll_output().map_err(|e| failed(format!("WebRTC error: {e}")))? {
+                        Output::Timeout(t) => break t,
+                        Output::Transmit(t) => {
+                            write_rfc4571(&mut tcp_tx, &t.contents).await?;
                         }
-                        Event::IceConnectionStateChange(IceConnectionState::Disconnected) | Event::Closed => {
+                        Output::Event(ev) => match ev {
+                            Event::Connected => {
+                                if !connected {
+                                    connected = true;
+                                    on_signal(CallSignal::Active);
+                                }
+                            }
+                            Event::IceConnectionStateChange(IceConnectionState::Disconnected) | Event::Closed => {
+                                return Ok(());
+                            }
+                            Event::RtpPacket(pkt) => {
+                                if pkt.payload.len() <= 1 {
+                                    audio.flush_dtx();
+                                } else if let Ok(pcm) = decoder.decode(&pkt.payload) {
+                                    if !pcm.is_empty() {
+                                        audio.play(&pcm);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        },
+                    }
+                };
+
+                let speaking = audio.muse_speaking();
+                if speaking != last_speaking {
+                    last_speaking = speaking;
+                    on_signal(CallSignal::Speaking(speaking));
+                }
+
+                if !connected && Instant::now() >= connect_deadline {
+                    return Err(failed("The voice call did not connect in time."));
+                }
+
+                let wait = timeout.saturating_duration_since(Instant::now()).min(Duration::from_millis(10));
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => {
+                        if *stop.borrow() {
                             return Ok(());
                         }
-                        Event::RtpPacket(pkt) => {
-                            if let Ok(pcm) = decoder.decode(&pkt.payload) {
-                                if !pcm.is_empty() {
-                                    audio.play(&pcm);
+                    }
+                    msg = frame_rx.recv() => {
+                        match msg {
+                            Some(Ok(Some(bytes))) => {
+                                if let Ok(recv) = Receive::new(Protocol::Udp, remote_addr, local_addr, &bytes) {
+                                    let _ = rtc.handle_input(Input::Receive(Instant::now(), recv));
+                                }
+                            }
+                            Some(Ok(None)) | None => return Ok(()),
+                            Some(Err(e)) => return Err(e),
+                        }
+                    }
+                    Some(pcm) = mic_rx.recv() => {
+                        if connected {
+                            if let Ok(opus_bytes) = encoder.encode(&pcm) {
+                                let mut api = rtc.direct_api();
+                                if let Some(tx) = api.stream_tx(&Ssrc::from(client_ssrc)) {
+                                    tx.write_rtp(RtpWrite::new(
+                                        pt,
+                                        SeqNo::from(seq_no),
+                                        rtp_ts,
+                                        Instant::now(),
+                                        opus_bytes,
+                                    ));
+                                    seq_no += 1;
+                                    rtp_ts = rtp_ts.wrapping_add(FRAME_SAMPLES as u32);
                                 }
                             }
                         }
-                        _ => {}
-                    },
-                }
-            };
-
-            let speaking = audio.muse_speaking();
-            if speaking != last_speaking {
-                last_speaking = speaking;
-                on_signal(CallSignal::Speaking(speaking));
-            }
-
-            if !connected && Instant::now() >= connect_deadline {
-                return Err(failed("The voice call did not connect in time."));
-            }
-
-            let wait = timeout.saturating_duration_since(Instant::now()).min(Duration::from_millis(25));
-            tokio::select! {
-                biased;
-                _ = stop.changed() => {
-                    if *stop.borrow() {
-                        return Ok(());
                     }
-                }
-                frame = read_rfc4571(&mut tcp_rx) => {
-                    match frame? {
-                        Some(bytes) => {
-                            if let Ok(recv) = Receive::new(Protocol::Udp, remote_addr, local_addr, &bytes) {
-                                let _ = rtc.handle_input(Input::Receive(Instant::now(), recv));
-                            }
-                        }
-                        None => return Ok(()),
+                    _ = tokio::time::sleep(wait) => {
+                        let _ = rtc.handle_input(Input::Timeout(Instant::now()));
                     }
-                }
-                Some(pcm) = mic_rx.recv() => {
-                    if connected {
-                        if let Ok(opus_bytes) = encoder.encode(&pcm) {
-                            let mut api = rtc.direct_api();
-                            if let Some(tx) = api.stream_tx(&Ssrc::from(client_ssrc)) {
-                                tx.write_rtp(RtpWrite::new(
-                                    pt,
-                                    SeqNo::from(seq_no),
-                                    rtp_ts,
-                                    Instant::now(),
-                                    opus_bytes,
-                                ));
-                                seq_no += 1;
-                                rtp_ts = rtp_ts.wrapping_add(FRAME_SAMPLES as u32);
-                            }
-                        }
-                    }
-                }
-                _ = tokio::time::sleep(wait) => {
-                    let _ = rtc.handle_input(Input::Timeout(Instant::now()));
                 }
             }
         }
+        .await;
+        reader_task.abort();
+        run_loop
     }
     .await;
 

@@ -49,13 +49,6 @@
       </nav>
       <div class="thread" id="thread"></div>
     </header>
-    <div id="call-bar" role="status" aria-live="polite" hidden>
-      <span class="call-dot" aria-hidden="true"></span>
-      <span id="call-label">Connecting…</span>
-      <span id="call-timer"></span>
-      <button id="call-mute" type="button" aria-pressed="false">Mute</button>
-      <button id="call-end" type="button" class="end">End call</button>
-    </div>
     <div id="temp-banner" role="status" hidden>
       <span>Temporary chat: nothing is saved here, and it is deleted from Muse when you close it.</span>
       <button id="temp-close" type="button">Close and delete</button>
@@ -186,5 +179,25 @@
     <button id="ask-reply" type="button">Reply</button>
     <button id="ask-explain" type="button">Explain</button>
   </div>
+  <aside id="call-card" role="dialog" aria-label="Muse voice call" hidden>
+    <div class="call-head" id="call-drag" title="Drag to move">
+      <span class="call-dot" aria-hidden="true"></span>
+      <span id="call-who">Muse</span>
+      <span id="call-timer"></span>
+      <button id="call-mini" class="call-icon" type="button" aria-label="Toggle compact call pill" title="Compact / expand">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12" /></svg>
+      </button>
+    </div>
+    <div class="call-body">
+      <div class="call-orb" aria-hidden="true">
+        <span class="mark" id="call-mark"></span>
+      </div>
+      <p id="call-label">Connecting…</p>
+    </div>
+    <div class="call-actions">
+      <button id="call-mute" type="button" aria-pressed="false">Mute</button>
+      <button id="call-end" type="button" class="end">End call</button>
+    </div>
+  </aside>
 </body>
 </html>
