@@ -73,9 +73,21 @@ function AccountCard({
             </button>
           </>
         ) : (
-          <button className="button quiet small" disabled={only} onClick={() => setSure(true)}>
-            Remove
-          </button>
+          <div className="account-actions">
+            {status && (
+              <button className={`button small${signedIn ? " quiet" : " primary"}`} onClick={() => void run("", "sign_in_web", {})}>
+                {signedIn ? "Switch login" : "Sign in with muse.ai"}
+              </button>
+            )}
+            {signedIn && (
+              <button className="button quiet small" onClick={() => void run("Signing out…", "light_sign_out", {})}>
+                Sign out
+              </button>
+            )}
+            <button className="button quiet small" disabled={only} onClick={() => setSure(true)}>
+              Remove
+            </button>
+          </div>
         )}
       </div>
 
@@ -85,20 +97,9 @@ function AccountCard({
         </p>
       )}
 
-      {status && (
+      {(busy || chosen) && (
         <div className="account-body">
-          <button
-            className={`button small${signedIn ? "" : " primary"}`}
-            onClick={() => void run("", "sign_in_web", {})}
-          >
-            {signedIn ? "Sign in as someone else" : "Sign in with muse.ai"}
-          </button>
-          {signedIn && (
-            <button className="button quiet small" onClick={() => void run("Signing out…", "light_sign_out", {})}>
-              Sign out
-            </button>
-          )}
-          <span className="label">{busy}</span>
+          <span className="label">{busy || "A login already on this computer"}</span>
           {!busy && chosen && (
             <>
               <select className="field" aria-label={`A login already on this computer, for ${account.label}`} value={chosen.id} onChange={(e) => setSource(e.target.value)}>
@@ -147,17 +148,13 @@ export function Accounts({
   useTauriEvent("login://changed", () => void refresh());
 
   return (
-    <section id="accounts" className="group">
+    <section className="group">
       <h2>
         Accounts
         <button className="button small" onClick={onAdd}>
           Add account
         </button>
       </h2>
-      <p className="group-note">
-        Chats connect straight to your Muse, without loading muse.ai. That relies on Muse's private protocol, which can
-        change without notice.
-      </p>
       {accounts.map((a) => (
         <AccountCard
           key={a.id}

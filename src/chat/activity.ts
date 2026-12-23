@@ -1,5 +1,5 @@
-// The panel beside the chat: what Muse is doing, one task per request, with
-// every step of each.
+// The panel beside the chat: the pages Muse works in (pages.ts), and under
+// them what it did, one task per request, with every step of each.
 import { el } from "./markdown";
 import { row, span, type Step } from "./steps";
 
@@ -27,8 +27,8 @@ export function tasks(asks: Ask[], steps: Step[], working: boolean): Task[] {
   return all.filter((t) => t.steps.length || t.current).reverse();
 }
 
-/** Every step prints in full until the user folds it. */
-const shut = new Set<string>();
+/** Steps whose output the user opened. */
+const opened = new Set<string>();
 /** Tasks the user folded or unfolded; the rest follow the default. */
 const chosen = new Map<string, boolean>();
 let drawnKey = "";
@@ -60,15 +60,11 @@ function taskView(task: Task, first: boolean, doing: string): HTMLElement {
   const head = el("summary", "task-head");
   head.addEventListener("click", () => chosen.set(task.id, !node.open));
   const tools = task.steps.filter((s) => s.source !== "think").length;
-  const count = `${tools} step${tools === 1 ? "" : "s"}${failed ? ` · ${failed} failed` : ""}`;
-  head.append(el("b", "", task.title), el("span", "task-state", `${state === "running" ? "Working" : state === "failed" ? "Had errors" : "Done"} · ${count}`));
+  const count = [tools ? `${tools} step${tools === 1 ? "" : "s"}` : "", failed ? `${failed} failed` : ""].filter(Boolean).join(", ");
+  head.append(el("b", "", task.title), el("span", "task-state", [state === "running" ? "Working" : "Done", count].filter(Boolean).join(", ")));
   node.append(head);
   for (const step of task.steps) {
-    const view = row(step, new Set());
-    if (view instanceof HTMLDetailsElement) {
-      view.open = !shut.has(step.id);
-      view.addEventListener("toggle", () => (view.open ? shut.delete(step.id) : shut.add(step.id)));
-    }
+    const view = row(step, opened);
     if (step.state === "running") {
       view.querySelector(".step-time")?.replaceWith(live("running", step.at_ms, "span", "step-time"));
     }

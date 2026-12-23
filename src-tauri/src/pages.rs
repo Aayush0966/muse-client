@@ -4,12 +4,12 @@
 // A page tab is another child webview, id "page-<n>", that belongs to one
 // account and shares that account's profile directory, so it has the same
 // cookies and logins. Muse opening a website (the open tool)
-// always creates a NEW page tab directly below the tab the account's pane
-// was showing, and shows it; the tab it was opened from (usually the chat)
-// is never navigated and stays right above it.
+// always creates a NEW page tab, in the background; the tab it was opened
+// from (usually the chat) is never navigated.
 //
-// Each visible pane shows one tab of its account: the chat unless the user
-// picked a page tab (`shown`). Locking follows lib.rs: never two locks at
+// The chat is always on screen. The page the user picked (`shown`) opens
+// beside it, on the right: from the chat's Activity panel, which lists the
+// pages and what Muse does in them. Nothing opens there by itself. Locking follows lib.rs: never two locks at
 // once, and no lock held while calling Tauri.
 //
 // SLEEP: a page tab nobody has looked at or used for SLEEP_AFTER gives up
@@ -90,7 +90,8 @@ pub(crate) fn account_of(app: &AppHandle, tab: &str) -> Option<String> {
     }
 }
 
-/// The tab an account's pane shows: a page tab the user opened, or the chat.
+/// The page the user has open beside an account's chat, or the chat's own id
+/// when there is none.
 pub(crate) fn shown_tab(app: &AppHandle, account: &str) -> String {
     let picked = app
         .state::<AppState>()
@@ -558,6 +559,41 @@ pub(crate) async fn close_tab(app: AppHandle, tab_id: String) -> Result<(), Stri
 #[tauri::command]
 pub(crate) async fn show_tab(app: AppHandle, tab_id: String) -> Result<(), String> {
     show(&app, &super::sanitize_id(&tab_id))
+}
+
+/// The chat page's own pages, for its Activity panel.
+#[tauri::command]
+pub(crate) async fn chat_pages(app: AppHandle, webview: tauri::Webview) -> Result<Vec<super::tabs::TabStatus>, String> {
+    let account = super::gateway::service::own(&webview)?;
+    let mut tabs = super::tabs::get_tabs_status(app).await?;
+    tabs.retain(|t| t.is_page_of(&account));
+    Ok(tabs)
+}
+
+pub(crate) fn own_page(app: &AppHandle, webview: &tauri::Webview, tab: &str) -> Result<String, String> {
+    let account = super::gateway::service::own(webview)?;
+    let tab = super::sanitize_id(tab);
+    if is_page_id(&tab) && account_of(app, &tab).as_deref() == Some(account.as_str()) {
+        Ok(tab)
+    } else {
+        Err("that page is closed".into())
+    }
+}
+
+/// Open one of this chat's pages beside it, or none.
+#[tauri::command]
+pub(crate) async fn chat_page_show(app: AppHandle, webview: tauri::Webview, tab_id: Option<String>) -> Result<(), String> {
+    let tab = match tab_id {
+        Some(tab) => own_page(&app, &webview, &tab)?,
+        None => super::gateway::service::own(&webview)?,
+    };
+    show(&app, &tab)
+}
+
+#[tauri::command]
+pub(crate) async fn chat_page_close(app: AppHandle, webview: tauri::Webview, tab_id: String) -> Result<(), String> {
+    let tab = own_page(&app, &webview, &tab_id)?;
+    close(&app, &tab)
 }
 
 #[cfg(test)]

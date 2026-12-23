@@ -28,16 +28,14 @@ header .thread.busy { background: none; }
 .who span { display: block; color: var(--soft); font-size: 13.5px; line-height: 1.3; white-space: nowrap; }
 /* The one status line: what Muse is doing, in the header, nothing when ready. */
 #state { display: flex; align-items: center; gap: 7px; flex: 0 1 auto; min-width: 0; max-width: 34%; height: 38px; padding: 0 15px; border-radius: var(--r); background: var(--glass); box-shadow: var(--glass-edge); color: var(--soft); font-size: 14px; font-weight: 500; }
-/* Beside the Activity panel there is no room: the panel says it already. */
-@media (max-width: 1020px) { body.activity-open #state { display: none; } }
+/* While Muse works, its turn in the chat says so (trail.ts); here only what
+   the turn cannot say: it waits for you, or the connection is gone. */
+#state.work { display: none; }
 #state-text { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .state-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
-#state.work { color: var(--text); }
-#state.work .state-dot { background: var(--hue); animation: pulse 1.4s ease-in-out infinite; }
 #state.wait { color: var(--wait); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--wait) 40%, transparent); }
 #state.wait .state-dot { background: var(--wait); }
 @keyframes pulse { 50% { opacity: 0.3; transform: scale(0.75); } }
-@media (prefers-reduced-motion: reduce) { #state.work .state-dot { animation: none; } }
 #problem.info { color: var(--soft); }
 
 main { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; padding: 6px 22px 20px; }
@@ -54,7 +52,8 @@ main > *, #approvals, footer { width: 100%; max-width: 780px; margin-left: auto;
 .day::before, .day::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 
 article { display: flex; flex-direction: column; align-items: flex-start; gap: 9px; margin-top: 24px; min-width: 0; }
-article.follow { margin-top: 10px; }
+article.follow { margin-top: 12px; }
+.msg-head + article { margin-top: 9px; }
 article.user { align-items: flex-end; }
 article.user > .body {
   max-width: min(82%, 60ch); padding: 12px 18px; white-space: pre-wrap; overflow-wrap: anywhere;
@@ -64,8 +63,8 @@ article.user > .body {
 }
 /* Muse's replies sit on the page like Claude's: no box, just good type. */
 article.assistant > .body { width: 100%; max-width: 70ch; padding: 0; overflow-wrap: anywhere; font-size: 16.5px; line-height: 1.62; user-select: text; }
-article.follow .msg-head { display: none; }
-.msg-head { display: flex; align-items: center; gap: 9px; margin-bottom: 2px; color: var(--hue); font: 600 14.5px/1.3 var(--sans); }
+/* A turn: the name once, then everything in it close together. */
+.msg-head { display: flex; align-items: center; gap: 9px; margin: 14px 0 0; color: var(--hue); font: 600 14.5px/1.3 var(--sans); }
 .msg-head .mark { --size: 30px; }
 article.draft > .body, article.sending { opacity: 0.6; }
 .quoted { margin: 0; max-width: 80%; padding: 5px 11px; border-radius: var(--r); background: var(--panel); color: var(--faint); font-size: 12.5px; }
@@ -254,27 +253,36 @@ textarea::placeholder { color: var(--soft); }
 .used span { padding: 1px 9px; border-radius: var(--r); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 45%, transparent); color: var(--soft); font-size: 11.5px; }
 img.going { max-width: 200px; max-height: 160px; border-radius: var(--r-l); }
 
-/* Tools Muse ran, between its messages. */
-.steps { display: flex; flex-direction: column; gap: 2px; margin-top: 14px; min-width: 0; font-size: 14px; color: var(--soft); }
-.steps-head { align-self: flex-start; padding: 3px 10px 3px 6px; border-radius: var(--r); color: var(--soft); font-size: 14px; font-weight: 500; cursor: pointer; list-style: none; transition: background var(--move), color var(--move); }
-.steps-head:hover { background: var(--panel); }
-details.steps[open] { padding: 6px 4px 8px; border-radius: var(--r-l); background: var(--glass); box-shadow: var(--glass-edge); }
-.steps-head::-webkit-details-marker { display: none; }
-.steps-head::before { content: "›"; display: inline-block; margin-right: 6px; transition: transform var(--move); }
-details.steps[open] > .steps-head::before { transform: rotate(90deg); }
-.steps-head:hover { color: var(--text); }
-.step-clock { flex: none; color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
-.step-name { flex: none; font: 11px var(--mono); color: var(--faint); background: var(--panel); padding: 1px 6px; border-radius: var(--r-s); }
+/* What Muse did on the way, in one line that opens (trail.ts). */
+.trail { margin-top: 10px; min-width: 0; color: var(--soft); font-size: 14px; }
+.trail-head { display: inline-flex; align-items: center; gap: 9px; max-width: 100%; min-height: 32px; padding: 0 14px 0 11px; border-radius: 16px; background: var(--glass); box-shadow: var(--glass-edge); cursor: pointer; list-style: none; transition: background var(--move), color var(--move); }
+.trail-head::-webkit-details-marker { display: none; }
+.trail-head:hover { background: var(--soft-fill); color: var(--text); }
+.trail-head b { font-weight: 600; color: var(--text); }
+.trail-count { color: var(--soft); font-size: 13px; font-variant-numeric: tabular-nums; }
+.trail-count:empty { display: none; }
+.trail-mark { flex: none; display: grid; place-items: center; width: 14px; height: 14px; }
+.trail-mark::before { content: ""; width: 6px; height: 6px; margin-right: 2px; border: solid var(--hue); border-width: 0 1.8px 1.8px 0; transform: rotate(-45deg); transition: transform var(--move); }
+.trail[open] > .trail-head .trail-mark::before { transform: translateY(-2px) rotate(45deg); }
+.trail.running .trail-mark::before { width: 9px; height: 9px; margin: 0; border: 2px solid var(--hue); border-right-color: transparent; border-radius: 50%; transform: none; animation: spin 0.8s linear infinite; }
+.trail-list { margin: 8px 0 4px; max-height: min(52vh, 440px); overflow-y: auto; overscroll-behavior: contain; padding: 10px; border-radius: var(--r-l); background: var(--glass); box-shadow: var(--glass-edge); }
+.trail-note { padding: 6px 8px 3px; color: var(--text); font-size: 14px; overflow-wrap: anywhere; user-select: text; }
+.trail-note:not(:first-child) { margin-top: 4px; }
+/* While it works: the last few things, the newest brightest. */
+.trail-live { display: flex; flex-direction: column; gap: 3px; margin: 9px 0 0 17px; padding-left: 16px; border-left: 2px solid color-mix(in srgb, var(--hue) 45%, transparent); color: var(--text); font-size: 14.5px; }
+.trail-live p { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; opacity: 0.55; }
+.trail-live p:last-child { opacity: 1; }
+.trail-live p:nth-last-child(2) { opacity: 0.75; }
+.trail-live:empty, .trail[open] + .trail-live { display: none; }
 .step.from-think .step-head b { font-weight: 500; font-style: italic; color: var(--soft); }
 .step.from-think .step-mark::before { content: "●"; color: var(--hue); font-size: 7px; }
-.step, .steps-earlier { min-width: 0; }
+.step { min-width: 0; }
 .step-head { display: flex; align-items: center; gap: 9px; min-width: 0; padding: 3px 8px; border-radius: var(--r-s); list-style: none; }
 summary.step-head:hover { background: var(--panel); }
 summary.step-head::-webkit-details-marker { display: none; }
 .step-head b { flex: none; font-weight: 550; color: var(--text); }
-.step-detail { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--faint); }
-.step-where, .step-time { flex: none; color: var(--faint); font-size: 11px; }
-.step-where { padding: 0 7px; border-radius: var(--r-s); box-shadow: inset 0 0 0 1px var(--line); }
+.step-detail { flex: 1 1 0; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--faint); }
+.step-time { flex: none; color: var(--faint); font-size: 11px; }
 .step-mark { flex: none; display: grid; place-items: center; width: 12px; height: 12px; font-size: 11px; line-height: 1; }
 .step.done .step-mark::before { content: "✓"; color: var(--good); }
 .step.failed .step-mark::before { content: "✕"; color: var(--bad); }
@@ -282,7 +290,7 @@ summary.step-head::-webkit-details-marker { display: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .step-full, .step pre, .result pre { margin: 2px 0 6px 29px; max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .step pre, .result pre { padding: 8px 10px; border-radius: var(--r); background: var(--panel); font: 11.5px/1.55 var(--mono); }
-.steps-earlier > summary, .result summary { padding: 3px 8px; color: var(--faint); font-size: 12px; }
+.result summary { padding: 3px 8px; color: var(--faint); font-size: 12px; }
 .result { align-self: stretch; margin-top: 14px; }
 .result pre { margin-left: 8px; }
 .approval pre { margin: 0; max-height: 8em; overflow: auto; padding: 8px 10px; border-radius: var(--r); background: var(--canvas); font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
@@ -395,7 +403,6 @@ body.viewer-dragging iframe { pointer-events: none; }
 @media (max-width: 560px) {
   .who span { visibility: hidden; }
   #state { max-width: 42%; }
-  .step-where { display: none; }
 }
 @media (max-width: 460px) {
   header, main, .dock { padding-left: 14px; padding-right: 14px; }
@@ -420,34 +427,71 @@ body.viewer-dragging iframe { pointer-events: none; }
 #ask-sel button { padding: 4px 10px; border-radius: var(--r-s); font-size: 12.5px; color: var(--text); }
 #ask-sel button:hover { background: var(--high); }
 
-/* Activity: a panel beside the chat. Narrow panes lay it over the chat. */
-body { box-sizing: border-box; --activity-width: 320px; }
-body.activity-open { padding-right: var(--activity-width); }
-#activity { position: fixed; top: 0; right: 0; bottom: 0; width: var(--activity-width); max-width: 90vw; z-index: 6; display: none; flex-direction: column; background: var(--glass); border-left: 1px solid var(--line); font-size: 14px; color: var(--soft); }
+/* Activity: a card floating beside the chat. A narrow chat lays it on top. */
+body { box-sizing: border-box; --activity-width: 332px; --activity-gap: 14px; }
+body.activity-open { padding-right: calc(var(--activity-width) + var(--activity-gap)); }
+#activity { position: fixed; top: 10px; right: var(--activity-gap); bottom: 22px; width: var(--activity-width); max-width: calc(100vw - 28px); z-index: 6; display: none; flex-direction: column; overflow: hidden; border-radius: var(--r-xl); background: var(--glass); box-shadow: var(--glass-edge), var(--lift); font-size: 14px; color: var(--soft); }
 body.activity-open #activity { display: flex; }
-#activity h2 { display: flex; align-items: center; flex: none; height: var(--bar); padding: 0 18px; font: var(--title-weight) 21px/1.3 var(--title); color: var(--text); }
-#activity-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 10px 14px; }
-.task { margin-bottom: 8px; border-radius: var(--r); box-shadow: inset 0 0 0 1px var(--line); padding: 2px 4px 4px; }
-.task.running { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 55%, var(--line)); }
-.task-head { display: flex; flex-direction: column; padding: 6px 8px; cursor: pointer; list-style: none; }
+#activity h2 { flex: none; padding: 18px 20px 12px; font: var(--title-weight) 21px/1.3 var(--title); color: var(--text); }
+#activity-toggle { position: relative; }
+#activity-badge { position: absolute; top: 7px; right: 6px; box-shadow: 0 0 0 2px var(--raised); }
+#activity-badge.wait { background: var(--wait); }
+body.activity-open #activity-badge { display: none; }
+
+/* The pages Muse has open (pages.ts). */
+#pages { flex: none; display: flex; flex-direction: column; gap: 4px; max-height: 58%; overflow-y: auto; padding: 0 12px 12px; }
+#pages[hidden] { display: none; }
+.page-card { position: relative; flex: none; border-radius: var(--r-l); transition: background var(--move), box-shadow var(--move); }
+.page-card:hover { background: var(--soft-fill); }
+.page-card.shown { background: var(--soft-fill); }
+.page-card.featured { margin-bottom: 4px; background: var(--well, var(--soft-fill)); box-shadow: inset 0 0 0 1px var(--edge); overflow: hidden; }
+.page-card.featured:hover { box-shadow: inset 0 0 0 1.5px var(--hue); }
+.page-main { display: flex; flex-direction: column; width: 100%; border-radius: inherit; text-align: left; }
+.page-line { display: flex; align-items: center; gap: 11px; min-width: 0; padding: 8px 32px 8px 9px; }
+.featured .page-line { padding: 10px 34px 11px 12px; }
+.page-icon { flex: none; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 9px; background: var(--soft-fill); color: var(--text); font-size: 13px; font-weight: 700; text-transform: uppercase; }
+.page-icon img { width: 17px; height: 17px; border-radius: 4px; }
+.page-words { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.35; }
+.page-words :is(b, small) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.page-words b { color: var(--text); font-size: 14px; font-weight: 600; }
+.page-words small { color: var(--soft); font-size: 12.5px; }
+.page-words small.live { color: var(--hue); }
+.page-words small.wait { color: var(--wait); font-weight: 600; }
+.page-card.asleep .page-line { opacity: 0.7; }
+.page-ask { padding: 0 14px 13px; color: var(--text); font-size: 13.5px; line-height: 1.45; overflow-wrap: anywhere; }
+/* A live look at the page Muse works in: its silk shows until there is one. */
+.page-look { position: relative; display: block; aspect-ratio: 16 / 9; overflow: hidden; background: var(--silk) 50% 50% / cover, var(--high); }
+.page-look img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top; }
+.page-look img[hidden] { display: none; }
+.page-look::after { content: "Open"; position: absolute; right: 10px; bottom: 10px; padding: 5px 14px; border-radius: var(--r); background: var(--prime); box-shadow: var(--prime-edge); color: var(--ink-on-hue); font-size: 13px; font-weight: 600; }
+.featured.shown .page-look::after { content: "Hide"; }
+.page-close { position: absolute; right: 7px; bottom: 10px; display: grid; place-items: center; width: 26px; height: 26px; border-radius: var(--r-s); color: var(--soft); font-size: 11px; text-align: center; opacity: 0; transition: opacity var(--move); }
+.page-card:hover .page-close, .page-close:focus-visible { opacity: 1; }
+.page-close:hover { background: var(--high); color: var(--text); }
+.featured:has(.page-ask) .page-close { display: none; }
+.page-more { align-self: flex-start; margin-left: 6px; padding: 4px 10px; border-radius: var(--r-s); color: var(--soft); font-size: 13px; }
+.page-more:hover { background: var(--soft-fill); color: var(--text); }
+
+#activity-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 12px 14px; }
+.task { margin-bottom: 4px; padding: 2px 4px; border-radius: var(--r-l); }
+.task[open] { padding-bottom: 6px; background: var(--soft-fill); }
+.task-head { display: flex; flex-direction: column; padding: 8px 10px; border-radius: var(--r-l); cursor: pointer; list-style: none; }
+.task:not([open]) > .task-head:hover { background: var(--soft-fill); }
 .task-head::-webkit-details-marker { display: none; }
-.task-head b { color: var(--text); font-weight: 550; overflow-wrap: anywhere; }
-.task-state { color: var(--faint); font-size: 11px; }
+.task-head b { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
+.task:not([open]) .task-head b { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.task-state { color: var(--soft); font-size: 12.5px; }
 .task.failed .task-state { color: var(--bad); }
 .task.running .task-state { color: var(--hue); }
-#activity .step-head { flex-wrap: wrap; gap: 2px 7px; padding: 4px; }
-#activity .step-head b { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-#activity .step-detail { flex: 1 0 100%; order: 1; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; max-height: 12em; overflow: auto; }
-/* Too narrow for these beside the title: they are in its tooltip. */
-#activity :is(.step-name, .step-clock, .step-where) { display: none; }
-#activity .step-full { display: none; }
-#activity .step pre { margin-left: 4px; }
+#activity .step-head { gap: 8px; padding: 4px 10px; }
+#activity .step-head b { flex: 0 1 auto; max-width: 62%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#activity :is(.step-full, .step pre) { margin-left: 30px; }
 .task-now, .task-quiet, .task-none { padding: 4px 8px; }
 .task-quiet, .task-none { color: var(--faint); }
 .slow { color: var(--wait); }
 @media (max-width: 819px) {
   body.activity-open { padding-right: 0; }
-  #activity { background: var(--canvas); box-shadow: -16px 0 40px rgb(0 0 0 / 0.22); top: var(--bar); }
+  #activity { top: calc(var(--bar) + 4px); background: var(--raised); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); }
 }
 
 /* Compact layout (Settings > Appearance). */
@@ -458,11 +502,12 @@ body.activity-open #activity { display: flex; }
 [data-density="compact"] main { padding: 2px 18px 12px; }
 [data-density="compact"] .dock { padding: 0 18px 10px; }
 [data-density="compact"] article { margin-top: 14px; gap: 5px; }
-[data-density="compact"] article.follow { margin-top: 5px; }
+[data-density="compact"] article.follow { margin-top: 7px; }
 [data-density="compact"] article.user > .body { padding: 6px 13px; }
 [data-density="compact"] article.assistant > .body { font-size: 15px; line-height: 1.55; }
 [data-density="compact"] .body > * + * { margin-top: 8px; }
-[data-density="compact"] .steps { margin-top: 8px; }
+[data-density="compact"] .trail { margin-top: 7px; }
+[data-density="compact"] .msg-head { margin-top: 6px; }
 [data-density="compact"] .day { margin: 14px 0 4px; }
 [data-density="compact"] .approval { gap: 4px; padding: 9px 13px; }
 [data-density="compact"] .code pre { padding: 9px 12px; line-height: 1.45; }
@@ -470,7 +515,7 @@ body.activity-open #activity { display: flex; }
 [data-density="compact"] #composer { padding: 6px 8px; gap: 2px; }
 
 /* Search covers the chat, not the panel beside it. */
-@media (min-width: 820px) { body.activity-open #search { right: var(--activity-width); } }
+@media (min-width: 820px) { body.activity-open #search { right: calc(var(--activity-width) + var(--activity-gap)); } }
 @media (min-width: 1000px) { body.viewer-open #search { right: var(--viewer-width, min(900px, 52vw)); } }
 
 /* HTML widgets and code output (sandbox.ts, run.ts). */

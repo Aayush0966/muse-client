@@ -32,6 +32,7 @@
         </button>
         <button id="activity-toggle" class="icon" type="button" aria-label="Activity" title="Show or hide what Muse is doing" aria-controls="activity" aria-expanded="false">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3 7 4-14 3 7h4" /></svg>
+          <span id="activity-badge" class="tab-dot working" hidden></span>
         </button>
         <button id="chat-search" class="icon" type="button" aria-label="Search messages" title="Search (Ctrl+F)">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5a6 6 0 1 0 0 12 6 6 0 0 0 0-12zM20 20l-4.5-4.5" /></svg>
@@ -92,7 +93,7 @@
             <button id="use" class="icon" type="button" aria-label="Use a skill" title="Use a skill (type / or @)" aria-expanded="false">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.200 6.300L20.500 12l-6.300 2.700L12 21l-2.200-6.300L3.500 12l6.300-2.700z" /></svg>
             </button>
-            <button id="work-mode" class="picker-button" type="button" aria-pressed="true" title="Work mode: app browser, your other Muse, skills and interactive replies. Chat mode: discussion and research in Muse's own browser, caveman style.">
+            <button id="work-mode" class="picker-button" type="button" aria-pressed="true" title="Work mode: app browser, your other Muse, skills and interactive replies. Chat mode: discussion and research in Muse's own browser.">
               <span id="work-dot" class="mode-dot" aria-hidden="true"></span>
               <span id="work-label">Work</span>
             </button>
@@ -113,7 +114,7 @@
                 </button>
                 <button type="button" role="menuitemradio" data-mode="all" aria-checked="false">
                   <b>Approve all in chat</b>
-                  <small>Everything in this chat runs without asking.</small>
+                  <small>Nothing asks, except deleting, publishing, secret files and changing the system.</small>
                 </button>
               </div>
             </div>
@@ -135,6 +136,7 @@
     </div>
     <aside id="activity" aria-label="Activity">
       <h2>Activity</h2>
+      <div id="pages" hidden></div>
       <div id="activity-list"></div>
     </aside>
     <div id="dropzone" aria-hidden="true"><p>Drop to attach</p></div>

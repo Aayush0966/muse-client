@@ -76,6 +76,13 @@ const TOP_BAR: f64 = 64.0;
 // own header, so it starts right under the bar.
 // Must match TOOLBAR_HEIGHT_PX in src/storage.ts.
 const TOOLBAR_HEIGHT: f64 = 48.0;
+// A page opens beside the chat, with this gap to drag between them. In a
+// window narrower than BESIDE there is no room, so it covers the chat.
+// Both must match src/storage.ts.
+const GUTTER: f64 = 10.0;
+const BESIDE: f64 = 900.0;
+/// The chat's part of the window while a page is open beside it.
+const SPLIT: f64 = 0.44;
 const MUSE_URL: &str = "https://muse.ai";
 
 #[derive(Deserialize, Clone)]
@@ -107,8 +114,10 @@ struct AppState {
     visible_ids: Mutex<Vec<String>>,
     /// Page tabs (pages.rs), in the order they were opened.
     pages: Mutex<Vec<pages::Page>>,
-    /// Account id -> the page tab its pane shows. Absent = the chat.
+    /// Account id -> the page tab open beside its chat. Absent = none.
     shown: Mutex<HashMap<String, String>>,
+    /// The chat's part of the window beside a page; None until dragged.
+    split: Mutex<Option<f64>>,
     next_page: AtomicU64,
     /// The interface is showing a screen or dialog of its own, so every
     /// pane is hidden (they are drawn above the interface).
@@ -264,35 +273,74 @@ fn install_shortcuts(window: &Window) {
     });
 }
 
+/// Whether a window this wide has room for a page beside the chat.
+fn beside(width: f64, zoom: f64) -> bool {
+    width / zoom >= BESIDE
+}
+
+/// The page tab open beside this account's chat, if one is.
+fn open_page(app: &tauri::AppHandle, account: &str) -> Option<String> {
+    Some(pages::shown_tab(app, account)).filter(|tab| tab != account)
+}
+
+/// Whether `tab` can be seen when its account is on screen: the page that is
+/// open, and the chat unless a page covers it for lack of room.
+pub(crate) fn in_view(app: &tauri::AppHandle, account: &str, tab: &str) -> bool {
+    match open_page(app, account) {
+        None => tab == account,
+        Some(page) if page == tab => true,
+        Some(_) => {
+            tab == account
+                && app
+                    .get_window("main")
+                    .and_then(|w| room(&w).ok())
+                    .is_some_and(|room| beside(room.0, agents::settings(app).zoom()))
+        }
+    }
+}
+
 /// Where a tab goes, in logical pixels: under the bar, and under the toolbar
 /// too if it is a page tab.
 fn content_bounds(window: &Window, tab: &str) -> Result<Rect, String> {
-    let size = window.inner_size().map_err(|e| e.to_string())?;
-    let scale = window.scale_factor().map_err(|e| e.to_string())?;
-    let logical = size.to_logical::<f64>(scale);
-    let (room_width, room_height) = (logical.width, logical.height);
-    #[cfg(target_os = "linux")]
-    let (room_width, room_height) = window
-        .state::<AppState>()
-        .content_size
-        .lock()
-        .ok()
-        .and_then(|size| *size)
-        .unwrap_or((room_width, room_height));
-    let settings = agents::settings(window.app_handle());
-    let (left, top, width, height) =
-        pane((room_width, room_height), settings.zoom(), pages::is_page_id(tab));
+    let app = window.app_handle();
+    let page = pages::is_page_id(tab);
+    let split = (page || open_page(app, tab).is_some())
+        .then(|| app.state::<AppState>().split.lock().ok().and_then(|s| *s).unwrap_or(SPLIT));
+    let (left, top, width, height) = pane(room(window)?, agents::settings(app).zoom(), page, split);
     Ok(Rect {
         position: Position::Logical(LogicalPosition::new(left, top)),
         size: Size::Logical(LogicalSize::new(width, height)),
     })
 }
 
+/// The window's inside, in logical pixels.
+fn room(window: &Window) -> Result<(f64, f64), String> {
+    #[cfg(target_os = "linux")]
+    if let Some(size) = window.state::<AppState>().content_size.lock().ok().and_then(|size| *size) {
+        return Ok(size);
+    }
+    let size = window.inner_size().map_err(|e| e.to_string())?;
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let logical = size.to_logical::<f64>(scale);
+    Ok((logical.width, logical.height))
+}
+
 /// Left, top, width and height of a tab. The bar and toolbar are drawn by the
-/// zoomed interface, so they grow with it.
-fn pane(room: (f64, f64), zoom: f64, page: bool) -> (f64, f64, f64, f64) {
+/// zoomed interface, so they grow with it. `split`: the chat's part of the
+/// window while a page is open beside it.
+fn pane(room: (f64, f64), zoom: f64, page: bool, split: Option<f64>) -> (f64, f64, f64, f64) {
     let top = (TOP_BAR + if page { TOOLBAR_HEIGHT } else { 0.0 }) * zoom;
-    (0.0, top, room.0.max(1.0), (room.1 - top).max(1.0))
+    let height = (room.1 - top).max(1.0);
+    let Some(split) = split.filter(|_| beside(room.0, zoom)) else {
+        return (0.0, top, room.0.max(1.0), height);
+    };
+    let chat = (room.0 * split).round();
+    if page {
+        let left = chat + GUTTER * zoom;
+        (left, top, (room.0 - left).max(1.0), height)
+    } else {
+        (0.0, top, chat.max(1.0), height)
+    }
 }
 
 /// Text size: zoom the interface and every chat, but not websites.
@@ -306,8 +354,8 @@ fn apply_zoom(app: &tauri::AppHandle) {
     }
 }
 
-/// Lay out the pane. It shows the visible account's shown tab (the chat or a page tab, pages.rs); every other
-/// tab is hidden.
+/// Lay out the panes: the visible account's chat, and beside it the page that
+/// is open (pages.rs). Every other tab is hidden.
 fn layout_visible(app: &tauri::AppHandle) -> Result<(), String> {
     let visible = app
         .state::<AppState>()
@@ -330,12 +378,16 @@ fn layout_visible(app: &tauri::AppHandle) -> Result<(), String> {
     let covered = app.state::<AppState>().covered.load(Ordering::Relaxed);
     let mut on_screen = Vec::new();
     for account in visible.iter().take(1) {
-        let tab = pages::shown_tab(app, account);
-        if let Some(wv) = app.get_webview(&webview_label(&tab)) {
-            wv.set_bounds(content_bounds(&window, &tab)?).map_err(|e| e.to_string())?;
-            let _ = if covered { wv.hide() } else { wv.show() };
+        for tab in [Some(account.clone()), open_page(app, account)].into_iter().flatten() {
+            if !in_view(app, account, &tab) {
+                continue;
+            }
+            if let Some(wv) = app.get_webview(&webview_label(&tab)) {
+                wv.set_bounds(content_bounds(&window, &tab)?).map_err(|e| e.to_string())?;
+                let _ = if covered { wv.hide() } else { wv.show() };
+            }
+            on_screen.push(tab);
         }
-        on_screen.push(tab);
     }
     pages::touch(app, &on_screen);
     gateway::service::mic_only_for(app, if covered { &[] } else { &on_screen });
@@ -646,6 +698,16 @@ async fn set_covered(app: tauri::AppHandle, covered: bool) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// The user dragged the edge between the chat and the page beside it.
+#[tauri::command]
+async fn set_split(app: tauri::AppHandle, chat: f64) -> Result<(), String> {
+    if !chat.is_finite() {
+        return Err("not a size".into());
+    }
+    *app.state::<AppState>().split.lock().map_err(|e| e.to_string())? = Some(chat.clamp(0.28, 0.72));
+    layout_visible(&app)
 }
 
 /// Store an account's enabled skill names inside that account's webview
@@ -1024,6 +1086,11 @@ pub fn run() {
             browser_back,
             browser_forward,
             set_covered,
+            set_split,
+            pages::chat_pages,
+            pages::chat_page_show,
+            pages::chat_page_close,
+            browser::chat_page_look,
             approvals::get_approvals,
             approvals::answer_approval,
             notify::test_notification,
@@ -1121,11 +1188,19 @@ mod tests {
     #[test]
     fn panes_leave_room_for_the_zoomed_interface() {
         // A chat starts under the bar; a page tab under its toolbar as well.
-        assert_eq!(pane((1200.0, 800.0), 1.0, false), (0.0, 64.0, 1200.0, 736.0));
-        assert_eq!(pane((1200.0, 800.0), 1.0, true), (0.0, 112.0, 1200.0, 688.0));
-        assert_eq!(pane((1200.0, 800.0), 1.25, true), (0.0, 140.0, 1200.0, 660.0));
+        assert_eq!(pane((1200.0, 800.0), 1.0, false, None), (0.0, 64.0, 1200.0, 736.0));
+        assert_eq!(pane((1200.0, 800.0), 1.25, false, None), (0.0, 80.0, 1200.0, 720.0));
         // Never a negative size, even before the window has one.
-        assert_eq!(pane((0.0, 0.0), 1.0, true), (0.0, 112.0, 1.0, 1.0));
+        assert_eq!(pane((0.0, 0.0), 1.0, true, Some(0.5)), (0.0, 112.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn a_page_opens_beside_the_chat_where_there_is_room() {
+        assert_eq!(pane((1200.0, 800.0), 1.0, false, Some(0.4)), (0.0, 64.0, 480.0, 736.0));
+        assert_eq!(pane((1200.0, 800.0), 1.0, true, Some(0.4)), (490.0, 112.0, 710.0, 688.0));
+        // Large text needs more: there the page covers the chat.
+        assert_eq!(pane((1100.0, 800.0), 1.25, true, Some(0.4)), (0.0, 140.0, 1100.0, 660.0));
+        assert_eq!(pane((800.0, 600.0), 1.0, true, Some(0.4)), (0.0, 112.0, 800.0, 488.0));
     }
 
     /// Every registered command must be declared in build.rs COMMANDS

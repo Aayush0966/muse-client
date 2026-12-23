@@ -55,6 +55,8 @@ function MuseCard({ account, accounts, tabs, approvals, now, first, onShow }: {
   const hue = hueFor(accounts, account.id);
   const { chat, pages, acting, waiting, status } = museOf(account.id, tabs, approvals.length > 0);
   const name = chat?.muse_name || account.label;
+  // An empty new page is nothing to go back to.
+  const visited = pages.filter((t) => shortUrl(t.url));
   const open = () => onShow(account.id, account.id);
   const signedOut = chat && !chat.signed_in;
   const request = approvals[0];
@@ -104,15 +106,15 @@ function MuseCard({ account, accounts, tabs, approvals, now, first, onShow }: {
       <span className="now-gem" aria-hidden="true" />
       <p className="now-line">{line}</p>
       <h2>{title}</h2>
-      {!request && pages.length > 0 && (
+      {!request && visited.length > 0 && (
         <div className="now-tabs">
-          {pages.slice(0, 3).map((t) => (
+          {visited.slice(0, 3).map((t) => (
             <button key={t.tab_id} onClick={() => onShow(t.tab_id, t.account_id)} title={t.title || shortUrl(t.url) || "New tab"}>
               <Favicon url={t.url} />
               <span>{t.title || shortUrl(t.url) || "New tab"}</span>
             </button>
           ))}
-          {pages.length > 3 && <span>{pages.length - 3} more</span>}
+          {visited.length > 3 && <span>{visited.length - 3} more</span>}
         </div>
       )}
       {rest}

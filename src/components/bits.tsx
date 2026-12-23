@@ -21,7 +21,7 @@ export function Favicon({ url }: { url: string }) {
   return icon && broken !== icon ? (
     <img className="favicon" src={icon} alt="" onError={() => setBroken(icon)} />
   ) : (
-    <span className="favicon blank" aria-hidden="true">{shortUrl(url).charAt(0)}</span>
+    <span className="favicon blank" aria-hidden="true">{shortUrl(url).charAt(0) || "+"}</span>
   );
 }
 
@@ -93,24 +93,10 @@ export function Segmented<T extends string>({
   );
 }
 
-function Sections({ sections }: { sections: { id: string; name: string }[] }) {
+/** The names of a page's sections; the picked one is on screen. */
+function Sections({ sections, at, onPick }: { sections: { id: string; name: string }[]; at: string; onPick: (id: string) => void }) {
   const nav = useRef<HTMLElement>(null);
-  const [at, setAt] = useState(sections[0].id);
-  useEffect(() => {
-    const page = nav.current?.closest(".page");
-    if (!page) return;
-    // The last section whose top has passed the upper third; at the very
-    // bottom, the last one, which may be too short to get there.
-    const follow = () => {
-      const { top, height } = page.getBoundingClientRect();
-      const end = page.scrollTop > 0 && page.scrollTop + page.clientHeight >= page.scrollHeight - 2;
-      const passed = sections.filter((s) => (document.getElementById(s.id)?.getBoundingClientRect().top ?? Infinity) <= top + height / 3);
-      setAt((end ? sections[sections.length - 1] : (passed[passed.length - 1] ?? sections[0])).id);
-    };
-    page.addEventListener("scroll", follow, { passive: true });
-    return () => page.removeEventListener("scroll", follow);
-  }, [sections]);
-  // Across the top, the strip scrolls too: keep the current name in sight.
+  // Across the top, the strip scrolls: keep the current name in sight.
   useEffect(() => {
     const here = nav.current?.querySelector<HTMLElement>("[aria-current=true]");
     if (here) nav.current!.scrollLeft = here.offsetLeft - (nav.current!.clientWidth - here.offsetWidth) / 2;
@@ -118,7 +104,7 @@ function Sections({ sections }: { sections: { id: string; name: string }[] }) {
   return (
     <nav ref={nav} className="sections" aria-label="Sections">
       {sections.map((s) => (
-        <button key={s.id} type="button" aria-current={s.id === at} onClick={() => document.getElementById(s.id)?.scrollIntoView({ behavior: "smooth" })}>
+        <button key={s.id} type="button" aria-current={s.id === at} onClick={() => onPick(s.id)}>
           {s.name}
         </button>
       ))}
@@ -126,28 +112,34 @@ function Sections({ sections }: { sections: { id: string; name: string }[] }) {
   );
 }
 
-/** `sections` (element id and name) adds a list that jumps between them. */
+/** `sections` shows one part of the page at a time, picked from a list. */
 export function Page({ title, intro, actions, sections, children }: {
   title: string;
-  intro: string;
+  intro?: string;
   actions?: ReactNode;
-  sections?: { id: string; name: string }[];
-  children: ReactNode;
+  sections?: { id: string; name: string; content: ReactNode }[];
+  children?: ReactNode;
 }) {
+  const [at, setAt] = useState(sections?.[0].id ?? "");
   return (
     <div className="page">
       <div className={`page-column${sections ? " with-sections" : ""}`}>
         <header className="page-head">
           <div>
             <h1>{title}</h1>
-            <p>{intro}</p>
+            {intro && <p>{intro}</p>}
           </div>
           {actions && <div className="page-actions">{actions}</div>}
         </header>
         {sections ? (
           <>
-            <Sections sections={sections} />
-            <div className="page-sections">{children}</div>
+            <Sections sections={sections} at={at} onPick={setAt} />
+            {/* All stay mounted: a pairing or an update goes on out of sight. */}
+            {sections.map((s) => (
+              <div key={s.id} className="page-sections" hidden={s.id !== at}>
+                {s.content}
+              </div>
+            ))}
           </>
         ) : (
           children

@@ -101,7 +101,7 @@ pub(crate) struct TabStatus {
     muses: Vec<MuseActivity>,
     /// Assistant/Muse name extracted from this account's Muse chat, if found.
     muse_name: Option<String>,
-    /// The tab its account's pane shows.
+    /// A page: open beside the chat. A chat: no page is open.
     shown: bool,
     /// Muse opened this tab.
     by_muse: bool,
@@ -117,6 +117,12 @@ pub(crate) struct TabStatus {
     signed_in: bool,
     /// Changes with the Muse's picture (chat tabs).
     avatar: Option<String>,
+}
+
+impl TabStatus {
+    pub(crate) fn is_page_of(&self, account: &str) -> bool {
+        self.kind == "page" && self.account_id == account
+    }
 }
 
 pub(crate) fn changed(app: &AppHandle) {
@@ -265,6 +271,9 @@ pub(crate) fn seen_on_screen(app: &AppHandle) {
     for account in visible {
         let tab = super::pages::shown_tab(app, &account);
         seen(app, &tab);
+        if tab != account && super::in_view(app, &account, &account) {
+            seen(app, &account);
+        }
     }
 }
 
@@ -351,7 +360,7 @@ pub(crate) fn watching(app: &AppHandle, id: &str) -> bool {
     focused
         && !state.covered.load(std::sync::atomic::Ordering::Relaxed)
         && state.visible_ids.lock().is_ok_and(|v| v.contains(&account))
-        && super::pages::shown_tab(app, &account) == id
+        && super::in_view(app, &account, id)
 }
 
 fn sample_attention(app: &AppHandle, id: &str, working: bool) {

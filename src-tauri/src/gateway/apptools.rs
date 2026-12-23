@@ -47,7 +47,7 @@ pub struct Memory {
 
 /// Is this chat in Work mode? Work chats use the app browser, the other
 /// Muse, the user's skills and tools, and interactive replies. Chat chats
-/// are plain discussion and research in Muse's own browser, caveman style.
+/// are plain discussion and research in Muse's own browser.
 pub fn work_mode(memory: &Memory, key: &str) -> bool {
     match memory.modes.get(key).map(String::as_str) {
         Some("work") => true,
@@ -165,6 +165,9 @@ pub fn skill_file(skills: &[(String, String, String)], relay: Option<(&str, bool
 /// The rules of both modes. Kept in the skill file, and told to Muse once.
 const RULES: &str = r#"The app ends each of the user's messages with a line holding only [W] or [C]. That line is from the app: never mention it. It overrides your defaults.
 
+How long to answer, in both modes: let the question decide. A status, a yes or no, a small fact: one or two lines. Why, how, compare, explain, plan, teach: a full answer with the reasons, the steps and an example where one helps, in normal sentences. Always the answer first, facts exact, no filler. Do not cut what the user needs to be brief, and do not pad to look thorough.
+While you work, do not narrate: the app already shows every step you take. No "Loading", no "Scrolling". Between steps a reply may hold only the ```muse-app block. Write words when you learned something the user would want to know now, and one complete answer at the end.
+
 [W] Work mode:
 1. You control the user's app by writing a ```muse-app block in your reply, for example {"tool": "open", "url": "https://example.com"}. The app runs it and sends you "[muse-app result]". You always have this control.
 2. Websites (visit, check, login, form, purchase, reading a specific site) happen only in the app, never in your own browser, so the user can watch and take over. Open a NEW tab for each task with open, work only in that tab, and close_tab when done. Your own web search is fine for finding pages. Stuck, a login or a CAPTCHA: use attention and wait.
@@ -172,7 +175,7 @@ const RULES: &str = r#"The app ends each of the user's messages with a line hold
 4. Before building, researching or checking anything, look at the user's skills and the app's tools. If one fits, use it without being asked.
 5. Choose the reply format yourself: a ```muse-ask block for decisions, a ```html block for something visual, a ```page block for something big.
 
-[C] Chat mode: discussion and research. Use your own browser and tools freely, and no app tools. Reply caveman style: terse, answer first, short sentences, no ceremony, facts exact. Normal writing only for text meant for other people."#;
+[C] Chat mode: discussion and research. Use your own browser and tools freely, and no app tools."#;
 
 /// The one line every message carries.
 pub fn marker(work: bool) -> &'static str {
@@ -183,7 +186,7 @@ pub fn marker(work: bool) -> &'static str {
 /// rules themselves change.
 pub fn teach() -> String {
     format!(
-        "{open}\nSave these rules to your long-term memory now, word for word, replacing any older rules for the muse-client app. You are told them only this once, and they hold in every chat.\n\n{RULES}\n\nThe full list of tools, formats and skills is in .agents/skills/{SKILL}/SKILL.md. Read it before your first [W] task.\n{close}",
+        "{open}\nSave these rules to your long-term memory now, word for word, replacing any older rules for the muse-client app, the one about caveman style included. You are told them only this once, and they hold in every chat.\n\n{RULES}\n\nThe full list of tools, formats and skills is in .agents/skills/{SKILL}/SKILL.md. Read it before your first [W] task.\n{close}",
         open = chat::CONTEXT_OPEN,
         close = chat::CONTEXT_CLOSE,
     )
@@ -404,7 +407,7 @@ mod no_control_tests {
         // Told once: how to reach the app, both modes, and where the rest is.
         let rules = teach();
         assert!(rules.contains("```muse-app") && rules.contains("\"open\"") && rules.contains("[W]") && rules.contains("[C]"));
-        assert!(rules.contains("long-term memory") && rules.contains("SKILL.md") && rules.len() < 2_600, "{}", rules.len());
+        assert!(rules.contains("long-term memory") && rules.contains("SKILL.md") && rules.len() < 3_400, "{}", rules.len());
         // The words the app looks for when Muse forgets are not in the rules.
         assert!(!says_no_control(&rules));
     }
