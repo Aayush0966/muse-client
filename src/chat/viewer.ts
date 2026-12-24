@@ -1,10 +1,22 @@
-// Looking at a file Muse made, without leaving the chat. Documents this page
-// cannot draw (Office and the like) open in the computer's own program.
+// Looking at a file or Artifact Muse made, without leaving the chat.
+// Interactive artifacts stream live into the split side pane beside the chat,
+// with Preview / syntax-highlighted Code tabs, versions, Reset, Copy, Save,
+// Full width and drag-to-resize.
 import { invoke } from "@tauri-apps/api/core";
-import { el, markdown } from "./markdown";
+import { copyText, el, highlight, markdown } from "./markdown";
+import {
+  artifactCodeLang,
+  artifactDocument,
+  artifactExt,
+  artifactLabel,
+  type Artifact,
+  type ArtifactKind,
+  type Page,
+} from "./page";
 import type { Pdf } from "./pdf";
-import { fileFeed, LiveText, liveFrame } from "./sandbox";
+import { fileFeed, type FrameActions, type LiveFrameEl, LiveText, liveFrame } from "./sandbox";
 
+export type { Artifact, Page };
 export type MuseFile = { path: string; kind: "image" | "audio" | "video" | "file"; name: string; bytes: number | null };
 
 const TEXT = new Set(
@@ -19,6 +31,7 @@ const VIDEO = new Set("mp4 webm mov mkv".split(" "));
 const TEXT_STEP = 100_000;
 /** Markdown longer than this is shown as the text it is. */
 const MOST_MARKDOWN = 1_000_000;
+const MOST_HIGHLIGHT = 150_000;
 const MOST_ROWS = 500;
 
 export const extension = (name: string) => {
@@ -74,6 +87,12 @@ let showing: string | null = null;
 let url: string | null = null;
 let before: Element | null = null;
 let pdf: Pdf | null = null;
+let onChange: ((shownTitle: string | null, dismissedTitle?: string | null) => void) | null = null;
+
+/** Subscribe to viewer open / switch / close events (for active card state). */
+export function onViewerChange(fn: (shownTitle: string | null, dismissedTitle?: string | null) => void) {
+  onChange = fn;
+}
 
 /** The buttons only a PDF has. */
 function pdfTools(on: boolean) {
@@ -81,18 +100,20 @@ function pdfTools(on: boolean) {
   $("view-page").textContent = "";
 }
 
-export function closeViewer() {
+export function closeViewer(byUser = false) {
   if ($("viewer").hidden) return;
+  const was = shownArtifact?.artifact.title ?? null;
   $("viewer").hidden = true;
   document.body.classList.remove("viewer-open", "viewer-full");
   pageTools(false);
-  shownPage = null;
+  shownArtifact = null;
   $("view-body").replaceChildren();
   if (url) URL.revokeObjectURL(url);
   url = null;
   showing = null;
   pdf?.close();
   pdf = null;
+  onChange?.(null, byUser ? was : null);
   if (before instanceof HTMLElement) before.focus();
 }
 
@@ -124,8 +145,16 @@ function longText(text: string): HTMLElement {
   return node;
 }
 
-async function draw(file: MuseFile, as: Exclude<How, "outside" | null>): Promise<Node> {
-  if (as === "page") return liveFrame({ feed: fileFeed(file.path), page: true, fill: true, label: file.name });
+function codeView(source: string, kind: ArtifactKind): HTMLElement {
+  if (source.length > MOST_HIGHLIGHT) return longText(source);
+  const lit = highlight(source, artifactCodeLang(kind));
+  const pre = el("pre", "view-code");
+  pre.append(lit?.node ?? el("code", "", source));
+  return pre;
+}
+
+async function draw(file: MuseFile, as: Exclude<How, "outside" | null>, actions?: FrameActions): Promise<Node> {
+  if (as === "page") return liveFrame({ feed: fileFeed(file.path), page: true, fill: true, label: file.name, actions });
   const bytes = await invoke<ArrayBuffer>("chat_file", { path: file.path });
   if (as === "pdf") {
     const { openPdf } = await import("./pdf");
@@ -233,14 +262,21 @@ export function preview(file: MuseFile): HTMLElement | null {
   return box;
 }
 
-/** Show a file, or hand it to the program that can. */
-/** A page from a reply (```page): its title and every version of it. */
-export type Page = { title: string; versions: string[] };
-let shownPage: { page: Page; index: number; mode: "preview" | "code" } | null = null;
+type ShownArtifact = {
+  artifact: Artifact;
+  index: number;
+  mode: "preview" | "code";
+  liveText: LiveText | null;
+  frameEl: LiveFrameEl | null;
+  problem: (e: unknown) => void;
+  actions?: FrameActions;
+};
 
-/** The buttons only a page has. */
+let shownArtifact: ShownArtifact | null = null;
+
+/** The buttons only an Artifact has. */
 function pageTools(on: boolean) {
-  for (const id of ["view-mode", "view-copy", "view-full"]) $(id).hidden = !on;
+  for (const id of ["view-mode", "view-copy", "view-full", "view-reload", "view-kind"]) $(id).hidden = !on;
   if (!on) $("view-version").hidden = true;
 }
 
@@ -249,79 +285,210 @@ function openPanel() {
   document.body.classList.add("viewer-open");
 }
 
-/** Show a page in the panel beside the chat: preview or code, any version. */
-export async function viewPage(page: Page, index: number, problem: (e: unknown) => void, mode: "preview" | "code" = "preview") {
-  before = $("viewer").hidden ? document.activeElement : before;
-  pdf?.close();
-  pdf = null;
-  pdfTools(false);
-  pageTools(true);
-  const key = `page:${page.title}:${index}:${mode}`;
-  showing = key;
-  shownPage = { page, index, mode };
-  const html = page.versions[index] ?? "";
-  $("view-name").textContent = page.title;
+function syncVersionSelect(artifact: Artifact, index: number) {
   const versions = $("view-version") as HTMLSelectElement;
-  versions.hidden = page.versions.length < 2;
+  versions.hidden = artifact.versions.length < 2;
   versions.replaceChildren(
-    ...page.versions.map((_, i) => {
-      const option = el("option", "", `Version ${i + 1}${i === page.versions.length - 1 ? " (latest)" : ""}`);
+    ...artifact.versions.map((_, i) => {
+      const option = el("option", "", `v${i + 1}${i === artifact.versions.length - 1 ? " (latest)" : ""}`);
       option.value = String(i);
       option.selected = i === index;
       return option;
     }),
   );
-  for (const tab of $("view-mode").querySelectorAll<HTMLButtonElement>("[data-mode]")) {
-    tab.setAttribute("aria-selected", String(tab.dataset.mode === mode));
-  }
-  $("view-open").hidden = true;
+}
+
+function buildingNode(title: string, kind: ArtifactKind): HTMLElement {
+  const wrap = el("div", "artifact-building");
+  wrap.append(
+    el("div", "writing-bar"),
+    el("strong", "", title),
+    el("span", "faint", `Building ${artifactLabel(kind).toLowerCase()}…`),
+  );
+  return wrap;
+}
+
+function wireArtifactButtons(artifact: Artifact, index: number, problem: (e: unknown) => void) {
+  const version = artifact.versions[index];
+  const raw = version?.source ?? "";
+  const kind = version?.kind ?? artifact.kind;
   const save = $("view-save") as HTMLButtonElement;
   save.hidden = false;
   save.textContent = "Save";
   save.onclick = () =>
-    invoke("chat_save_page", { name: page.title, html }).then(() => (save.textContent = "Saved to Downloads"), problem);
+    invoke("chat_save_page", { name: artifact.title, html: raw, ext: artifactExt(kind) }).then(
+      () => (save.textContent = "Saved to Downloads"),
+      problem,
+    );
   const copy = $("view-copy") as HTMLButtonElement;
   copy.textContent = "Copy";
   copy.onclick = () =>
-    void navigator.clipboard.writeText(html).then(() => {
-      copy.textContent = "Copied";
+    void copyText(raw).then((ok) => {
+      copy.textContent = ok ? "Copied" : "Copy failed";
       setTimeout(() => (copy.textContent = "Copy"), 1400);
     }, problem);
-  $("view-body").className = mode === "code" ? "text" : "page";
+}
+
+/** Show an artifact in the split panel beside the chat: live preview or
+    syntax-highlighted code, any version, with interactive actions wired. */
+export async function viewPage(
+  artifact: Artifact,
+  index: number,
+  problem: (e: unknown) => void,
+  mode: "preview" | "code" = "preview",
+  actions?: FrameActions,
+) {
+  before = $("viewer").hidden ? document.activeElement : before;
+  pdf?.close();
+  pdf = null;
+  pdfTools(false);
+  pageTools(true);
+  const safeIndex = Math.max(0, Math.min(index, artifact.versions.length - 1));
+  const version = artifact.versions[safeIndex];
+  const raw = version?.source ?? "";
+  const kind = version?.kind ?? artifact.kind;
+  const complete = version?.complete ?? true;
+  const key = `artifact:${artifact.title}:${safeIndex}:${mode}`;
+  showing = key;
+  $("view-name").textContent = artifact.title;
+  const kindBadge = $("view-kind");
+  kindBadge.textContent = complete ? artifactLabel(kind) : "Building…";
+  kindBadge.classList.toggle("streaming", !complete);
+  kindBadge.hidden = false;
+  syncVersionSelect(artifact, safeIndex);
+  for (const tab of $("view-mode").querySelectorAll<HTMLButtonElement>("[data-mode]")) {
+    tab.setAttribute("aria-selected", String(tab.dataset.mode === mode));
+  }
+  $("view-open").hidden = true;
+  $("view-reload").hidden = mode !== "preview";
+  wireArtifactButtons(artifact, safeIndex, problem);
+  $("view-body").className = mode === "code" ? "text code" : "page";
   openPanel();
+
   if (mode === "code") {
-    $("view-body").replaceChildren(longText(html));
+    shownArtifact = { artifact, index: safeIndex, mode, liveText: null, frameEl: null, problem, actions };
+    $("view-body").replaceChildren(codeView(raw, kind));
+    onChange?.(artifact.title);
     return;
   }
-  $("view-body").replaceChildren(liveFrame({ feed: new LiveText(html).feed, page: true, fill: true, label: page.title }));
+
+  // Wrapped SVG / Mermaid artifacts wait until closed so they render cleanly once.
+  if (!complete && kind !== "html") {
+    shownArtifact = { artifact, index: safeIndex, mode, liveText: null, frameEl: null, problem, actions };
+    $("view-body").replaceChildren(buildingNode(artifact.title, kind));
+    onChange?.(artifact.title);
+    return;
+  }
+
+  const doc = artifactDocument(raw, kind, artifact.title);
+  const liveText = new LiveText(doc, complete);
+  const frameEl = liveFrame({
+    feed: liveText.feed,
+    page: true,
+    fill: true,
+    label: artifact.title,
+    actions,
+  });
+  shownArtifact = { artifact, index: safeIndex, mode, liveText, frameEl, problem, actions };
+  $("view-body").replaceChildren(frameEl);
+  onChange?.(artifact.title);
 }
 
-/** A new version of the page on screen: show it. */
-export function pageUpdated(page: Page, problem: (e: unknown) => void) {
-  if (shownPage?.page.title === page.title && page.versions.length !== shownPage.page.versions.length) {
-    void viewPage(page, page.versions.length - 1, problem, shownPage.mode);
+/** An artifact on screen received more streamed text or a brand new version:
+    stream smoothly into the existing iframe when possible without reloading. */
+export function pageUpdated(artifact: Artifact, problem: (e: unknown) => void, actions?: FrameActions) {
+  if (!shownArtifact || shownArtifact.artifact.title !== artifact.title) return;
+  const prevLen = shownArtifact.artifact.versions.length;
+  const nextLen = artifact.versions.length;
+  const onLatest = shownArtifact.index === prevLen - 1;
+  shownArtifact.artifact = artifact;
+  shownArtifact.problem = problem;
+  if (actions) shownArtifact.actions = actions;
+
+  // A brand new version arrived while watching latest: switch to it.
+  if (nextLen > prevLen && onLatest) {
+    void viewPage(artifact, nextLen - 1, problem, shownArtifact.mode, shownArtifact.actions);
+    return;
+  }
+
+  syncVersionSelect(artifact, shownArtifact.index);
+  const version = artifact.versions[shownArtifact.index];
+  if (!version) return;
+
+  const kindBadge = $("view-kind");
+  kindBadge.textContent = version.complete ? artifactLabel(version.kind) : "Building…";
+  kindBadge.classList.toggle("streaming", !version.complete);
+  wireArtifactButtons(artifact, shownArtifact.index, problem);
+
+  if (shownArtifact.mode === "code") {
+    $("view-body").replaceChildren(codeView(version.source, version.kind));
+    return;
+  }
+
+  // Stream HTML smoothly into the already-running iframe with ZERO reload.
+  if (shownArtifact.liveText && version.kind === "html") {
+    shownArtifact.liveText.update(artifactDocument(version.source, version.kind, artifact.title), version.complete);
+    return;
+  }
+
+  // An SVG or Mermaid artifact just finished streaming: mount its viewer now.
+  if (!shownArtifact.liveText && version.complete) {
+    const doc = artifactDocument(version.source, version.kind, artifact.title);
+    const liveText = new LiveText(doc, true);
+    const frameEl = liveFrame({
+      feed: liveText.feed,
+      page: true,
+      fill: true,
+      label: artifact.title,
+      actions: shownArtifact.actions,
+    });
+    shownArtifact.liveText = liveText;
+    shownArtifact.frameEl = frameEl;
+    $("view-body").replaceChildren(frameEl);
   }
 }
 
-export const pageShown = () => shownPage?.page.title ?? null;
+export const pageShown = () => shownArtifact?.artifact.title ?? null;
 
 $("view-version").addEventListener("change", () => {
-  if (shownPage) void viewPage(shownPage.page, Number(($("view-version") as HTMLSelectElement).value), () => {}, shownPage.mode);
+  if (shownArtifact) {
+    void viewPage(
+      shownArtifact.artifact,
+      Number(($("view-version") as HTMLSelectElement).value),
+      shownArtifact.problem,
+      shownArtifact.mode,
+      shownArtifact.actions,
+    );
+  }
 });
 for (const tab of $("view-mode").querySelectorAll<HTMLButtonElement>("[data-mode]")) {
   tab.addEventListener("click", () => {
-    if (shownPage) void viewPage(shownPage.page, shownPage.index, () => {}, tab.dataset.mode as "preview" | "code");
+    if (shownArtifact) {
+      void viewPage(
+        shownArtifact.artifact,
+        shownArtifact.index,
+        shownArtifact.problem,
+        tab.dataset.mode as "preview" | "code",
+        shownArtifact.actions,
+      );
+    }
   });
 }
+$("view-reload").addEventListener("click", (event) => {
+  if (!event.isTrusted || !shownArtifact) return;
+  if (shownArtifact.frameEl?.reload) shownArtifact.frameEl.reload();
+  else void viewPage(shownArtifact.artifact, shownArtifact.index, shownArtifact.problem, "preview", shownArtifact.actions);
+});
 $("view-full").addEventListener("click", () => document.body.classList.toggle("viewer-full"));
 
-export async function view(file: MuseFile, problem: (e: unknown) => void) {
+export async function view(file: MuseFile, problem: (e: unknown) => void, actions?: FrameActions) {
   const as = how(file);
   if (as === null) return problem("This kind of file can only be saved.");
   if (as === "outside") return invoke("chat_open_file", { path: file.path }).catch(problem);
   before = $("viewer").hidden ? document.activeElement : before;
   pageTools(false);
-  shownPage = null;
+  shownArtifact = null;
+  onChange?.(null);
   pdf?.close();
   pdf = null;
   pdfTools(false);
@@ -343,18 +510,18 @@ export async function view(file: MuseFile, problem: (e: unknown) => void) {
   openPanel();
   $("view-body").focus();
   try {
-    const node = await draw(file, as);
+    const node = await draw(file, as, actions);
     if (showing === file.path) $("view-body").replaceChildren(node);
   } catch (e) {
     if (showing === file.path) $("view-body").replaceChildren(el("p", "note", `Could not open this file: ${e}`));
   }
 }
 
-$("view-close").addEventListener("click", closeViewer);
+$("view-close").addEventListener("click", () => closeViewer(true));
 $("view-in").addEventListener("click", () => pdf?.zoom(1.2));
 $("view-out").addEventListener("click", () => pdf?.zoom(1 / 1.2));
 window.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") closeViewer();
+  if (event.key === "Escape") closeViewer(true);
 });
 
 // The wheel must scroll this panel even over a PDF page, whose text layer

@@ -103,9 +103,23 @@ const FORMATS: &str = r#"Pick the format yourself, every reply, by what the answ
 - Markdown: steps, comparisons, short reports. Headings only when the reply is long. Tables for anything with columns. Callouts (`> [!NOTE]`, `> [!TIP]`, `> [!WARNING]`) only for what must not be missed.
 - Code blocks with a language: highlighted, with Copy, Wrap and Run. Run plays HTML/CSS/JS in a sandbox and runs Python, Node, shell and similar in an isolated sandbox on the user's computer (no network, no files). Never shorten code to fit.
 - Questions: when you need the user to decide something, ask with a ```muse-ask block (below), never a question buried in text. One to four questions, two to four options each.
-- Widget: a ```html block holding a small self-contained page, drawn inline in the reply: a chart, a comparison, a slider, a checklist, a calculator, a diagram, a quiz. Dark, polished, full-bleed: transparent background, no frame or light box around it (the app supplies the theme as CSS variables: --canvas, --panel, --text, --soft, --faint, --line, --hue). Keep state with `window.hatchWidget.getState({...defaults})` / `setState(s)`; send the user's input to yourself with `window.hatchWidget.submit(state)`.
-- Page: a ```page block holding a whole HTML document with a <title>, for anything bigger than a widget: a dashboard, a report, a tool, an interactive explainer. It shows as a card in the chat and opens full size in a panel beside it. Sending a ```page with the same <title> again replaces it as a new version. This is a reply format, not "building something": use it when the answer is best seen, not read.
+- Artifact (preferred for anything rich or visual): a ```artifact block (or ```page) holding a complete, interactive HTML/CSS/JS document with a clear `<title>` (or ` ```artifact title="Title" `). It appears as a clean card in chat and opens live beside the chat in a split panel with Preview, syntax-highlighted Code, Version history, Reset, Copy and Save. Sending another ```artifact with the exact same title updates it as a new version (v2, v3…). Use Artifacts for dashboards, interactive data visualizations, simulators, calculators, trackers, study tools, comparisons, reports, and mini-apps.
+- Diagrams & vector graphics: use ```mermaid for flowcharts, sequence, ER, state, timeline and architecture diagrams (rendered live with pan, zoom and SVG export in the Artifact panel), and ```svg for bespoke vector illustrations or custom graphics (rendered in an interactive zoom/grid/export canvas).
+- Inline Widget: a small, focused ```html block drawn right inside the reply — ONLY for a single compact control or quick visual (< ~420px tall, no nested scrolling walls). If it has multiple cards, charts, or controls, make it an Artifact instead.
 - Files: long documents as an attached markdown or PDF file. Images, audio and video show in the chat.
+
+### Visualization & Artifact Craft
+Make every Artifact and visualization look thoughtfully designed, crisp, and genuinely interactive — never a bare static demo:
+- **Real charts & interactivity**: Artifacts may load trusted HTTPS libraries via CDN (`https://cdn.jsdelivr.net/npm/chart.js`, `echarts`, `d3`, `three`, etc.) or use bespoke interactive SVG/Canvas. Always include hover tooltips, active states, clear axis labels/units, legends, and interactive controls (filters, scenario toggles, sliders, tabs, or click-to-inspect drilldowns).
+- **Theme harmony**: The app injects its gemstone dark theme into every widget and artifact as CSS variables (`--canvas`, `--panel`, `--raised`, `--high`, `--text`, `--soft`, `--faint`, `--line`, `--edge`, `--hue`, `--good`, `--wait`, `--bad`, `--ink-on-hue`, `--sans`, `--mono`, `--r-s`, `--r`, `--r-l`) AND in JavaScript as `window.muse.theme`. Build on these tokens so your visual looks native to the app — never put a harsh white background or mismatched box inside dark mode.
+- **Layout discipline**: Use clean CSS Grid/Flexbox, generous padding (`18–24px`), clear visual hierarchy (eyebrow -> KPI hero metrics with `font-variant-numeric: tabular-nums` -> primary visualization -> controls), and responsive columns. Never set `width: 100%` on bare `input` (it breaks checkboxes and radios); style checkbox/radio rows with `display: flex; align-items: center; gap: 10px` and target sliders with `input[type="range"]`.
+- **Two-way interactivity (`window.muse` & `window.hatchWidget`)**:
+  - `window.hatchWidget.getState(defaults)` / `setState(s)` — persist state locally across sessions.
+  - `window.hatchWidget.submit(state)` — submit structured choices/inputs back to you.
+  - `window.muse.sendPrompt("...")` (alias `window.muse.ask(...)`) — wire action buttons, scenario cards, or chart drilldowns to ask you a follow-up directly on click.
+  - `window.muse.copy(text)` — copy generated text, SQL, JSON, or summaries to the user's clipboard.
+  - `window.muse.download(filename, content)` — export `.csv`, `.json`, `.svg`, `.html`, or `.md` to Downloads.
+  - `window.muse.toast("...")` — show a subtle status toast in the chat.
 
 Asking with buttons:
 
@@ -115,7 +129,7 @@ Asking with buttons:
 
 The user taps an option (or types their own) and the answer comes back to you as their next message. Do not also ask the same thing in text.
 
-Mix formats in one reply when that helps: one plain sentence, then a widget or page, then a question."#;
+Mix formats in one reply when that helps: one plain sentence, then an Artifact or compact widget, then a question."#;
 
 const PAGE_TOOLS: &str = r#"| tool | arguments |
 |---|---|
@@ -173,7 +187,7 @@ While you work, do not narrate: the app already shows every step you take. No "L
 2. Websites (visit, check, login, form, purchase, reading a specific site) happen only in the app, never in your own browser, so the user can watch and take over. Open a NEW tab for each task with open, work only in that tab, and close_tab when done. Your own web search is fine for finding pages. Stuck, a login or a CAPTCHA: use attention and wait.
 3. When the user's other Muse knows or owns something you need, ask it with ask_muse: one clear, self-contained question. When it asks you, just answer.
 4. Before building, researching or checking anything, look at the user's skills and the app's tools. If one fits, use it without being asked.
-5. Choose the reply format yourself: a ```muse-ask block for decisions, a ```html block for something visual, a ```page block for something big.
+5. Choose the reply format yourself: ```muse-ask for decisions, ```artifact (with a <title>) for interactive visualizations, dashboards, tools and reports that open beside the chat (same title creates a new version), ```mermaid or ```svg for diagrams, and compact ```html only for small inline widgets. Read SKILL.md for theme variables, charting CDNs and window.muse interactivity hooks.
 
 [C] Chat mode: discussion and research. Use your own browser and tools freely, and no app tools."#;
 
@@ -445,6 +459,7 @@ mod tests {
         assert!(file.starts_with("---\nname: muse-client-app") && file.contains("muse-client-x/SKILL.md") && file.contains("ask_muse"));
         assert!(file.contains("`run_command`") && file.contains("computer_help") && !file.contains("argv"), "computer tools: names in the file, schema on demand");
         assert!(!file.contains("does x"), "skills: names in the file, the skill itself on demand");
+        assert!(file.contains("```artifact") && file.contains("window.muse.sendPrompt") && file.contains("```mermaid"));
         assert!(answer(&[("Open site".into(), true, "ok".into())]).starts_with(chat::RESULT_MARK));
     }
 

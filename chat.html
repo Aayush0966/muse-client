@@ -33,6 +33,14 @@
         <button id="call-toggle" class="icon" type="button" aria-label="Voice call with Muse" title="Voice call with Muse" aria-pressed="false">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5.5 4.5h3.2l1.6 4-2 1.5a13.5 13.5 0 0 0 5.7 5.7l1.5-2 4 1.6v3.2a2 2 0 0 1-2.2 2A16.5 16.5 0 0 1 3.5 6.7a2 2 0 0 1 2-2.2z" /></svg>
         </button>
+        <div id="artifacts-picker" class="picker" hidden>
+          <button id="artifacts-button" class="picker-button" type="button" aria-haspopup="true" aria-expanded="false" aria-label="Artifacts" title="Artifacts in this chat">
+            <svg class="art-glyph" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16M13 10h4M13 14h3" /></svg>
+            <span class="art-btn-label">Artifacts</span>
+            <span id="artifacts-count" class="art-count"></span>
+          </button>
+          <div id="artifacts-menu" class="picker-menu" role="menu" aria-label="Artifacts" hidden></div>
+        </div>
         <button id="activity-toggle" class="icon" type="button" aria-label="Activity" title="Show or hide what Muse is doing" aria-controls="activity" aria-expanded="false">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3 7 4-14 3 7h4" /></svg>
           <span id="activity-badge" class="tab-dot working" hidden></span>
@@ -146,7 +154,10 @@
     <div id="viewer" role="dialog" aria-modal="false" aria-labelledby="view-name" hidden>
       <div id="view-drag" title="Drag to resize the panel. Double-click to reset."></div>
       <div class="view-head">
-        <h2 id="view-name"></h2>
+        <div class="view-title">
+          <h2 id="view-name"></h2>
+          <span id="view-kind" class="view-kind" hidden></span>
+        </div>
         <select id="view-version" aria-label="Version" hidden></select>
         <div id="view-mode" class="view-seg" role="tablist" aria-label="Show" hidden>
           <button type="button" role="tab" data-mode="preview" aria-selected="true">Preview</button>
@@ -156,6 +167,7 @@
         <button id="view-out" type="button" aria-label="Zoom out" hidden>−</button>
         <button id="view-in" type="button" aria-label="Zoom in" hidden>+</button>
         <button id="view-open" type="button" hidden>Open outside</button>
+        <button id="view-reload" type="button" aria-label="Reset artifact" title="Reset artifact" hidden>↻</button>
         <button id="view-copy" type="button" hidden>Copy</button>
         <button id="view-save" type="button">Save</button>
         <button id="view-full" type="button" aria-label="Full width" title="Full width" hidden>⤢</button>

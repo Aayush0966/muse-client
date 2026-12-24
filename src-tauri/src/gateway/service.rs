@@ -2810,19 +2810,42 @@ pub(crate) async fn chat_save(
     Ok(saved.display().to_string())
 }
 
-/// Save a page Muse sent in a reply (a ```page block) to Downloads as an
-/// .html file. Never opened from here: outside the app's sandbox its
-/// scripts would run with no limits.
+/// Safe text artifact extensions that may be saved to Downloads.
+fn safe_artifact_ext(ext: Option<&str>) -> &'static str {
+    match ext.map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase()).as_deref() {
+        Some("svg") => "svg",
+        Some("csv") => "csv",
+        Some("json") => "json",
+        Some("md" | "markdown") => "md",
+        Some("txt") => "txt",
+        Some("mmd" | "mermaid") => "mmd",
+        _ => "html",
+    }
+}
+
+/// Save a page or artifact Muse sent in a reply (`artifact`, `page`, `svg`,
+/// `mermaid`, or an export triggered inside an artifact) to Downloads. Never
+/// opened from here: outside the app's sandbox scripts would run with no limits.
 #[tauri::command]
-pub(crate) fn chat_save_page(app: AppHandle, webview: tauri::Webview, name: String, html: String) -> std::result::Result<String, String> {
+pub(crate) fn chat_save_page(
+    app: AppHandle,
+    webview: tauri::Webview,
+    name: String,
+    html: String,
+    ext: Option<String>,
+) -> std::result::Result<String, String> {
     own(&webview)?;
     if html.len() > 8 * 1024 * 1024 {
-        return Err("that page is too large to save".into());
+        return Err("that artifact is too large to save".into());
     }
-    let stem: String = name.chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')).take(60).collect();
-    let stem = if stem.trim().is_empty() { "page".to_string() } else { stem.trim().to_string() };
+    let ext = safe_artifact_ext(ext.as_deref());
+    let base = name.rsplit_once('.').map_or(name.as_str(), |(stem, suffix)| {
+        if suffix.eq_ignore_ascii_case(ext) { stem } else { name.as_str() }
+    });
+    let stem: String = base.chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')).take(60).collect();
+    let stem = if stem.trim().is_empty() { "artifact".to_string() } else { stem.trim().to_string() };
     let folder = app.path().download_dir().map_err(|e| e.to_string())?;
-    let saved = create_new(&folder, &safe_name(&format!("{stem}.html")), html.as_bytes()).map_err(|e| e.to_string())?;
+    let saved = create_new(&folder, &safe_name(&format!("{stem}.{ext}")), html.as_bytes()).map_err(|e| e.to_string())?;
     let _ = tauri_plugin_opener::reveal_item_in_dir(&saved);
     Ok(saved.display().to_string())
 }
@@ -3646,5 +3669,17 @@ mod tests {
         let (phase, _, activity, _) = account_status(&mut track, now);
         assert_eq!(phase, progress::Phase::Working);
         assert_eq!(activity.as_deref(), Some("Searching"));
+    }
+
+    #[test]
+    fn artifact_extensions_stay_on_safe_text_allowlist() {
+        assert_eq!(safe_artifact_ext(None), "html");
+        assert_eq!(safe_artifact_ext(Some("svg")), "svg");
+        assert_eq!(safe_artifact_ext(Some(".CSV")), "csv");
+        assert_eq!(safe_artifact_ext(Some("json")), "json");
+        assert_eq!(safe_artifact_ext(Some("markdown")), "md");
+        assert_eq!(safe_artifact_ext(Some("mermaid")), "mmd");
+        assert_eq!(safe_artifact_ext(Some("exe")), "html");
+        assert_eq!(safe_artifact_ext(Some("sh")), "html");
     }
 }

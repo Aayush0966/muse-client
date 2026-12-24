@@ -31,6 +31,18 @@ function button(label: string, cls: string, onClick: (event: MouseEvent) => void
 /** Where a widget's state is kept. */
 export type Keep = { load: () => Promise<unknown>; save: (state: unknown, submit?: boolean) => void };
 
+/** Interactive actions an artifact or widget can ask the chat to perform on a
+    real user gesture (never on load). */
+export type FrameActions = {
+  prompt?: (text: string) => void;
+  copy?: (text: string) => void;
+  download?: (filename: string, content: string) => void;
+  toast?: (text: string) => void;
+};
+
+/** A live frame wrapper with a clean manual reload hook for Reset buttons. */
+export type LiveFrameEl = HTMLElement & { reload?: () => void };
+
 /** A state that means "the user submitted this": explicit submit(), or
     sent/submitted flagged true. Plain setState (ticks, sliders) is not. */
 export function isSubmit(state: unknown, flagged = false): boolean {
@@ -56,7 +68,7 @@ const POLICY = [
 
 /** Frames running at once. Past this, the ones longest off screen stop, and
     start again as they come near. */
-const MOST_LIVE = 10;
+const MOST_LIVE = 16;
 /** The tallest an inline frame grows; past it the frame scrolls. */
 const TALLEST = 900;
 
@@ -70,21 +82,98 @@ const REPORTER = `<script>(function(){var last=0,due=false;function measure(){du
 /** Most bytes of state one widget keeps. */
 const MOST_STATE = 48_000;
 
-/** Runs inside the frame before any widget script: the state bridge standard
-    Muse widgets expect. Without it, a widget calling
-    window.hatchWidget.getState() throws and its JS-rendered body never
-    appears — static header, blank frame. `saved` is what the widget kept last
-    time; setState sends the new state up to the chat, which keeps it. */
-function bridge(saved: unknown): string {
-  const json = JSON.stringify(saved ?? null).replace(/</g, "\\u003c");
-  return `<script>(function(){if(window.hatchWidget)return;var state=${json};var seeded=state!==null;function copy(v){try{return JSON.parse(JSON.stringify(v))}catch(e){return v}}window.hatchWidget={getState:function(defaults){if(!seeded){state=copy(defaults===undefined?{}:defaults);seeded=true}return state},setState:function(next){state=copy(next);seeded=true;try{parent.postMessage({widgetState:state},"*")}catch(e){}try{window.dispatchEvent(new CustomEvent("hatch-widget-state",{detail:{state:state}}))}catch(e){}},submit:function(next){if(next!==undefined){state=copy(next);seeded=true}try{parent.postMessage({widgetState:state,widgetSubmit:true},"*")}catch(e){}try{window.dispatchEvent(new CustomEvent("hatch-widget-state",{detail:{state:state}}))}catch(e){}}}})();</script>`;
+type ThemeSnapshot = {
+  name: string;
+  canvas: string;
+  panel: string;
+  raised: string;
+  high: string;
+  line: string;
+  edge: string;
+  text: string;
+  soft: string;
+  faint: string;
+  bright: string;
+  hue: string;
+  focus: string;
+  good: string;
+  wait: string;
+  bad: string;
+  inkOnHue: string;
+  sans: string;
+  mono: string;
+};
+
+function readTheme(): { cssVars: string; snapshot: ThemeSnapshot } {
+  const cs = getComputedStyle(document.documentElement);
+  const token = (name: string) => cs.getPropertyValue(name).trim();
+  const name = document.documentElement.getAttribute("data-theme") || "tourmaline";
+  const passThrough = [
+    "--canvas", "--panel", "--raised", "--high",
+    "--line", "--edge",
+    "--text", "--soft", "--faint", "--bright",
+    "--hue", "--focus", "--good", "--wait", "--bad", "--ink-on-hue",
+    "--prime-1", "--prime-2", "--prime-3", "--prime",
+    "--soft-fill", "--well", "--glass", "--lift",
+    "--sans", "--mono", "--display", "--title",
+    "--r-s", "--r", "--r-l", "--r-xl",
+  ];
+  const hatchVars: [string, string][] = [
+    ["bg", "--canvas"],
+    ["surface", "--raised"],
+    ["surface-muted", "--panel"],
+    ["text", "--text"],
+    ["muted", "--soft"],
+    ["border", "--edge"],
+    ["accent", "--hue"],
+    ["on-accent", "--ink-on-hue"],
+    ["focus", "--focus"],
+    ["shadow", "--lift"],
+  ];
+  const entries = [
+    ...passThrough.map((k) => [k, token(k)] as const).filter(([, v]) => !!v),
+    ["--accent", token("--hue") || token("--focus")],
+    ...hatchVars.map(([k, from]) => [`--hatch-widget-${k}`, token(from)] as const).filter(([, v]) => !!v),
+  ];
+  const snapshot: ThemeSnapshot = {
+    name,
+    canvas: token("--canvas") || "#0b0f0e",
+    panel: token("--panel") || "#121816",
+    raised: token("--raised") || "#17201d",
+    high: token("--high") || "#313835",
+    line: token("--line") || "rgba(255,247,248,0.09)",
+    edge: token("--edge") || "rgba(255,247,248,0.2)",
+    text: token("--text") || "#fff7f8",
+    soft: token("--soft") || "#d6d3d3",
+    faint: token("--faint") || "#b3b2b1",
+    bright: token("--bright") || "#ffffff",
+    hue: token("--hue") || token("--focus") || "#a5ebcd",
+    focus: token("--focus") || "#ffc0cf",
+    good: token("--good") || "#8fe0bb",
+    wait: token("--wait") || "#fff7f8",
+    bad: token("--bad") || "#ff7d8c",
+    inkOnHue: token("--ink-on-hue") || "#0b0f0e",
+    sans: token("--sans") || "system-ui, sans-serif",
+    mono: token("--mono") || "ui-monospace, monospace",
+  };
+  return { cssVars: entries.map(([k, v]) => `${k}:${v}`).join(";"), snapshot };
 }
 
-/** Policy for an HTML *file* Muse sent (a page, not a widget): its scripts
-    run and it may load https assets, but it stays in an opaque sandbox with
-    no reach into the app. Served from widget:// like widgets — a srcdoc
-    document inherits the window CSP (script-src 'self'), so its inline
-    scripts never ran and the page sat blank white. */
+/** Runs inside the frame before any widget or artifact script:
+    - `window.hatchWidget`: standard Muse state + submit bridge
+    - `window.muse`: interactive artifact bridge (`sendPrompt`/`ask`, `copy`,
+      `download`, `toast`, `theme`, plus state helpers)
+    Tracks real trusted user gestures so an onload script can never spam chat
+    messages or downloads without the user clicking/interacting. */
+function bridge(saved: unknown, theme: ThemeSnapshot): string {
+  const json = JSON.stringify(saved ?? null).replace(/</g, "\\u003c");
+  const themeJson = JSON.stringify(theme).replace(/</g, "\\u003c");
+  return `<script>(function(){if(window.hatchWidget&&window.muse)return;var state=${json};var seeded=state!==null;var lastUser=0;function markUser(e){if(e&&e.isTrusted)lastUser=Date.now()}["pointerdown","mousedown","touchstart","keydown","click","change","input"].forEach(function(ev){addEventListener(ev,markUser,true)});function active(){return Date.now()-lastUser<5000}function copy(v){try{return JSON.parse(JSON.stringify(v))}catch(e){return v}}function post(msg){try{parent.postMessage(msg,"*")}catch(e){}}var api={theme:Object.freeze(${themeJson}),getState:function(defaults){if(!seeded){state=copy(defaults===undefined?{}:defaults);seeded=true}return state},setState:function(next){state=copy(next);seeded=true;post({widgetState:state});try{window.dispatchEvent(new CustomEvent("hatch-widget-state",{detail:{state:state}}))}catch(e){}},submit:function(next){if(next!==undefined){state=copy(next);seeded=true}post({widgetState:state,widgetSubmit:true,userActive:active()});try{window.dispatchEvent(new CustomEvent("hatch-widget-state",{detail:{state:state}}))}catch(e){}},sendPrompt:function(text){var s=String(text==null?"":text).trim();if(!s)return;post({museAction:"prompt",text:s,userActive:active()})},ask:function(text){api.sendPrompt(text)},copy:function(text){post({museAction:"copy",text:String(text==null?"":text),userActive:active()})},download:function(filename,content){post({museAction:"download",filename:String(filename||"artifact.txt"),content:String(content==null?"":content),userActive:active()})},toast:function(text){var s=String(text==null?"":text).trim();if(!s)return;post({museAction:"toast",text:s})}};window.hatchWidget=api;window.muse=api})();</script>`;
+}
+
+/** Policy for an HTML *file* or Artifact Muse sent (a page, not a widget):
+    its scripts run and it may load https assets (Chart.js, ECharts, D3,
+    Mermaid, etc.), still in an opaque sandbox with no reach into the app. */
 const PAGE_POLICY = [
   "default-src 'none'",
   "script-src 'unsafe-inline' https:",
@@ -100,29 +189,31 @@ const PAGE_POLICY = [
 ].join("; ");
 
 /** What goes in before the document: its policy first, so no script of Muse's
-    can run ahead of it, then the state bridge and a base style. The style
-    removes the body margin of a widget and leaves the background clear, so it
-    fills its frame with no light halo; it also maps the app's theme to the
-    --hatch-widget-* variables and html[data-theme]. The document's own styles
-    still win. */
-function head(page: boolean, saved: unknown, doctype: string): string {
+    can run ahead of it, then the theme variables, dark scrollbars, clean low-
+    specificity base styles, and interactive bridges. Document styles still win. */
+function head(page: boolean, fill: boolean, saved: unknown, doctype: string): string {
   const meta = `<meta http-equiv="Content-Security-Policy" content="${page ? PAGE_POLICY : POLICY}">`;
-  const cs = getComputedStyle(document.documentElement);
-  const token = (name: string) => cs.getPropertyValue(name).trim();
-  const vars = [
-    ["bg", "--canvas"],
-    ["surface", "--raised"],
-    ["surface-muted", "--panel"],
-    ["text", "--text"],
-    ["muted", "--soft"],
-    ["border", "--edge"],
-    ["accent", "--focus"],
-    ["on-accent", "--ink-on-hue"],
-    ["focus", "--focus"],
-    ["shadow", "--lift"],
-  ].map(([name, from]) => `--hatch-widget-${name}:${token(from)}`).join(";");
-  const base = `<style>:root{${vars}}${page ? `html{background:${token("--canvas")}` : `html,body{margin:0;padding:0;background:transparent`};color-scheme:dark}</style><script>document.documentElement.setAttribute("data-theme","dark")</script>`;
-  return `${doctype || "<!doctype html>"}${meta}${base}${bridge(saved)}${REPORTER}`;
+  const { cssVars, snapshot } = readTheme();
+  const rootBg = page && fill ? `html{background:${snapshot.canvas};min-height:100%}` : `html,body{margin:0;padding:0;background:transparent}`;
+  const css = [
+    `:root{${cssVars}}`,
+    `html{color-scheme:dark}`,
+    rootBg,
+    `:where(*,*::before,*::after){box-sizing:border-box}`,
+    `:where(body){margin:0;color:var(--text);font:14px/1.55 var(--sans);-webkit-font-smoothing:antialiased}`,
+    `:where(button,input,select,textarea){font:inherit;color:inherit}`,
+    `:where(canvas,svg){max-width:100%}`,
+    `input[type="checkbox"],input[type="radio"]{width:auto;height:auto;flex:none;accent-color:var(--hue);vertical-align:middle}`,
+    `input[type="range"]{accent-color:var(--hue)}`,
+    `::-webkit-scrollbar{width:8px;height:8px}`,
+    `::-webkit-scrollbar-track{background:transparent}`,
+    `::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--text) 18%,transparent);border-radius:999px;border:2px solid transparent;background-clip:padding-box}`,
+    `::-webkit-scrollbar-thumb:hover{background:color-mix(in srgb,var(--text) 32%,transparent);border:2px solid transparent;background-clip:padding-box}`,
+    `::-webkit-scrollbar-corner{background:transparent}`,
+  ].join("");
+  const themeAttr = JSON.stringify(snapshot.name).replace(/</g, "\\u003c");
+  const base = `<style>${css}</style><script>document.documentElement.setAttribute("data-theme","dark");document.documentElement.setAttribute("data-muse-theme",${themeAttr})</script>`;
+  return `${doctype || "<!doctype html>"}${meta}${base}${bridge(saved, snapshot)}${fill ? "" : REPORTER}`;
 }
 
 /** Hands a document over in pieces. Called again each time the frame starts
@@ -163,7 +254,13 @@ export class LiveText {
 
   update(text: string, done: boolean) {
     if (text === this.text && done === this.done) return;
-    // What was finished stays finished: only a changed text starts over.
+    // Whitespace-only settling between live stream and stored history must
+    // never reload a finished interactive widget.
+    if (this.done && done && text.trim() === this.text.trim()) {
+      this.text = text;
+      return;
+    }
+    // What was finished stays finished: only a genuinely changed text starts over.
     const over = this.done;
     this.text = text;
     this.done = done;
@@ -204,7 +301,7 @@ export const fileFeed =
 
 export type FrameOptions = {
   feed: Feed;
-  /** A page may load https assets; a widget has no network. */
+  /** A page/artifact may load https assets; an inline widget has no network. */
   page?: boolean;
   /** Fill the box it is in, instead of growing with its content. */
   fill?: boolean;
@@ -212,14 +309,36 @@ export type FrameOptions = {
   id?: string;
   label: string;
   keep?: Keep;
+  /** Interactive bridge actions (sendPrompt, copy, download, toast). */
+  actions?: FrameActions;
   /** Buttons for the bar above it: [label, action]. */
   tools?: [string, () => void][];
   /** The frame grew or shrank by this much. */
   resized?: (by: number, frame: HTMLElement) => void;
 };
 
-type Live = { frame: HTMLIFrameElement; heard: (data: Heard) => void; stop: () => void; park: () => void; wrap: HTMLElement; near: boolean; left: number };
-type Heard = { loader?: unknown; fed?: unknown; height?: unknown; widgetState?: unknown; widgetSubmit?: unknown };
+type Live = {
+  frame: HTMLIFrameElement;
+  heard: (data: Heard) => void;
+  stop: () => void;
+  park: () => void;
+  wrap: HTMLElement;
+  near: boolean;
+  pinned: boolean;
+  left: number;
+};
+type Heard = {
+  loader?: unknown;
+  fed?: unknown;
+  height?: unknown;
+  widgetState?: unknown;
+  widgetSubmit?: unknown;
+  userActive?: unknown;
+  museAction?: unknown;
+  text?: unknown;
+  filename?: unknown;
+  content?: unknown;
+};
 
 const live = new Set<Live>();
 const heights = new Map<string, number>();
@@ -237,14 +356,14 @@ window.addEventListener("message", (event) => {
 /** Make room: stop what is gone, then what has been off screen longest. */
 function tidy() {
   for (const one of live) if (!one.wrap.isConnected) one.stop();
-  const away = [...live].filter((one) => !one.near).sort((a, b) => a.left - b.left);
+  const away = [...live].filter((one) => !one.near && !one.pinned).sort((a, b) => a.left - b.left);
   while (live.size > MOST_LIVE && away.length) away.shift()!.park();
 }
 
 /** Draws `opts.feed` in a sandboxed frame. The box keeps its height whatever
     happens inside, so nothing around it jumps. */
-export function liveFrame(opts: FrameOptions): HTMLElement {
-  const wrap = h("div", `widget${opts.page ? " is-page" : ""}${opts.fill ? " fill" : ""}`);
+export function liveFrame(opts: FrameOptions): LiveFrameEl {
+  const wrap = h("div", `widget${opts.page ? " is-page" : ""}${opts.fill ? " fill" : ""}`) as LiveFrameEl;
   const box = h("div", "widget-view");
   let height = (opts.id && heights.get(opts.id)) || 0;
   if (!opts.fill) box.style.height = `${height || 160}px`;
@@ -256,6 +375,8 @@ export function liveFrame(opts: FrameOptions): HTMLElement {
   wrap.append(box);
 
   let one: Live | null = null;
+  let lastPromptAt = 0;
+  let lastToastAt = 0;
   const note = (text: string) => {
     one?.stop();
     const line = h("div", "widget-note");
@@ -278,6 +399,7 @@ export function liveFrame(opts: FrameOptions): HTMLElement {
     let run = 0;
     let pushes: number[] = [];
     let frozen = false;
+    let started = false;
 
     /** Hand over the next piece, at most one a frame. */
     const pump = () => {
@@ -312,28 +434,29 @@ export function liveFrame(opts: FrameOptions): HTMLElement {
         in the page, which reloads it. */
     const begin = () => {
       clearTimeout(watch);
+      started = true;
       quit();
       const now = ++run;
       queue = [];
       ended = closed = busy = false;
       fed = held = 0;
       let opened = false;
-      let start = "";
+      let startText = "";
       void (opts.keep ? opts.keep.load().catch(() => null) : Promise.resolve(null)).then((saved) => {
         if (now !== run || one !== me) return;
         const mine = (act: () => void) => () => now === run && one === me && act();
         const open = () => {
           if (opened) return;
           opened = true;
-          const doctype = /^\s*<!doctype[^>]*>/i.exec(start)?.[0] ?? "";
-          queue.push(head(!!opts.page, saved, doctype), start.slice(doctype.length));
+          const doctype = /^\s*<!doctype[^>]*>/i.exec(startText)?.[0] ?? "";
+          queue.push(head(!!opts.page, !!opts.fill, saved, doctype), startText.slice(doctype.length));
         };
         quit = opts.feed({
           write: (text) =>
             mine(() => {
               held += text.length;
               if (opened) queue.push(text);
-              else if ((start += text).length > 200) open();
+              else if ((startText += text).length > 200) open();
               if (opened) pump();
             })(),
           end: mine(() => {
@@ -349,6 +472,10 @@ export function liveFrame(opts: FrameOptions): HTMLElement {
     };
     const start_over = () => {
       wrap.classList.remove("done");
+      started = false;
+      clearTimeout(watch);
+      tries = 0;
+      watch = setTimeout(silent, 5000);
       frame.src = frame.src;
     };
 
@@ -380,7 +507,35 @@ export function liveFrame(opts: FrameOptions): HTMLElement {
       }
       if ("widgetState" in data) {
         const text = JSON.stringify(data.widgetState ?? null);
-        if (text.length <= MOST_STATE) opts.keep?.save(JSON.parse(text), data.widgetSubmit === true);
+        if (text.length <= MOST_STATE) {
+          const flagged = data.widgetSubmit === true && data.userActive !== false;
+          opts.keep?.save(JSON.parse(text), flagged);
+        }
+        return;
+      }
+      if (typeof data.museAction === "string") {
+        const now = Date.now();
+        if (data.museAction === "prompt" && typeof data.text === "string") {
+          const prompt = data.text.trim().slice(0, 4000);
+          if (prompt && data.userActive === true && now - lastPromptAt >= 1500) {
+            lastPromptAt = now;
+            opts.actions?.prompt?.(prompt);
+          }
+        } else if (data.museAction === "copy" && typeof data.text === "string") {
+          if (data.userActive === true && data.text.length <= 2_000_000) {
+            opts.actions?.copy?.(data.text);
+          }
+        } else if (data.museAction === "download" && typeof data.filename === "string" && typeof data.content === "string") {
+          if (data.userActive === true && data.content.length <= 4_000_000) {
+            opts.actions?.download?.(data.filename.slice(0, 120), data.content);
+          }
+        } else if (data.museAction === "toast" && typeof data.text === "string") {
+          const msg = data.text.trim().slice(0, 240);
+          if (msg && now - lastToastAt >= 400) {
+            lastToastAt = now;
+            opts.actions?.toast?.(msg);
+          }
+        }
         return;
       }
       if (typeof data.height === "number" && Number.isFinite(data.height)) resize(data.height);
@@ -394,9 +549,10 @@ export function liveFrame(opts: FrameOptions): HTMLElement {
       if (one === me) one = null;
       frame.remove();
     };
-    const me: Live = { frame, heard, stop, park: stop, wrap, near: true, left: 0 };
+    const me: Live = { frame, heard, stop, park: stop, wrap, near: true, pinned: !!opts.fill, left: 0 };
     // A loader that never answers did not load: once more, then say so.
     const silent = () => {
+      if (one !== me || started) return;
       if (tries++) return note("This did not start.");
       frame.src = frame.src;
       watch = setTimeout(silent, 5000);
@@ -409,6 +565,8 @@ export function liveFrame(opts: FrameOptions): HTMLElement {
     frame.src = convertFileSrc(opts.page ? "page" : "widget", "widget");
     tidy();
   };
+
+  wrap.reload = () => start();
 
   // Started a little before it comes into view, so it is there by then.
   const watcher = new IntersectionObserver(

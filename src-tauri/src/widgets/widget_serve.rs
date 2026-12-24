@@ -23,8 +23,9 @@ use tauri::http::{Request, Response, StatusCode, header};
 
 /// Writes what the chat sends, and says how long each piece took so the chat
 /// can pace itself. Opening the document drops its listeners, so the loader
-/// adds its own again before anything of the page's can run.
-const LOADER: &str = r#"<!doctype html><meta charset="utf-8"><title>Loading</title><script>(function(){var first=true;function take(e){var d=e.data;if(e.source!==parent||!d||typeof d.feed!=="string")return;e.stopImmediatePropagation();var t=performance.now();if(first){first=false;document.open();addEventListener("message",take)}document.write(d.feed);if(d.end){removeEventListener("message",take);document.close()}parent.postMessage({fed:performance.now()-t},"*")}addEventListener("message",take);addEventListener("load",function(){parent.postMessage({loader:true},"*")})})()</script>"#;
+/// adds its own again before anything of the page's can run. `fired` ensures
+/// the loader never re-announces itself after document.close() fires load.
+const LOADER: &str = r#"<!doctype html><meta charset="utf-8"><title>Loading</title><script>(function(){var first=true,fired=false;function take(e){var d=e.data;if(e.source!==parent||!d||typeof d.feed!=="string")return;e.stopImmediatePropagation();var t=performance.now();if(first){first=false;document.open();addEventListener("message",take)}document.write(d.feed);if(d.end){removeEventListener("message",take);document.close()}parent.postMessage({fed:performance.now()-t},"*")}addEventListener("message",take);addEventListener("load",function(){if(!first||fired)return;fired=true;parent.postMessage({loader:true},"*")})})()</script>"#;
 
 /// The widget's own content policy, served with the document. Same rules as
 /// the sandbox's guarded() meta policy: inline scripts and styles only, no
@@ -87,5 +88,10 @@ mod tests {
         let widget = csp(false);
         assert!(widget.contains("connect-src 'none'"));
         assert!(!widget.contains("https:"));
+    }
+
+    #[test]
+    fn loader_announces_once_per_navigation() {
+        assert!(LOADER.contains("if(!first||fired)return;fired=true;"));
     }
 }

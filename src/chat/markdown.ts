@@ -97,7 +97,7 @@ export function linksIn(node: ParentNode): string[] {
     refuses — in the Tauri webview the async write can reject (no focus or
     no permission), and the old code then just relabelled the button
     "Select and copy" without copying anything. */
-async function copyText(text: string): Promise<boolean> {
+export async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
     return true;
@@ -141,7 +141,7 @@ export function copyButton(text: string, label = "Copy"): HTMLButtonElement {
 
 /** Highlighted code and the language used, or null when none fits. A block
     with no language is guessed, when it is short enough to guess quickly. */
-function highlight(code: string, language: string): { node: HTMLElement; language: string } | null {
+export function highlight(code: string, language: string): { node: HTMLElement; language: string } | null {
   try {
     let result: { value: string; language?: string } | null = null;
     if (language && hljs.getLanguage(language)) result = hljs.highlight(code, { language });
@@ -398,12 +398,13 @@ function build(tokens: Token[], parent: Node, open: Open) {
   }
 }
 
-/** Builds a live block (a widget, an html widget, a page, a question), or
-    returns null to show it as plain code. `lang` is the fence's language. */
-export type UiHook = (index: number, source: string, complete: boolean, lang: string) => HTMLElement | null;
+/** Builds a live block (a widget, an artifact, a diagram, a question), or
+    returns null to show it as plain code. `lang` is the fence's language and
+    `info` is the full fence header string (e.g. `artifact title="Demo"`). */
+export type UiHook = (index: number, source: string, complete: boolean, lang: string, info: string) => HTMLElement | null;
 
 /** Fence languages a reply may draw instead of showing as code. */
-export const LIVE = new Set(["widget", "html", "page", "muse-ask"]);
+export const LIVE = new Set(["widget", "html", "page", "artifact", "svg", "mermaid", "muse-ask"]);
 
 /** A fenced block is closed when its last line is a fence of its own. */
 function fenceClosed(raw: string): boolean {
@@ -427,12 +428,13 @@ export function markdown(text: string, open: Open, ui?: UiHook): DocumentFragmen
     plain = [];
   };
   for (const token of tokens) {
-    const lang = token.type === "code" ? ((token as Tokens.Code).lang ?? "").split(/\s/)[0].toLowerCase() : "";
+    const info = token.type === "code" ? ((token as Tokens.Code).lang ?? "").trim() : "";
+    const lang = info ? info.split(/\s/)[0].toLowerCase() : "";
     if (!LIVE.has(lang)) {
       plain.push(token);
       continue;
     }
-    const node = ui(index, (token as Tokens.Code).text, fenceClosed(token.raw), lang);
+    const node = ui(index, (token as Tokens.Code).text, fenceClosed(token.raw), lang, info);
     if (!node) {
       plain.push(token);
       continue;
