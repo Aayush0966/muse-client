@@ -334,19 +334,33 @@ const WORTH_REPORTING: Duration = Duration::from_secs(8);
 const SETTLED: u8 = 3;
 
 /// Feed one sample of the chat into its tab; true when work that took a
-/// while has just finished.
-fn track(tab: &mut Tab, working: bool, now: Instant) -> bool {
-    if working {
-        tab.web_since.get_or_insert(now);
-        tab.idle_samples = 0;
-    } else if let Some(since) = tab.web_since {
-        tab.idle_samples = tab.idle_samples.saturating_add(1);
-        if tab.idle_samples >= SETTLED {
+/// while has just finished. Reconnecting or waiting holds an in-flight run
+/// without starting a fake one on boot.
+fn track(tab: &mut Tab, phase: crate::gateway::progress::Phase, now: Instant) -> bool {
+    match phase {
+        crate::gateway::progress::Phase::Working => {
+            tab.web_since.get_or_insert(now);
+            tab.idle_samples = 0;
+            false
+        }
+        crate::gateway::progress::Phase::WaitingInput | crate::gateway::progress::Phase::Reconnecting => false,
+        crate::gateway::progress::Phase::Error => {
             tab.web_since = None;
-            return now.duration_since(since) >= WORTH_REPORTING;
+            tab.idle_samples = 0;
+            false
+        }
+        crate::gateway::progress::Phase::Idle => {
+            if let Some(since) = tab.web_since {
+                tab.idle_samples = tab.idle_samples.saturating_add(1);
+                if tab.idle_samples >= SETTLED {
+                    tab.web_since = None;
+                    tab.idle_samples = 0;
+                    return now.duration_since(since) >= WORTH_REPORTING;
+                }
+            }
+            false
         }
     }
-    false
 }
 
 /// The user is looking at this tab right now.
@@ -363,10 +377,10 @@ pub(crate) fn watching(app: &AppHandle, id: &str) -> bool {
         && super::in_view(app, &account, id)
 }
 
-fn sample_attention(app: &AppHandle, id: &str, working: bool) {
+fn sample_attention(app: &AppHandle, id: &str, phase: crate::gateway::progress::Phase) {
     let (finished, name) = with(app, |inner| {
         let tab = inner.tabs.entry(id.to_string()).or_default();
-        (track(tab, working, Instant::now()), tab.muse_name.clone())
+        (track(tab, phase, Instant::now()), tab.muse_name.clone())
     })
     .unwrap_or((false, None));
     if finished {
@@ -406,8 +420,8 @@ pub(crate) fn start_monitor(app: AppHandle) {
             for id in ids {
                 let (phase, since, activity, name) = super::gateway::service::status(&app, &id);
                 set_web_status(&app, &id, phase, since, activity, name);
-                sample_attention(&app, &id, phase.active());
-                super::muse_tabs::tick(&app, &id, phase.active());
+                sample_attention(&app, &id, phase);
+                super::muse_tabs::tick(&app, &id, phase.active() || phase == super::gateway::progress::Phase::Reconnecting);
             }
         });
 }
@@ -720,6 +734,9 @@ mod tests {
     #[test]
     fn web_status_tracks_changes_and_preserves_muse_name() {
         let mut inner = Inner::default();
+        assert_eq!(apply_web_status(&mut inner, "acct-1", crate::gateway::progress::Phase::Reconnecting, None, None, None), (true, false));
+        assert!(!inner.tabs["acct-1"].web_working);
+
         assert_eq!(apply_web_status(&mut inner, "acct-1", crate::gateway::progress::Phase::Working, Some(1), None, Some("Veda".into())), (true, true));
         assert_eq!(apply_web_status(&mut inner, "acct-1", crate::gateway::progress::Phase::Working, Some(1), None, None), (false, false));
         assert_eq!(inner.tabs["acct-1"].muse_name.as_deref(), Some("Veda"));
@@ -732,16 +749,24 @@ mod tests {
 
     #[test]
     fn only_work_that_took_a_while_is_reported() {
+        use crate::gateway::progress::Phase;
         let mut tab = Tab::default();
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
-        assert!(!track(&mut tab, true, at(0)));
-        assert!(!track(&mut tab, false, at(20)));
-        assert!(!track(&mut tab, false, at(21)));
-        assert!(track(&mut tab, false, at(22)));
-        assert!(!track(&mut tab, true, at(30)));
-        for second in 31..=33 {
-            assert!(!track(&mut tab, false, at(second)), "a short burst");
+        // Connecting on startup never fakes a finished task when it goes idle.
+        assert!(!track(&mut tab, Phase::Reconnecting, at(0)));
+        assert!(!track(&mut tab, Phase::Reconnecting, at(15)));
+        assert!(!track(&mut tab, Phase::Idle, at(16)));
+        assert!(!track(&mut tab, Phase::Idle, at(17)));
+        assert!(!track(&mut tab, Phase::Idle, at(18)));
+
+        assert!(!track(&mut tab, Phase::Working, at(20)));
+        assert!(!track(&mut tab, Phase::Idle, at(40)));
+        assert!(!track(&mut tab, Phase::Idle, at(41)));
+        assert!(track(&mut tab, Phase::Idle, at(42)));
+        assert!(!track(&mut tab, Phase::Working, at(50)));
+        for second in 51..=53 {
+            assert!(!track(&mut tab, Phase::Idle, at(second)), "a short burst");
         }
     }
 

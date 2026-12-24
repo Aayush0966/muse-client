@@ -20,7 +20,7 @@ export function museStatus(chat: TabStatus | undefined, busy: boolean, asking: b
 /** A status line worth showing: real words, not a code or presence word. */
 function activityPhrase(text: string | null | undefined): string | null {
   const words = text?.trim().replace(/[.…]+$/, "");
-  if (!words || words.length < 3 || /^(working|online|busy|active|thinking)$/i.test(words)) return null;
+  if (!words || words.length < 3 || /^(working|online|busy|active|thinking|pending[ _-]init)$/i.test(words)) return null;
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 

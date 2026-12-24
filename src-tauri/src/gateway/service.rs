@@ -153,6 +153,8 @@ struct Track {
     approvals_read: Option<Instant>,
     approval_modes: HashMap<Option<String>, ApprovalMode>,
     main_session_id: Option<String>,
+    /// Whether `sessions.list` has populated `main_session_id` and thread titles.
+    sessions_primed: bool,
     /// Whether an automatic decision succeeded, until Muse drops the approval.
     approval_attempts: HashMap<String, bool>,
     /// Text waiting to appear in the message box.
@@ -500,7 +502,7 @@ impl Account {
             .change(|t| {
                 if t.main_session_id.is_none() {
                     if let Some(main_id) = progress::main_session_hint(record) {
-                        t.main_session_id = Some(main_id);
+                        learn_main_session(t, main_id);
                     }
                 }
                 let session = progress::resolve_session(record, t.main_session_id.as_deref(), |id| {
@@ -705,42 +707,71 @@ pub(crate) fn context_changed(app: &AppHandle) {
     }
 }
 
+/// Record the account's main session id and fold any status or live draft
+/// that arrived under its raw id before it was recognized as the main chat.
+fn learn_main_session(track: &mut Track, main_id: String) {
+    track.main_session_id = Some(main_id.clone());
+    let main_key = apptools::key(None);
+    if let Some(mut migrated) = track.statuses.remove(&main_id) {
+        migrated.session = None;
+        let newer = track.statuses.get(&main_key).is_none_or(|cur| migrated.at_ms >= cur.at_ms);
+        if newer {
+            track.statuses.insert(main_key, migrated);
+        }
+    }
+    for draft in &mut track.drafts {
+        if draft.session.as_deref() == Some(main_id.as_str()) {
+            draft.session = None;
+        }
+    }
+}
+
+/// Account-level status roll-up: worst open or busy chat wins, subject to
+/// the account's actual connection state.
+fn account_status(track: &mut Track, now: Instant) -> (progress::Phase, Option<i64>, Option<String>, Option<String>) {
+    let mut sessions = track.open.clone();
+    if !sessions.contains(&track.view.session) {
+        sessions.push(track.view.session.clone());
+    }
+    // Chats not open here still count while they report busy,
+    // subject to the account's actual connection state.
+    let mut phases: Vec<progress::Phase> =
+        sessions.iter().map(|s| phase_of(track, s, now).0).collect();
+    if track.statuses.iter().any(|(k, s)| live_busy(track, k, s)) {
+        let extra = progress::derive(track.view.connection, true, false);
+        if !phases.contains(&extra) {
+            phases.push(extra);
+        }
+    }
+    let phase = progress::Phase::worst(phases);
+    let since = if phase.active() || phase == progress::Phase::Reconnecting {
+        track.working_since.values().min().copied()
+    } else {
+        None
+    };
+    let activity = if phase == progress::Phase::Working {
+        track
+            .statuses
+            .iter()
+            .filter(|(k, s)| live_busy(track, k, s))
+            .map(|(_, s)| s)
+            .max_by_key(|s| s.at_ms)
+            .map(|s| s.text.clone())
+    } else {
+        None
+    };
+    (phase, since, activity, track.view.name.clone())
+}
+
 /// For the tab monitor: this account's unified phase (worst chat wins),
 /// when its current run started, activity text, and what it is called.
 /// One derivation feeds sidebar card, header, tab dots and working bar.
 pub(crate) fn status(app: &AppHandle, id: &str) -> (progress::Phase, Option<i64>, Option<String>, Option<String>) {
+    if !signed_in(id) {
+        return (progress::Phase::Idle, None, None, None);
+    }
     existing(app, id)
-        .and_then(|a| {
-            a.change(|t| {
-                let now = Instant::now();
-                let mut sessions = t.open.clone();
-                if !sessions.contains(&t.view.session) {
-                    sessions.push(t.view.session.clone());
-                }
-                // Chats not open here still count while they report busy.
-                let mut phases: Vec<progress::Phase> =
-                    sessions.iter().map(|s| phase_of(t, s, now).0).collect();
-                if t.statuses.iter().any(|(k, s)| live_busy(t, k, s))
-                    && !phases.contains(&progress::Phase::Working)
-                {
-                    phases.push(progress::Phase::Working);
-                }
-                let phase = progress::Phase::worst(phases);
-                let since = if phase.active() {
-                    t.working_since.values().min().copied()
-                } else {
-                    None
-                };
-                let activity = t
-                    .statuses
-                    .iter()
-                    .filter(|(k, s)| live_busy(t, k, s))
-                    .map(|(_, s)| s)
-                    .max_by_key(|s| s.at_ms)
-                    .map(|s| s.text.clone());
-                (phase, since, activity, t.view.name.clone())
-            })
-        })
+        .and_then(|a| a.change(|t| account_status(t, Instant::now())))
         .unwrap_or((progress::Phase::Reconnecting, None, None, None))
 }
 
@@ -751,12 +782,18 @@ fn phase_of(track: &mut Track, session: &Option<String>, now: Instant) -> (progr
     let waiting = *session == track.view.session && !track.view.approvals.is_empty();
     let phase = progress::derive(track.view.connection, working, waiting);
     let key = apptools::key(session.as_deref());
-    if phase.active() {
-        let since = *track.working_since.entry(key).or_insert_with(ops::now_ms);
-        (phase, Some(since))
-    } else {
-        track.working_since.remove(&key);
-        (phase, None)
+    match phase {
+        progress::Phase::Working | progress::Phase::WaitingInput => {
+            let since = *track.working_since.entry(key).or_insert_with(ops::now_ms);
+            (phase, Some(since))
+        }
+        // Keep an existing run timer across a brief disconnect, but never
+        // start a fake run timer just because the app is connecting.
+        progress::Phase::Reconnecting => (phase, track.working_since.get(&key).copied()),
+        progress::Phase::Idle | progress::Phase::Error => {
+            track.working_since.remove(&key);
+            (phase, None)
+        }
     }
 }
 
@@ -777,10 +814,11 @@ fn live_busy(track: &Track, key: &str, status: &progress::Status) -> bool {
     status.busy && ops::now_ms() - status.at_ms < limit && !before_stop(track, key, status.at_ms)
 }
 
-/// A Muse tool still running, not one the user stopped.
+/// A Muse tool still running, recent, and not one the user stopped.
 fn tool_live(track: &Track, entry: &Activity) -> bool {
     entry.source == "muse"
         && entry.state == "running"
+        && (entry.at_ms == 0 || ops::now_ms() - entry.at_ms < STATUS_MS)
         && !before_stop(track, &apptools::key(entry.session.as_deref()), entry.at_ms)
 }
 
@@ -858,21 +896,24 @@ fn working_now(
     let recent = |at: Option<Instant>, span: Duration| at.is_some_and(|at| now.duration_since(at) < span);
     let key = apptools::key(session.as_deref());
     let now_ms = ops::now_ms();
-    // A draft cut off by Stop never finishes in the history: not work.
-    let drafting = messages
-        .last()
-        .is_some_and(|m| !m.done && now_ms - m.at_ms < STATUS_MS && !before_stop(track, &key, m.at_ms))
-        || track.drafts.iter().any(|d| {
-            &d.session == session && progress::draft_live(d, now_ms) && !before_stop(track, &key, d.at_ms)
-        });
-    // A send with no reply yet is still working, however long the answer
-    // takes: the old five-minute cap flipped the status to "Ready" with no
-    // reply and no message, so a stalled run looked finished.
-    let awaiting = replied.is_none() && sent.is_some();
     let status = track.statuses.get(&key);
     let busy = status.is_some_and(|s| live_busy(track, &key, s));
     // Muse said it is idle: the reply is complete, so no settle time.
     let said_idle = status.is_some_and(|s| !s.busy);
+    // A draft cut off by Stop, or an older unfinished history row after Muse
+    // explicitly reported idle, is not active work.
+    let drafting = messages.last().is_some_and(|m| {
+        !m.done
+            && now_ms - m.at_ms < STATUS_MS
+            && !before_stop(track, &key, m.at_ms)
+            && !status.is_some_and(|s| !s.busy && s.at_ms >= m.at_ms + 5_000)
+    }) || track.drafts.iter().any(|d| {
+        &d.session == session && progress::draft_live(d, now_ms) && !before_stop(track, &key, d.at_ms)
+    });
+    // A send with no reply yet is still working, however long the answer
+    // takes: the old five-minute cap flipped the status to "Ready" with no
+    // reply and no message, so a stalled run looked finished.
+    let awaiting = replied.is_none() && sent.is_some();
     // A Muse tool started but not finished yet: the reply may already be
     // done (or old), so this is the only thing saying work is still going.
     // `settle` marks it done when Muse goes idle or the run is stopped.
@@ -1015,8 +1056,8 @@ async fn refresh_background(app: &AppHandle, account: &Account) {
 
 async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
     let mut gateway = account.gateway(app).await?;
-    let (session, limit, named) = account
-        .change(|t| (t.view.session.clone(), t.limit, t.view.name.is_some()))
+    let (session, limit, named, need_sessions) = account
+        .change(|t| (t.view.session.clone(), t.limit, t.view.name.is_some(), !t.sessions_primed))
         .ok_or_else(|| Error::failed("chat", "state unavailable"))?;
     let (messages, newest) = match ops::history(&gateway, session.as_deref(), limit).await {
         // The side chat was deleted somewhere else.
@@ -1045,8 +1086,41 @@ async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
             Err(_) => None,
         }
     };
+    // Learn main_session_id and existing thread titles once on startup before
+    // `chat.subscribe` opens, so session-scoped events never mis-route to main.
+    let sessions_info = if need_sessions {
+        match gateway.call("sessions.list", json!({})).await {
+            Ok(reply) => {
+                let list = reply["sessions"].as_array().into_iter().flatten();
+                let main = list.clone().find_map(|s| {
+                    (s["is_thread"] == false).then(|| s["session_id"].as_str()).flatten().map(String::from)
+                });
+                let titles: Vec<(String, String)> = list
+                    .filter(|s| s["archived"] != Value::Bool(true) && s["is_thread"] == Value::Bool(true))
+                    .filter_map(|s| {
+                        let id = s["session_id"].as_str()?;
+                        let title = s["title"].as_str().filter(|t| !t.is_empty())?;
+                        Some((id.to_string(), title.to_string()))
+                    })
+                    .collect();
+                Some((main, titles))
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     let fresh = account
         .change(|t| {
+            if let Some((main, titles)) = sessions_info {
+                t.sessions_primed = true;
+                if let Some(main_id) = main {
+                    learn_main_session(t, main_id);
+                }
+                for (id, title) in titles {
+                    t.titles.insert(Some(id), title);
+                }
+            }
             // The user switched chats while this was loading.
             if t.view.session != session {
                 return Vec::new();
@@ -2559,7 +2633,10 @@ pub(crate) async fn chat_sessions(app: AppHandle, webview: tauri::Webview) -> st
         .collect();
     let sessions: Vec<Value> = account
         .change(|t| {
-            t.main_session_id = main;
+            t.sessions_primed = true;
+            if let Some(main_id) = main {
+                learn_main_session(t, main_id);
+            }
             for s in &listed {
                 if let (Some(id), Some(title)) = (s["session_id"].as_str(), s["title"].as_str()) {
                     if !title.is_empty() {
@@ -3453,5 +3530,121 @@ mod tests {
             },
         );
         assert!(!is_working(&track, start + SETTLE));
+    }
+
+    #[test]
+    fn reconnecting_does_not_start_run_timer_but_preserves_existing_run() {
+        let now = Instant::now();
+        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
+        track.view.connection = "connecting";
+        assert_eq!(phase_of(&mut track, &None, now), (progress::Phase::Reconnecting, None));
+        assert!(track.working_since.is_empty());
+
+        // Real run starts while online, then briefly disconnects: timer survives.
+        track.view.connection = "online";
+        track.sent = Some(now);
+        let (phase, since) = phase_of(&mut track, &None, now);
+        assert_eq!(phase, progress::Phase::Working);
+        assert!(since.is_some());
+
+        track.view.connection = "offline";
+        assert_eq!(phase_of(&mut track, &None, now), (progress::Phase::Reconnecting, since));
+    }
+
+    #[test]
+    fn learn_main_session_folds_prior_status_and_draft_into_main() {
+        let now_ms = ops::now_ms();
+        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
+        track.statuses.insert(
+            "main-123".into(),
+            progress::Status {
+                busy: true,
+                text: "Thinking".into(),
+                emoji: None,
+                at_ms: now_ms,
+                code: "thinking".into(),
+                session: Some("main-123".into()),
+            },
+        );
+        track.drafts.push(progress::LiveDraft {
+            id: "m1".into(),
+            norm_id: "m1".into(),
+            session: Some("main-123".into()),
+            text: "hi".into(),
+            at_ms: now_ms,
+            done: false,
+        });
+        learn_main_session(&mut track, "main-123".into());
+        assert_eq!(track.main_session_id.as_deref(), Some("main-123"));
+        assert!(!track.statuses.contains_key("main-123"));
+        assert_eq!(track.statuses[&apptools::key(None)].session, None);
+        assert_eq!(track.drafts[0].session, None);
+    }
+
+    #[test]
+    fn stale_history_draft_and_expired_tool_clear_when_idle() {
+        let start = Instant::now();
+        let now_ms = ops::now_ms();
+        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
+        // Unfinished history message from 10 minutes ago (before reboot).
+        track.view.messages = vec![Message {
+            seq: 1,
+            role: "assistant",
+            done: false,
+            text: "half written".into(),
+            at_ms: now_ms - 10 * 60 * 1000,
+            ..Message::default()
+        }];
+        // Before any status arrives, an unfinished recent row still counts as drafting.
+        assert!(is_working(&track, start));
+        // Once the server explicitly reports idle/pending_init after that message, it is not active work.
+        track.statuses.insert(
+            apptools::key(None),
+            progress::Status {
+                busy: false,
+                text: "Pending init".into(),
+                emoji: None,
+                at_ms: now_ms,
+                code: "pending_init".into(),
+                session: None,
+            },
+        );
+        assert!(!is_working(&track, start));
+        // An expired running tool entry (older than STATUS_MS) does not keep working stuck either.
+        track.log.push(Activity {
+            source: "muse".into(),
+            state: "running".into(),
+            at_ms: now_ms - STATUS_MS - 1_000,
+            session: None,
+            ..Activity::default()
+        });
+        assert!(!is_working(&track, start));
+    }
+
+    #[test]
+    fn account_status_respects_connection_state_for_unopened_sessions() {
+        let now = Instant::now();
+        let now_ms = ops::now_ms();
+        let mut track = Track { limit: PAGE_SIZE, open: vec![None], ..Track::default() };
+        track.view.connection = "offline";
+        track.statuses.insert(
+            "side-1".into(),
+            progress::Status {
+                busy: true,
+                text: "Searching".into(),
+                emoji: None,
+                at_ms: now_ms,
+                code: "working".into(),
+                session: Some("side-1".into()),
+            },
+        );
+        let (phase, _, activity, _) = account_status(&mut track, now);
+        assert_eq!(phase, progress::Phase::Reconnecting);
+        assert_eq!(activity, None);
+
+        track.view.connection = "online";
+        let (phase, _, activity, _) = account_status(&mut track, now);
+        assert_eq!(phase, progress::Phase::Working);
+        assert_eq!(activity.as_deref(), Some("Searching"));
     }
 }

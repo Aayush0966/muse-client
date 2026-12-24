@@ -55,7 +55,7 @@ export function onTick(state: WorkState, now: number): { state: WorkState; resyn
 }
 
 /** Words that say "reachable" or "busy" without saying what: not worth a line. */
-const EMPTY = /^(working|busy|active|online|available|thinking|ready|idle)$/i;
+const EMPTY = /^(working|busy|active|online|available|thinking|ready|idle|pending[ _-]init)$/i;
 
 export type StatusLine = { tone: "work" | "wait" | "quiet"; text: string; detail?: string } | null;
 

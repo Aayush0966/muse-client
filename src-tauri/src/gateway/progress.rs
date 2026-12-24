@@ -6,16 +6,19 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Status codes that mean Muse is idle. Anything else the backend
-/// reports is work: a new activity code must never read as "Ready"
+/// Status codes that mean Muse is not running a task. Anything else the
+/// backend reports is work: a new activity code must never read as "Ready"
 /// while Muse is running (that was the sidebar bug).
-/// Presence codes ("online", "available"…) say the Muse is reachable, not
-/// that it is doing anything: reading them as work kept the sidebar on
-/// "Working — online" with a timer while Muse sat idle.
+/// Presence ("online", "available"…), pre-init ("pending_init"…), terminal,
+/// and limit codes say the Muse is idle, booting, or blocked — not actively
+/// working on a task.
 const IDLE: &[&str] = &[
     "", "idle", "done", "ready", "complete", "completed", "finished", "stopped", "cancelled", "canceled", "error",
     "errored", "failed", "aborted", "interrupted", "succeeded", "success", "ended", "terminated", "online",
     "available", "connected", "offline", "away", "inactive", "asleep", "sleeping", "paused", "none", "null",
+    "pending_init", "pending_initialization", "uninitialized", "not_initialized", "not_started", "standby",
+    "disconnected", "suspended", "hibernating", "shutdown", "shut_down", "shutting_down", "not_found",
+    "closed", "exited", "expired", "out_of_credits", "quota_exceeded", "rate_limited", "unknown",
 ];
 
 /// Status words that only mean Muse is writing out its reply text (not running
@@ -77,7 +80,7 @@ impl Phase {
         phases.into_iter().max_by_key(|p| p.rank()).unwrap_or(Phase::Idle)
     }
     pub fn active(self) -> bool {
-        matches!(self, Phase::Working | Phase::WaitingInput | Phase::Reconnecting)
+        matches!(self, Phase::Working | Phase::WaitingInput)
     }
 }
 
@@ -514,9 +517,13 @@ pub fn apply_in(
     let payload = &record["payload"];
     match event {
         "agent.status" => {
-            let code = text(&payload["activity_code"]).unwrap_or_default();
+            let agent_state = text(&payload["status"]).unwrap_or_default();
+            let code = text(&payload["activity_code"]).unwrap_or(agent_state);
             let words = text(&payload["activity_text"]).map(String::from);
-            let busy = status_busy(code, words.as_deref());
+            // A terminal or non-work status ("idle", "completed", "pending_init", ...)
+            // always clears work even if an older activity_code rides along.
+            let state_idle = !agent_state.is_empty() && !code_busy(agent_state);
+            let busy = !state_idle && status_busy(code, words.as_deref());
             // Keep each new thinking line in the timeline, once.
             if busy {
                 if let Some(words) = &words {
@@ -537,12 +544,13 @@ pub fn apply_in(
                     }
                 }
             }
+            let effective = if state_idle { agent_state } else { code };
             *status = Some(Status {
                 busy,
-                text: words.unwrap_or_else(|| pretty(code)),
+                text: words.unwrap_or_else(|| if effective.is_empty() { String::new() } else { pretty(effective) }),
                 emoji: text(&payload["activity_emoji"]).map(String::from),
                 at_ms: now,
-                code: code.to_string(),
+                code: effective.to_string(),
                 session,
             });
             Effect::Show
@@ -551,16 +559,17 @@ pub fn apply_in(
             let task_state = text(&payload["status"]).unwrap_or_default();
             let code = text(&payload["activity_code"]).unwrap_or(task_state);
             let words = text(&payload["activity_text"]).map(String::from);
-            // A terminal task status ("completed", "failed", "errored", ...)
+            // A terminal or non-work task status ("completed", "failed", "pending_init", ...)
             // always ends work even if an older activity_code rides along.
             let task_idle = !task_state.is_empty() && !code_busy(task_state);
             let busy = !task_idle && status_busy(code, words.as_deref());
+            let effective = if task_idle { task_state } else { code };
             *status = Some(Status {
                 busy,
-                text: words.unwrap_or_else(|| pretty(code)),
+                text: words.unwrap_or_else(|| if effective.is_empty() { String::new() } else { pretty(effective) }),
                 emoji: text(&payload["activity_emoji"]).map(String::from),
                 at_ms: now,
-                code: if task_idle { task_state } else { code }.to_string(),
+                code: effective.to_string(),
                 session,
             });
             if busy { Effect::Show } else { Effect::Read }
@@ -667,6 +676,63 @@ mod phase_tests {
     }
 
     #[test]
+    fn pending_init_and_lifecycle_codes_are_not_work() {
+        for code in [
+            "pending_init",
+            "Pending init",
+            "pending-init",
+            "pending_initialization",
+            "uninitialized",
+            "not_initialized",
+            "not_started",
+            "shutdown",
+            "not_found",
+            "out_of_credits",
+            "rate_limited",
+            "disconnected",
+            "standby",
+        ] {
+            assert!(!code_busy(code), "{code} must not count as working");
+        }
+        // agent.status with pending_init (or status overriding stale activity_code) is idle.
+        let (mut status, mut log) = (None, Vec::new());
+        apply(
+            &json!({"event": "agent.status", "payload": {"activity_code": "pending_init"}}),
+            1000,
+            &mut status,
+            &mut log,
+        );
+        assert!(!status.as_ref().unwrap().busy);
+        assert!(log.is_empty(), "pending_init must not add a thinking step");
+
+        apply(
+            &json!({"event": "agent.status", "payload": {"status": "pending_init", "activity_code": "working"}}),
+            1100,
+            &mut status,
+            &mut log,
+        );
+        assert!(!status.as_ref().unwrap().busy);
+
+        // Legacy agent.status with only `status: "working"` still counts as busy.
+        apply(
+            &json!({"event": "agent.status", "payload": {"status": "working"}}),
+            1200,
+            &mut status,
+            &mut log,
+        );
+        assert!(status.as_ref().unwrap().busy);
+
+        // task.status with pending_init on subscribe is idle, not working.
+        apply(
+            &json!({"event": "task.status", "payload": {"status": "pending_init"}}),
+            1300,
+            &mut status,
+            &mut log,
+        );
+        assert!(!status.as_ref().unwrap().busy);
+    }
+
+    #[test]
     fn offline_is_reconnecting_never_idle() {
         assert_eq!(derive("offline", false, false), Phase::Reconnecting);
         assert_eq!(derive("connecting", true, false), Phase::Reconnecting);
@@ -674,6 +740,11 @@ mod phase_tests {
         assert_eq!(derive("online", false, false), Phase::Idle);
         assert_eq!(derive("online", true, false), Phase::Working);
         assert_eq!(derive("online", true, true), Phase::WaitingInput);
+        assert!(!Phase::Reconnecting.active(), "reconnecting alone is not active work");
+        assert!(Phase::Working.active());
+        assert!(Phase::WaitingInput.active());
+        assert!(!Phase::Idle.active());
+        assert!(!Phase::Error.active());
     }
 
     #[test]
