@@ -226,10 +226,13 @@ export default function App() {
         setView("chat");
         return;
       }
-      if (!(e.ctrlKey || e.metaKey)) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
       if (e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPalette((open) => !open);
+      } else if (e.key.toLowerCase() === "w" && view === "chat" && shown?.kind === "page") {
+        e.preventDefault();
+        void invoke("close_tab", { tabId: shown.tab_id }).catch(console.error);
       } else if (/^[1-9]$/.test(e.key) && accounts[Number(e.key) - 1]) {
         e.preventDefault();
         switchTo(accounts[Number(e.key) - 1].id);

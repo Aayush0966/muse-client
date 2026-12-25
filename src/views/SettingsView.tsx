@@ -600,9 +600,17 @@ export function SettingsView({
                     </dt>
                     <dd>Switch account</dd>
                     <dt>
+                      <kbd>Alt 1 to 9</kbd>
+                    </dt>
+                    <dd>Switch open chat tab</dd>
+                    <dt>
                       <kbd>Ctrl Tab</kbd>
                     </dt>
                     <dd>New page beside the chat</dd>
+                    <dt>
+                      <kbd>Ctrl W</kbd>
+                    </dt>
+                    <dd>Close the open page tab</dd>
                     <dt>
                       <kbd>Ctrl Shift M</kbd>
                     </dt>

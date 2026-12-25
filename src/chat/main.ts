@@ -976,8 +976,8 @@ function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolea
   const ran = steps.filter((s) => s.source === "app").map((s) => s.at_ms);
   const shown = messages.filter((m) => {
     if (m.card?.id && latest.get(m.card.id) !== m.seq) return false;
-    // The steps already say what was done; keep the answer only without them.
-    if (m.tool_result !== null) return !ran.some((at) => at <= m.at_ms && m.at_ms - at < 5 * 60_000);
+    // The steps already say what was done; tolerate small clock skew between laptop and server.
+    if (m.tool_result !== null) return !ran.some((at) => Math.abs(m.at_ms - at) < 5 * 60_000);
     // A reply that was only a tool request has nothing to read.
     return m.role === "user" || !!(m.text || m.files.length || m.card || m.html !== null || m.choices.length || m.voices.length);
   });
@@ -1060,7 +1060,7 @@ function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolea
 function resultView(result: string): HTMLElement {
   const node = el("article", "assistant result");
   const details = el("details");
-  const label = result.includes("Work mode rule:") ? "The app reminded Muse to use an app tab" : "The app sent a tool result to Muse";
+  const label = result.includes("Work mode rule") ? "The app reminded Muse to use an app tab" : "The app sent a tool result to Muse";
   details.append(el("summary", "", label), el("pre", "", result));
   node.append(details);
   return node;

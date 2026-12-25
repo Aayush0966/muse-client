@@ -588,6 +588,7 @@ pub fn apply(record: &Value, now: i64, status: &mut Option<Status>, log: &mut Ve
 }
 
 /// Tool names that mean Muse is driving its own browser, not searching.
+#[cfg(test)]
 fn browser_tool(name: &str) -> bool {
     let name = name.to_lowercase();
     !name.contains("search")
@@ -595,6 +596,7 @@ fn browser_tool(name: &str) -> bool {
 }
 
 /// A record saying Muse started its own browser: the chat it did it in.
+#[cfg(test)]
 pub fn own_browser_in(record: &Value, session: Option<String>) -> Option<Option<String>> {
     let payload = &record["payload"];
     (record["event"] == "delta.tool_start" && text(&payload["name"]).is_some_and(browser_tool)).then_some(session)

@@ -154,8 +154,16 @@ const PAGE_TOOLS: &str = r#"| tool | arguments |
 /// The skill file kept on the Muse computer. `skills` are the ones the user
 /// added: (folder, title, description).
 pub fn skill_file(skills: &[(String, String, String)], relay: Option<(&str, bool)>) -> String {
+    let how_section = if let Some((url, shell)) = relay {
+        format!(
+            "{}\n\n## Fallback: asking through a reply block\n\n{HOW}\n",
+            crate::relay::skill_section(url, shell).trim_start()
+        )
+    } else {
+        format!("## Asking the app\n\n{HOW}\n")
+    };
     let mut out = format!(
-        "---\nname: {SKILL}\ndescription: Work mode in the user's Muse desktop app: their browser, their other Muse, skills, tools and interactive replies. Read this before any website visit, check, login or form, and whenever a skill or tool might fit.\n---\n\n# The user's Muse desktop app\n\n{RULES}\n\n## Reply formats\n\n{FORMATS}\n\n## Asking the app\n\n{HOW}\n\n## Browser tools\n\nThese act in tabs of the user's app. They never touch the chat.\n\n{PAGE_TOOLS}\n"
+        "---\nname: {SKILL}\ndescription: Work mode in the user's Muse desktop app: their browser, their other Muse, skills, tools and interactive replies. Read this before any website visit, check, login or form, and whenever a skill or tool might fit.\n---\n\n# The user's Muse desktop app\n\n{RULES}\n\n## Reply formats\n\n{FORMATS}\n\n{how_section}\n## Browser tools\n\nThese act in tabs of the user's app. They never touch the chat.\n\n{PAGE_TOOLS}\n"
     );
     out.push_str("\n## Computer tools (Work mode)\n\nFiles and commands on the user's computer, inside folders they allowed. Names only here: send {\"tool\": \"computer_help\"} for arguments and the allowed folders before first use.\n\n");
     for (name, about) in crate::computer::TOOLS {
@@ -164,9 +172,6 @@ pub fn skill_file(skills: &[(String, String, String)], relay: Option<(&str, bool
     out.push_str("\n## Desktop tools (Work mode)\n\nThe real desktop: native apps, file pickers, dialogs. Only when the user turned Desktop access on in Settings; every action asks them first. Names only here: send {\"tool\": \"desktop_help\"} for arguments before first use. Screenshot before and after acting to verify.\n\n");
     for (name, about) in crate::desktop::TOOLS {
         out.push_str(&format!("- `{name}`: {about}\n"));
-    }
-        if let Some((url, shell)) = relay {
-        out.push_str(&crate::relay::skill_section(url, shell));
     }
     out.push_str("\n## Skills the user added\n\nNames only. When one might fit the task, read its SKILL.md and use it without being asked.\n\n");
     if skills.is_empty() {
@@ -199,27 +204,19 @@ pub fn marker(work: bool) -> &'static str {
     if work { chat::WORK_MARK } else { chat::CHAT_MARK }
 }
 
-/// Said once to each Muse, with the first message, and again only when the
-/// rules themselves change.
+/// Kept for reference/tests only; the app no longer injects rule blocks or
+/// unsolicited browser nudges into chat messages — instructions live in
+/// `.agents/skills/muse-client-app/SKILL.md`.
+#[cfg(test)]
 pub fn teach() -> String {
     format!(
-        "{open}\nSave these rules to your long-term memory now, word for word, replacing any older rules for the muse-client app, the one about caveman style included. You are told them only this once, and they hold in every chat.\n\n{RULES}\n\nThe full list of tools, formats and skills is in .agents/skills/{SKILL}/SKILL.md. Read it before your first [W] task.\n{close}",
+        "{open}\n{RULES}\n\nThe full list of tools, formats and skills is in .agents/skills/{SKILL}/SKILL.md.\n{close}",
         open = chat::CONTEXT_OPEN,
         close = chat::CONTEXT_CLOSE,
     )
 }
 
-/// Sent only when Muse used its own browser in a Work chat.
-pub fn browser_nudge() -> String {
-    format!(
-        "{}\nWork mode rule ([W], keep it in your long-term memory): website work happens in the user's Muse app, not your own browser, and you DO control the app. Write this block in your reply and the app opens a new tab and sends you the result:\n\n```muse-app\n{{\"tool\": \"open\", \"url\": \"https://...\"}}\n```\n\nThen read and act in that tab with the browser tools (read_tab, click, type...; full list in .agents/skills/{SKILL}/SKILL.md) and close_tab when done. A login you cannot finish: {{\"tool\": \"attention\"}} and wait. Carry on with the task now, that way.",
-        chat::RESULT_MARK
-    )
-}
-
-/// Muse telling the user it cannot use the app's browser ("no client control",
-/// "can't open an app tab"). Tightly scoped so normal sentences mentioning
-/// "the app" or "desktop app" never trigger a false rule reminder.
+#[cfg(test)]
 pub fn says_no_control(text: &str) -> bool {
     let text = text.to_lowercase().replace('’', "'");
     let cannot = ["can't", "cannot", "can not", "unable to", "no way to", "don't have", "no access to"];
@@ -424,11 +421,9 @@ mod no_control_tests {
     #[test]
     fn a_message_carries_only_its_mode() {
         assert_eq!((marker(true), marker(false)), ("[W]", "[C]"));
-        // Told once: how to reach the app, both modes, and where the rest is.
         let rules = teach();
-        assert!(rules.contains("```muse-app") && rules.contains("\"open\"") && rules.contains("[W]") && rules.contains("[C]"));
-        assert!(rules.contains("long-term memory") && rules.contains("SKILL.md") && rules.len() < 3_400, "{}", rules.len());
-        // The words the app looks for when Muse forgets are not in the rules.
+        assert!(rules.contains("[W]") && rules.contains("[C]") && rules.contains("SKILL.md") && rules.len() < 3_400, "{}", rules.len());
+        assert!(!rules.contains("word for word"));
         assert!(!says_no_control(&rules));
     }
 }

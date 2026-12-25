@@ -148,7 +148,7 @@ function Toolbar({
           <span className="label">{tab.takeover ? "Hand back" : "Take over"}</span>
         </button>
       )}
-      <button className="icon-button" onClick={() => void invoke("close_tab", { tabId }).catch(console.error)} title="Close this page" aria-label="Close this page">
+      <button className="icon-button" onClick={() => void invoke("close_tab", { tabId }).catch(console.error)} title="Close this page (Ctrl+W)" aria-label="Close this page">
         <Icon name="close" />
       </button>
       <button className="icon-button" onClick={() => onShow(tab.account_id, tab.account_id)} title="Hide pages, back to the chat" aria-label="Hide pages">

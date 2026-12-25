@@ -71,21 +71,31 @@ export function plan<M extends Said>(messages: M[], steps: Step[], busy: boolean
   const close = (last: boolean) => {
     if (!turn.length) return;
     const working = last && busy;
-    const lastAssistant = turn.reduce((at, e, i) => (e.message && e.message.role === "assistant" ? i : at), -1);
+    // A real reply carries text/widget/files/choices — a bare browser_task card
+    // arriving later must never treat the actual text answer as a "passing" note.
+    const hasContent = (m: M) =>
+      !!(m.text.trim() || m.html !== null || m.files.length || m.choices.length || m.voices.length);
+    const lastContentReply = turn.reduce((at, e, i) => (e.message && e.message.role === "assistant" && hasContent(e.message) ? i : at), -1);
     const lastWorkStep = turn.reduce((at, e, i) => (e.step && e.step.source !== "think" ? i : at), -1);
     let trail: Part[] = [];
     const flush = (running: boolean) => {
       if (!trail.length) return;
-      const start = trail[0];
-      items.push({ kind: "trail", id: "note" in start ? `n${start.note.seq}` : start.step.id, parts: trail, running });
+      // Once a turn has finished, omit trails that hold only ephemeral "think"
+      // status snapshots ("is working", "is responding") with no real tool steps
+      // or folded notes — keeps plain Q&A clean.
+      const thinkOnly = !running && trail.every((p) => "step" in p && p.step.source === "think");
+      if (!thinkOnly) {
+        const start = trail[0];
+        items.push({ kind: "trail", id: "note" in start ? `n${start.note.seq}` : start.step.id, parts: trail, running });
+      }
       trail = [];
     };
     const { message, step } = turn[0];
     items.push({ kind: "head", id: message ? `m${message.seq}` : step!.id });
     turn.forEach(({ message, step }, i) => {
-      // Never fold the final assistant reply of a finished turn into the work
-      // box, even when a trailing status ("is responding") lands a moment later.
-      const folded = !!message && passing(message) && (i < lastAssistant || (working && i < lastWorkStep));
+      // Only fold a short passing line into the work box when actual tool work
+      // follows it (and, once done, a later content reply supersedes it).
+      const folded = !!message && passing(message) && i < lastWorkStep && (working || i < lastContentReply);
       if (step && !isAsk(step)) trail.push({ step });
       else if (folded) trail.push({ note: { seq: message.seq, id: message.id, at_ms: message.at_ms, text: plain(message.text) } });
       else {
@@ -93,10 +103,7 @@ export function plan<M extends Said>(messages: M[], steps: Step[], busy: boolean
         items.push(step ? { kind: "ask", step } : { kind: "message", message: message!, first: false });
       }
     });
-    // Drop a trailing think-only tail (e.g. a late "is responding" status)
-    // after the final reply once the turn is finished.
-    const trailingThinkOnly = !working && lastAssistant >= 0 && trail.every((p) => "step" in p && p.step.source === "think");
-    if (!trailingThinkOnly) flush(working);
+    flush(working);
     turn = [];
   };
   let today = "";

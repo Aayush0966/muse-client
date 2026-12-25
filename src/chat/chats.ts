@@ -68,6 +68,7 @@ export function createChats(
   const rename = $<HTMLButtonElement>("chat-rename");
   const remove = $<HTMLButtonElement>("chat-delete");
   let sessions: Session[] = [];
+  let openTabs: ChatTab[] = [];
 
   // The tab strip: every chat open in this account, so a chat left working
   // in the background stays visible and one tap away. Built here because the
@@ -91,17 +92,19 @@ export function createChats(
   }
 
   function drawTabs(tabs: ChatTab[]) {
+    openTabs = tabs;
     strip.hidden = tabs.length < 2;
     if (strip.hidden) return;
     const key = JSON.stringify(tabs.map((t) => [t.session, t.title, t.working, t.phase, t.unread, t.active, t.temporary]));
     if (strip.dataset.key === key) return;
     strip.dataset.key = key;
     strip.replaceChildren(
-      ...tabs.map((tab) => {
+      ...tabs.map((tab, i) => {
         const row = document.createElement("button");
         row.type = "button";
         row.className = tab.temporary ? "chat-tab temporary" : "chat-tab";
         row.setAttribute("aria-current", String(tab.active));
+        if (i < 9) row.title = `${tab.title} (Alt+${i + 1})`;
         const name = document.createElement("span");
         name.className = "chat-tab-name";
         name.textContent = tab.title;
@@ -263,6 +266,25 @@ export function createChats(
     if (event.key === "f" && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
       open();
+      return;
+    }
+    // Alt+1..9 switches open chat tabs inside this Muse (matches Rust on Linux, covers macOS/Windows).
+    if (
+      event.isTrusted &&
+      event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      !event.getModifierState("AltGraph")
+    ) {
+      const m = /^Digit([1-9])$/.exec(event.code) ?? /^([1-9])$/.exec(event.key);
+      if (m) {
+        const target = openTabs[Number(m[1]) - 1];
+        if (target) {
+          event.preventDefault();
+          if (!target.active) void go(target.session);
+        }
+      }
     }
   });
 

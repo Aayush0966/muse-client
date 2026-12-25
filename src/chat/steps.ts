@@ -25,7 +25,10 @@ export const span = (ms: number) => {
   return `${Math.floor(whole / 60)}m ${whole % 60}s`;
 };
 
-const took = (step: Step) => (step.done_ms === null ? "" : span(step.done_ms - step.at_ms));
+const took = (step: Step) => {
+  if (step.source === "think" || step.done_ms === null || step.done_ms <= step.at_ms) return "";
+  return span(step.done_ms - step.at_ms);
+};
 
 export function row(step: Step, open: Set<string>): HTMLElement {
   const more = step.output || step.detail.length > 60;

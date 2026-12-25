@@ -166,9 +166,6 @@ struct Track {
     /// When the user last pressed Stop in each chat (ms), until they send
     /// again. Work reported from before it (and its short wind-down) is over.
     stopped: HashMap<String, i64>,
-    /// When Muse was last told to use an app tab instead of its own
-    /// browser, per chat (ms). At most once every few minutes.
-    nudged: HashMap<String, i64>,
     log: Vec<Activity>,
     log_dirty: bool,
     memory: Memory,
@@ -182,8 +179,6 @@ struct Track {
     context_checked: bool,
     /// `memory` changed and is not saved yet.
     memory_dirty: bool,
-    /// A first-time rule introduction is currently in flight (prevents concurrent double-sends).
-    teaching: bool,
     /// Open chats that are not on screen, by session (None is the main chat).
     chats: HashMap<Option<String>, ChatState>,
     /// Every open chat, in the order opened; the one on screen is in here too.
@@ -499,7 +494,6 @@ impl Account {
 
     /// A record from the live subscription.
     fn observe(&self, app: &AppHandle, record: &Value) -> Effect {
-        let mut own_browser = None;
         let (effect, show) = self
             .change(|t| {
                 if t.main_session_id.is_none() {
@@ -549,7 +543,6 @@ impl Account {
                 let log_before = t.log.len();
                 let mut status = None;
                 let effect = progress::apply_in(record, session.clone(), now_ms, &mut status, &mut t.log);
-                own_browser = progress::own_browser_in(record, session);
                 // A background chat starting or stopping moves its tab dot,
                 // even when nothing on screen changed.
                 let mut show = false;
@@ -591,60 +584,8 @@ impl Account {
         if effect == Effect::Show || show {
             self.publish(app);
         }
-        if let Some(session) = own_browser {
-            nudge_browser(app, self, session);
-        }
         effect
     }
-}
-
-/// How long one reminder to use the app browser holds, per chat.
-const NUDGE_EVERY_MS: i64 = 30 * 60 * 1000;
-
-/// Muse started its own browser in a Work chat. The rules live in its memory
-/// and skill file (no tokens per message); this is the enforcement: one short
-/// correction, sent only when it slips, at most every few minutes per chat.
-fn nudge_browser(app: &AppHandle, account: &Account, session: Option<String>) {
-    if !crate::agents::settings(app).app_tools {
-        return;
-    }
-    let key = apptools::key(session.as_deref());
-    let now = ops::now_ms();
-    let due = account.change(|t| {
-        if !apptools::work_mode(&t.memory, &key) || t.nudged.get(&key).is_some_and(|at| now - at < NUDGE_EVERY_MS) {
-            return false;
-        }
-        t.nudged.insert(key.clone(), now);
-        true
-    });
-    if due != Some(true) {
-        return;
-    }
-    account.log(app, Activity {
-        id: format!("app-{}", &super::conn::request_id()[..12]),
-        session: session.clone(),
-        at_ms: now,
-        done_ms: Some(now),
-        source: "app".into(),
-        name: "browser_rule".into(),
-        title: "Reminded Muse to use an app tab".into(),
-        detail: "Muse opened its own browser in a Work chat".into(),
-        state: "done".into(),
-        ..Activity::default()
-    });
-    let (app, id) = (app.clone(), account.id.clone());
-    tauri::async_runtime::spawn(async move {
-        let Some(account) = existing(&app, &id) else { return };
-        let Ok(gateway) = account.gateway(&app).await else { return };
-        let sent = async {
-            let items = ops::items(&gateway, &apptools::browser_nudge(), &[]).await?;
-            ops::send(&gateway, &saved(&id).node_id, session.as_deref(), items, None).await
-        }
-        .await;
-        if let Err(e) = sent {
-            crate::debug::error(&format!("browser reminder not sent: {e}"));
-        }
-    });
 }
 
 /// Something shown beside the messages changed.
@@ -853,6 +794,38 @@ fn any_working(track: &Track, now: Instant) -> bool {
 }
 
 /// The tab strip: every open chat with its unified phase.
+fn open_tab_at(track: &Track, index: usize) -> Option<Option<String>> {
+    let mut sessions = track.open.clone();
+    if !sessions.contains(&track.view.session) {
+        sessions.push(track.view.session.clone());
+    }
+    sessions.get(index).cloned()
+}
+
+/// Switch to the `index`-th open chat tab (0-based, matching `#chat-tabs`) of
+/// `id`. Returns true if an open chat tab exists at that position.
+#[cfg(target_os = "linux")]
+pub(crate) fn switch_tab(app: &AppHandle, id: &str, index: usize) -> bool {
+    let Some(account) = existing(app, id) else { return false };
+    let (exists, changed) = account
+        .change(|t| {
+            let Some(target) = open_tab_at(t, index) else {
+                return (false, false);
+            };
+            if target == t.view.session {
+                return (true, false);
+            }
+            switch(t, target);
+            (true, true)
+        })
+        .unwrap_or((false, false));
+    if changed {
+        account.publish(app);
+        account.wake.notify_one();
+    }
+    exists
+}
+
 fn tabs(track: &mut Track, now: Instant) -> Vec<ChatTab> {
     let mut sessions = track.open.clone();
     if !sessions.contains(&track.view.session) {
@@ -954,35 +927,8 @@ fn clear_responding_if_replied(track: &mut Track, session: &Option<String>, fres
     }
 }
 
-/// Record that Muse already received the one-time rules if history shows an intro block.
-fn note_taught_in_history(track: &mut Track, messages: &[Message]) {
-    if track.memory.taught.is_empty() && messages.iter().any(|m| m.intro) {
-        track.memory.taught = "sent".into();
-        track.memory_dirty = true;
-    }
-}
-
-/// Decide atomically whether this send should attach the one-time rule introduction.
-/// Once taught (or seen in history, or already being sent concurrently), every
-/// message carries only `[W]` or `[C]`.
-fn claim_teach(track: &mut Track) -> bool {
-    if !track.memory.taught.is_empty() || track.teaching {
-        return false;
-    }
-    let in_history = track.view.messages.iter().any(|m| m.intro)
-        || track.chats.values().any(|c| c.messages.iter().any(|m| m.intro));
-    if in_history {
-        track.memory.taught = "sent".into();
-        track.memory_dirty = true;
-        return false;
-    }
-    track.teaching = true;
-    true
-}
-
 /// Fold a history read into the state; returns the messages that are new.
 fn absorb(track: &mut Track, messages: Vec<Message>, newest: i64, now: Instant) -> Vec<Message> {
-    note_taught_in_history(track, &messages);
     let fresh = fresh_messages(&track.view.messages, track.primed, track.newest, &messages);
     if let Some(baseline) = track.baseline {
         if track.replied.is_none() && messages.iter().any(|m| chat::has_reply(m, baseline)) {
@@ -1045,7 +991,6 @@ async fn refresh_background(app: &AppHandle, account: &Account) {
                         let now = Instant::now();
                         let now_ms = ops::now_ms();
                         let was_working = chat_working(t, &session, now);
-                        note_taught_in_history(t, &messages);
                         let state = t.chats.entry(session.clone()).or_insert_with(ChatState::fresh);
                         let fresh = absorb_state(state, messages, newest, now);
                         if fresh.iter().any(|m| m.role == "assistant" && (m.requests.is_empty() || !m.text.is_empty())) {
@@ -1173,13 +1118,6 @@ async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
         account.persist();
     }
     announce(app, account, &fresh);
-    // Muse went to its own browser, or said it cannot reach the app: both
-    // mean it lost the Work rule. One short correction, with the how.
-    if fresh.iter().any(|m| {
-        m.role == "assistant" && (m.card.as_ref().is_some_and(|c| c.kind == "browser_task") || apptools::says_no_control(&m.text))
-    }) {
-        nudge_browser(app, account, session.clone());
-    }
     if fresh.iter().any(|m| m.role == "user" && m.tool_result.is_none()) {
         account.change(|t| t.rounds = 0);
     }
@@ -1848,41 +1786,17 @@ async fn send_with(
         }
     };
     add(&mut full, &apptools::mentions(mentions));
-    // Muse learns the rules once and remembers them; a message says only
-    // which mode its chat is in. A Work chat without app tools says nothing.
+    // Instructions live in `.agents/skills/muse-client-app/SKILL.md` (synced by
+    // `sync_context`), never injected into chat messages. Each message carries
+    // only `[W]` or `[C]` so Muse knows the chat's mode without rule spam.
     let key = apptools::key(session.as_deref());
     let work = account.change(|t| apptools::work_mode(&t.memory, &key)).unwrap_or(false);
-    let mut taught = None;
     if !work || crate::agents::settings(app).app_tools {
-        if account.change(claim_teach) == Some(true) {
-            let rules = apptools::teach();
-            let mark = apptools::fingerprint(&rules);
-            // The rules point at the skill file, so put it there first.
-            sync_context(app, &account).await;
-            add(&mut full, &rules);
-            taught = Some(mark);
-        }
         add(&mut full, apptools::marker(work));
     }
-    let send_result = async {
-        let items = ops::items(&gateway, &full, uploads).await?;
-        ops::send(&gateway, &saved(id).node_id, session.as_deref(), items, in_reply_to).await
-    }
-    .await;
-    let baseline = match send_result {
-        Ok(baseline) => baseline,
-        Err(err) => {
-            if taught.is_some() {
-                account.change(|t| t.teaching = false);
-            }
-            return Err(err);
-        }
-    };
+    let items = ops::items(&gateway, &full, uploads).await?;
+    let baseline = ops::send(&gateway, &saved(id).node_id, session.as_deref(), items, in_reply_to).await?;
     account.change(|t| {
-        if let Some(mark) = taught {
-            t.memory.taught = mark;
-            t.teaching = false;
-        }
         t.memory_dirty = false;
         t.rounds = 0;
         t.baseline = Some(baseline);
@@ -3902,25 +3816,13 @@ mod tests {
     }
 
     #[test]
-    fn rules_are_taught_only_once_even_across_updates_races_and_history() {
-        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
-        // Fresh Muse: first send claims teaching, a concurrent second send does not.
-        assert!(claim_teach(&mut track));
-        assert!(!claim_teach(&mut track), "concurrent send must not re-send rules");
-        // After first send finishes with any stored marker, rules are never sent again
-        // even if the rules text/fingerprint changes in a later app version.
-        track.teaching = false;
-        track.memory.taught = "older-version-fingerprint".into();
-        assert!(!claim_teach(&mut track), "already-taught Muse must only receive [W] or [C]");
-
-        // If app.json was reset/missing, seeing an intro message in history marks it taught.
-        let mut reset = Track { limit: PAGE_SIZE, ..Track::default() };
-        let mut intro_msg = message(1, "user", true);
-        intro_msg.intro = true;
-        absorb(&mut reset, vec![intro_msg], 1, Instant::now());
-        assert!(!reset.memory.taught.is_empty());
-        assert!(reset.memory_dirty);
-        assert!(!claim_teach(&mut reset), "history intro prevents re-sending rules");
+    fn open_tab_at_matches_chat_tab_strip_order() {
+        let mut track = Track { limit: PAGE_SIZE, open: vec![None, Some("side-1".into())], ..Track::default() };
+        track.view.session = Some("side-2".into());
+        assert_eq!(open_tab_at(&track, 0), Some(None));
+        assert_eq!(open_tab_at(&track, 1), Some(Some("side-1".into())));
+        assert_eq!(open_tab_at(&track, 2), Some(Some("side-2".into())));
+        assert_eq!(open_tab_at(&track, 3), None);
     }
 
     #[test]

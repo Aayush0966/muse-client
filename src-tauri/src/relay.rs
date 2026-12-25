@@ -798,7 +798,7 @@ pub(crate) fn skill_section(url: &str, shell: bool) -> String {
         r#"
 ## Calling the app through the relay
 
-When "Asking the app" above does not reach the app, call it over HTTPS instead. Same tools (browser, ask_muse, computer), same Work mode rules:
+Call the app over HTTPS through the relay (preferred whenever the relay is configured). Same tools (browser, ask_muse, computer), same Work mode rules:
 
 ```
 curl -sS -H @"$HOME/{HEADERS_FILE}" -H 'Content-Type: application/json'   -d '{{"id":"<new id>","tool":"read_tab","params":{{}}}}' {url}/v1/call

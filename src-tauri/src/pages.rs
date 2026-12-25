@@ -465,23 +465,58 @@ pub(crate) fn restore(app: &AppHandle, accounts: &[String]) {
     super::tabs::changed(app);
 }
 
-/// Close a page tab. Its pane falls back to the chat.
+/// Pure helper: given the current `pages` list and a `tab` being closed, return
+/// `(account, neighbor)` where `neighbor` is the next (or previous) remaining
+/// page tab for that same account, or `None` if it was the last one.
+fn neighbor_after_close(pages: &[Page], tab: &str) -> Option<(String, Option<String>)> {
+    let account = pages.iter().find(|p| p.id == tab)?.account.clone();
+    let mine: Vec<&str> = pages.iter().filter(|p| p.account == account).map(|p| p.id.as_str()).collect();
+    let pos = mine.iter().position(|id| *id == tab)?;
+    let remaining: Vec<&str> = mine.into_iter().filter(|id| *id != tab).collect();
+    let next = remaining
+        .get(pos)
+        .or_else(|| pos.checked_sub(1).and_then(|i| remaining.get(i)))
+        .map(|s| (*s).to_string());
+    Some((account, next))
+}
+
+/// Close a page tab. If it was the tab on screen, switch to its neighboring
+/// page tab for that account, or fall back to the chat when none remain.
 pub(crate) fn close(app: &AppHandle, tab: &str) -> Result<(), String> {
     if !is_page_id(tab) {
         return Err("only page tabs can be closed; the chat tab stays".into());
     }
-    let removed = {
+    let (account, next) = {
         let state = app.state::<AppState>();
         let mut pages = state.pages.lock().map_err(|e| e.to_string())?;
-        let before = pages.len();
+        let Some((account, next)) = neighbor_after_close(&pages, tab) else {
+            return Err(format!("no tab {tab}"));
+        };
         pages.retain(|p| p.id != tab);
-        before != pages.len()
+        (account, next)
     };
-    if !removed {
-        return Err(format!("no tab {tab}"));
-    }
+    let was_shown = {
+        let state = app.state::<AppState>();
+        let mut shown = state.shown.lock().map_err(|e| e.to_string())?;
+        if shown.get(&account).map(String::as_str) == Some(tab) {
+            if let Some(ref next_id) = next {
+                shown.insert(account.clone(), next_id.clone());
+            } else {
+                shown.remove(&account);
+            }
+            true
+        } else {
+            false
+        }
+    };
     if let Some(wv) = app.get_webview(&super::webview_label(tab)) {
         wv.close().map_err(|e| e.to_string())?;
+    }
+    if was_shown {
+        if let Some(ref next_id) = next {
+            let _ = wake(app, next_id);
+            super::tabs::seen(app, next_id);
+        }
     }
     super::layout_visible(app)?;
     super::tabs::forget(app, tab);
@@ -661,5 +696,18 @@ mod tests {
         let (create, keep) = merge_restore(pending, &["a".into()], &existing);
         assert!(create.is_empty());
         assert!(keep.is_empty());
+    }
+
+    #[test]
+    fn closing_a_page_tab_focuses_neighbor_in_same_account() {
+        let p = tabs(&[("page-1", "a"), ("page-2", "b"), ("page-3", "a"), ("page-4", "a")]);
+        // Closing first or middle tab selects the next tab in the same account.
+        assert_eq!(neighbor_after_close(&p, "page-1"), Some(("a".into(), Some("page-3".into()))));
+        assert_eq!(neighbor_after_close(&p, "page-3"), Some(("a".into(), Some("page-4".into()))));
+        // Closing last tab selects the previous tab in the same account.
+        assert_eq!(neighbor_after_close(&p, "page-4"), Some(("a".into(), Some("page-3".into()))));
+        // Closing the only tab of an account returns None (falls back to chat).
+        assert_eq!(neighbor_after_close(&p, "page-2"), Some(("b".into(), None)));
+        assert_eq!(neighbor_after_close(&p, "page-99"), None);
     }
 }

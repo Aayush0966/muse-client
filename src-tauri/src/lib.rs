@@ -220,8 +220,8 @@ fn focused_account(app: &tauri::AppHandle) -> Option<String> {
     app.state::<AppState>().visible_ids.lock().ok()?.first().cloned()
 }
 
-/// Intercept Ctrl+Tab across the GTK window (including inside child webviews)
-/// to open a new tab in the focused pane.
+/// Intercept Ctrl+K, Ctrl+1..9, Ctrl+W, Ctrl+Tab, and Alt+1..9 across the GTK
+/// window (including inside child webviews).
 #[cfg(target_os = "linux")]
 fn install_shortcuts(window: &Window) {
     use gtk::gdk;
@@ -235,17 +235,38 @@ fn install_shortcuts(window: &Window) {
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
         let super_key = state.contains(gdk::ModifierType::SUPER_MASK);
         let key = ev.keyval();
-        // Ctrl+K and Ctrl+1..9 belong to the interface even while a page has
-        // the keyboard.
+        // Ctrl+K, Ctrl+1..9, and Ctrl+W belong to the interface even while a
+        // page has keyboard focus.
         if ctrl && !alt && !shift && !super_key {
             if let Some(c) = key.to_unicode() {
                 if c.eq_ignore_ascii_case(&'k') {
                     let _ = app.emit("app://palette", ());
                     return gtk::glib::Propagation::Stop;
                 }
+                if c.eq_ignore_ascii_case(&'w') {
+                    if let Some(tab) = focused_account(&app).and_then(|account| open_page(&app, &account)) {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(e) = pages::close(&handle, &tab) {
+                                crate::debug::error(&format!("Muse: could not close tab: {e}"));
+                            }
+                        });
+                        return gtk::glib::Propagation::Stop;
+                    }
+                }
                 if let Some(n @ 1..=9) = c.to_digit(10) {
                     let _ = app.emit("app://account", n - 1);
                     return gtk::glib::Propagation::Stop;
+                }
+            }
+        }
+        // Alt+1..9 switches open chat tabs inside the active Muse.
+        if alt && !ctrl && !shift && !super_key {
+            if let Some(n @ 1..=9) = key.to_unicode().and_then(|c| c.to_digit(10)) {
+                if let Some(account) = focused_account(&app) {
+                    if gateway::service::switch_tab(&app, &account, (n - 1) as usize) {
+                        return gtk::glib::Propagation::Stop;
+                    }
                 }
             }
         }
