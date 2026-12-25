@@ -85,6 +85,7 @@ const COMMANDS: &[&str] = &[
     "chat_open_file",
     "muse_avatar",
     "muse_usage",
+    "dictate_warm",
     "dictate_start",
     "dictate_stop",
     "call_state",

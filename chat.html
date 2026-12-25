@@ -96,6 +96,37 @@
         <form id="composer">
           <div id="uses" hidden></div>
           <div id="attachments" hidden></div>
+          <div id="voice-card" hidden aria-live="polite">
+            <canvas id="voice-canvas" aria-hidden="true"></canvas>
+            <div class="voice-top">
+              <div id="voice-transcript" class="voice-transcript"></div>
+              <div class="voice-aside">
+                <div class="voice-meta">
+                  <span class="voice-status">
+                    <span id="voice-dot" class="voice-dot" aria-hidden="true"></span>
+                    <span id="voice-status-text"></span>
+                    <span id="voice-timer" hidden>0:00</span>
+                  </span>
+                  <div class="voice-style" role="group" aria-label="Waveform style">
+                    <button type="button" data-voice-style="dots" aria-pressed="true" title="Dot-matrix waveform">Dots</button>
+                    <button type="button" data-voice-style="ascii" aria-pressed="false" title="ASCII waveform">ASCII</button>
+                  </div>
+                </div>
+                <div class="voice-controls">
+                  <button id="voice-cancel" class="voice-btn quiet" type="button" aria-label="Cancel dictation" title="Cancel (Esc)">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17" /></svg>
+                  </button>
+                  <button id="voice-send" class="voice-btn send" type="button" aria-label="Stop and send message" title="Stop and send (Enter)" hidden>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6" /></svg>
+                  </button>
+                  <button id="voice-stop" class="voice-btn stop" type="button" aria-label="Stop dictation" title="Stop and keep text">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2.5" /></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div class="voice-wave-space" aria-hidden="true"></div>
+          </div>
           <textarea id="box" rows="1" aria-label="Message Muse" placeholder="Message Muse"></textarea>
           <div class="actions">
             <button id="attach" class="icon" type="button" aria-label="Attach files" title="Attach files, or paste or drop them">
@@ -125,7 +156,7 @@
                 </button>
                 <button type="button" role="menuitemradio" data-mode="all" aria-checked="false">
                   <b>Approve all in chat</b>
-                  <small>Nothing asks, except deleting, publishing, secret files and changing the system.</small>
+                  <small>Everything in this chat runs without asking (sudo is still refused).</small>
                 </button>
               </div>
             </div>

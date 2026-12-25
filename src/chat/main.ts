@@ -21,6 +21,7 @@ import type { Step } from "./steps";
 import { startTrailClock, trailView } from "./trail";
 import { plan } from "./turns";
 import { createPages } from "./pages";
+import { createVoiceUI, type VoicePhase } from "./voice";
 import { askCard } from "./askcard";
 import { askView, parseAsk } from "./ask";
 import { artifactKind, artifactLabel, artifactTitle, collectArtifacts, type Artifact, type ArtifactKind, writing } from "./page";
@@ -1437,6 +1438,7 @@ function show(next: View) {
   const switched = view !== null && view.session !== next.session;
   const opened = view === null || switched;
   if (switched) {
+    if (dictating) stopDictation(true, false);
     pending = [];
     pageCounts = null;
     dismissedArtifacts.clear();
@@ -1534,59 +1536,190 @@ function stopAll() {
   });
 }
 
-/** The text that was in the box when dictation began; null when not dictating. */
-let dictating: { before: string; stopping: boolean } | null = null;
+/** Active dictation state; null when idle. */
+let dictating: {
+  session: number | null;
+  before: string;
+  spoken: string;
+  stopping: boolean;
+  sendOnDone: boolean;
+  cancelled: boolean;
+} | null = null;
 const mic = $<HTMLButtonElement>("mic");
+const voiceUI = createVoiceUI({
+  card: $("voice-card"),
+  composer: $("composer"),
+  canvas: $<HTMLCanvasElement>("voice-canvas"),
+  transcript: $("voice-transcript"),
+  statusDot: $("voice-dot"),
+  statusText: $("voice-status-text"),
+  timer: $("voice-timer"),
+  styleButtons: [...document.querySelectorAll<HTMLButtonElement>("[data-voice-style]")],
+  cancelButton: $<HTMLButtonElement>("voice-cancel"),
+  sendButton: $<HTMLButtonElement>("voice-send"),
+  stopButton: $<HTMLButtonElement>("voice-stop"),
+  onStop: () => stopDictation(true, false),
+  onCancel: () => stopDictation(false, false),
+  onSend: () => stopDictation(true, true),
+});
+
+function combineDictation(before: string, spoken: string): string {
+  const gap = before && !/\s$/.test(before) && spoken ? " " : "";
+  return before + gap + spoken;
+}
 
 function micState() {
   const live = dictating !== null && !dictating.stopping;
   mic.setAttribute("aria-pressed", String(live));
   mic.setAttribute("aria-label", live ? "Stop dictation" : "Dictate a message");
   mic.disabled = dictating?.stopping ?? false;
-  box.placeholder = live ? "Listening… speak now, tap the mic to stop" : `Message ${museName()}`;
+  if (!dictating) {
+    paintComposer();
+  }
 }
 
-function stopDictation(keep = true) {
-  if (!dictating) return;
-  if (keep) dictating.stopping = true;
-  else {
-    box.value = dictating.before;
-    dictating = null;
-    grow();
-  }
+function finishDictationUI(submitNow: boolean) {
+  const active = dictating;
+  dictating = null;
+  voiceUI.close();
   micState();
-  void invoke("dictate_stop").catch(problem);
+  grow();
+  if (submitNow && active && combineDictation(active.before, active.spoken).trim()) {
+    composer.requestSubmit();
+  } else {
+    box.focus();
+    box.scrollTop = box.scrollHeight;
+  }
 }
+
+function stopDictation(keep = true, sendAfter = false) {
+  if (!dictating) return;
+  if (!keep) {
+    const before = dictating.before;
+    dictating.cancelled = true;
+    dictating = null;
+    box.value = before;
+    keepDraft();
+    voiceUI.close();
+    micState();
+    grow();
+    box.focus();
+    void invoke("dictate_stop").catch(problem);
+    return;
+  }
+  // If the user already has words and wants to send immediately, stop the mic
+  // and submit right away without waiting for end-of-stream tail flush.
+  if (sendAfter && combineDictation(dictating.before, dictating.spoken).trim()) {
+    box.value = combineDictation(dictating.before, dictating.spoken);
+    keepDraft();
+    void invoke("dictate_stop").catch(problem);
+    finishDictationUI(true);
+    return;
+  }
+  dictating.stopping = true;
+  dictating.sendOnDone = sendAfter;
+  voiceUI.setPhase("stopping");
+  micState();
+  void invoke("dictate_stop").catch((e) => {
+    problem(e);
+    finishDictationUI(false);
+  });
+}
+
+// Pre-warm the speech token on mic hover/focus so clicking starts almost instantly.
+const warmMic = () => {
+  if (!dictating && view?.connection === "online") {
+    void invoke("dictate_warm").catch(() => {});
+  }
+};
+mic.addEventListener("pointerenter", warmMic);
+mic.addEventListener("focus", warmMic);
 
 mic.addEventListener("click", (event) => {
   // Only a real click opens the microphone.
   if (!event.isTrusted) return;
-  if (dictating) return stopDictation();
+  if (dictating) return stopDictation(true, false);
   problem(null);
-  dictating = { before: box.value, stopping: false };
+  const before = box.value;
+  dictating = { session: null, before, spoken: "", stopping: false, sendOnDone: false, cancelled: false };
+  voiceUI.open(before);
   micState();
-  box.focus();
-  invoke("dictate_start").catch((e) => {
-    dictating = null;
-    micState();
-    problem(e);
-  });
+  invoke<number>("dictate_start")
+    .then((session) => {
+      if (!dictating || dictating.cancelled) {
+        void invoke("dictate_stop").catch(() => {});
+        return;
+      }
+      dictating.session = session;
+    })
+    .catch((e) => {
+      if (!dictating) return;
+      dictating = null;
+      voiceUI.close();
+      micState();
+      problem(e);
+      box.focus();
+    });
 });
 
-function heard({ text, done, error }: { text: string; done: boolean; error: string | null }) {
-  if (!dictating) return;
-  const gap = dictating.before && !/\s$/.test(dictating.before) && text ? " " : "";
-  box.value = dictating.before + gap + text;
-  if (done) dictating = null;
-  if (error) problem(error);
-  else if (done && !text.trim()) notice("Didn't hear anything — check the microphone and try again.");
-  micState();
-  grow();
-  box.scrollTop = box.scrollHeight;
+function matchesDictationSession(session: number): boolean {
+  if (!dictating) return false;
+  if (dictating.session === null) {
+    dictating.session = session;
+    return true;
+  }
+  return dictating.session === session;
 }
 
-box.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && dictating) stopDictation(false);
+function onDictationPhase({ session, phase }: { session: number; phase: VoicePhase }) {
+  if (!dictating) return;
+  if (session !== 0 && !matchesDictationSession(session)) return;
+  if (phase === "idle") {
+    finishDictationUI(dictating.sendOnDone);
+    return;
+  }
+  if (phase === "stopping") dictating.stopping = true;
+  voiceUI.setPhase(phase);
+  micState();
+}
+
+function onDictationLevel({ session, level, bands }: { session: number; level: number; bands: number[] }) {
+  if (!matchesDictationSession(session)) return;
+  voiceUI.setLevel(level, bands);
+}
+
+function heard({ session, text, done, error }: { session: number; text: string; done: boolean; error: string | null }) {
+  if (!matchesDictationSession(session)) return;
+  dictating!.spoken = text;
+  box.value = combineDictation(dictating!.before, text);
+  keepDraft();
+  voiceUI.setText(text);
+  if (error) problem(error);
+  else if (done && !text.trim() && !dictating!.before.trim()) {
+    notice("Didn't hear anything — check the microphone and try again.");
+  }
+  if (done) {
+    const submitNow = dictating!.sendOnDone && !error;
+    finishDictationUI(submitNow);
+  } else {
+    grow();
+  }
+}
+
+window.addEventListener("keydown", (event) => {
+  if (!dictating) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    stopDictation(false, false);
+  } else if (
+    event.key === "Enter" &&
+    !event.shiftKey &&
+    !event.isComposing &&
+    !(event.target as HTMLElement | null)?.closest("button")
+  ) {
+    event.preventDefault();
+    stopDictation(true, true);
+  }
 });
 // Escape in an empty message box stops Muse, when nothing else is open.
 box.addEventListener("keydown", (event) => {
@@ -1603,8 +1736,9 @@ composer.addEventListener("submit", (event) => {
   event.preventDefault();
   if (dictating) {
     // What is on screen is what gets sent.
-    stopDictation();
+    stopDictation(true, false);
     dictating = null;
+    voiceUI.close();
     micState();
   }
   const text = box.value.trim();
@@ -1866,6 +2000,8 @@ void invoke<CallView | null>("call_state").then(renderCall).catch(() => {});
 void listen<View>("chat://state", (event) => show(event.payload), { target });
 void listen("chat://compose", () => void join().catch(problem), { target });
 void listen<Parameters<typeof heard>[0]>("dictation://text", (event) => heard(event.payload), { target });
+void listen<Parameters<typeof onDictationPhase>[0]>("dictation://state", (event) => onDictationPhase(event.payload), { target });
+void listen<Parameters<typeof onDictationLevel>[0]>("dictation://level", (event) => onDictationLevel(event.payload), { target });
 // A sign-in finished (nothing) or was refused (why).
 void listen<string | null>(
   "chat://signin",
@@ -1883,5 +2019,8 @@ void listen<string | null>(
   },
   { target },
 );
-join().then(() => chats.load(), problem).catch(problem);
+join().then(() => {
+  chats.load();
+  warmMic();
+}, problem).catch(problem);
 box.focus();

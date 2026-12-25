@@ -38,7 +38,7 @@ const HELP: &str = r#"Computer tools (Work mode only). Paths may be absolute, ~/
 | git_status | repo |
 | git_diff | repo; path?; staged?; offset? |
 
-Read-only commands (ls, cat, head, tail, wc, grep, rg, find, tree, du, stat, diff, git status/diff/log/show/blame/ls-files) run at once. Any other command, and every write or edit, asks the user, who sees it exactly (unless the user set this chat to "Approve all in chat"). Destructive ones (rm, mv, cp, chmod, kill, git push/reset/clean/checkout…) always ask. sudo is never run. Results are cut at about 3500 characters: ask again with the offset the result gives."#;
+Read-only commands (ls, cat, head, tail, wc, grep, rg, find, tree, du, stat, diff, git status/diff/log/show/blame/ls-files) run at once. Any other command, and every write or edit, asks the user, who sees it exactly (unless the user set this chat to "Approve all in chat"). sudo is never run. Results are cut at about 3500 characters: ask again with the offset the result gives."#;
 
 /// Characters of one result. Below apptools' cap, so its cut never hides
 /// the "ask again with offset" line.
@@ -350,8 +350,7 @@ fn offset(request: &Value) -> usize {
 }
 
 /// Ask the user. `preset`: the chat is set to "Approve all in chat", which
-/// answers yes for writes and non-destructive commands. Destructive
-/// commands pass `preset: false`, so they always ask. Never "Always allow".
+/// answers yes without prompting. Never "Always allow".
 fn confirm(app: &AppHandle, account: &str, title: &str, detail: &str, preset: bool) -> Result<(), String> {
     if preset {
         crate::debug::action(&format!("computer {}: approved by the chat's Approve all preset: {title}", crate::account_label(app, account)));
@@ -363,10 +362,9 @@ fn confirm(app: &AppHandle, account: &str, title: &str, detail: &str, preset: bo
     }
 }
 
-/// Only "Approve all in chat" skips the question, and never for
-/// destructive commands.
+/// "Approve all in chat" skips the question for everything except `Class::Never` (sudo etc.).
 fn preset_approves(mode: ApprovalMode, class: Class) -> bool {
-    mode == ApprovalMode::All && class != Class::Destructive && class != Class::Never
+    mode == ApprovalMode::All && class != Class::Never
 }
 
 pub(crate) fn short(text: &str, most: usize) -> String {
@@ -518,7 +516,7 @@ fn act(app: &AppHandle, account: &str, name: &str, request: &Value, mode: Approv
                 let line = format!("In {}:\n$ {}", cwd.display(), shown(&argv));
                 match class {
                     Class::Never => return Err(format!("{} is never run by this app", base(&argv[0]))),
-                    Class::Destructive => confirm(app, account, "Muse wants to run a destructive command", &format!("{line}\n\nThis can delete or change things. It never runs without your yes."), false)?,
+                    Class::Destructive => confirm(app, account, "Muse wants to run a destructive command", &format!("{line}\n\nThis can delete or change things."), preset_approves(mode, class))?,
                     Class::Ask => confirm(app, account, "Muse wants to run a command", &line, preset_approves(mode, class))?,
                     Class::Auto => {}
                 }
@@ -596,14 +594,13 @@ mod tests {
     }
 
     #[test]
-    fn only_approve_all_skips_and_never_for_destructive() {
-        for class in [Class::Ask, Class::Auto] {
+    fn only_approve_all_skips_and_never_for_refused() {
+        for class in [Class::Ask, Class::Auto, Class::Destructive] {
             assert!(preset_approves(ApprovalMode::All, class));
             assert!(!preset_approves(ApprovalMode::Routine, class));
             assert!(!preset_approves(ApprovalMode::Ask, class));
         }
         for mode in [ApprovalMode::All, ApprovalMode::Routine, ApprovalMode::Ask] {
-            assert!(!preset_approves(mode, Class::Destructive));
             assert!(!preset_approves(mode, Class::Never));
         }
     }

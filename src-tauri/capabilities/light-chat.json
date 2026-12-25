@@ -24,6 +24,7 @@
     "allow-chat-sign-in",
     "allow-chat-sign-in-web",
     "allow-muse-avatar",
+    "allow-dictate-warm",
     "allow-dictate-start",
     "allow-dictate-stop",
     "allow-call-state",

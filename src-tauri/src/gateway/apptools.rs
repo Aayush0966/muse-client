@@ -3,7 +3,6 @@
 // here. The app runs it (a program on the laptop asks the user first) and
 // sends the result back as a message.
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -61,10 +60,14 @@ pub fn key(session: Option<&str>) -> String {
     session.unwrap_or("main").to_string()
 }
 
+/// Stable 64-bit FNV-1a fingerprint (never changes across Rust releases).
 pub fn fingerprint(text: &str) -> String {
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// The requests in a history read that have not been handled, and the new
@@ -214,12 +217,13 @@ pub fn browser_nudge() -> String {
     )
 }
 
-/// Muse telling the user it cannot use the app ("no client control", "can't
-/// open an app tab"). It can; it forgot how.
+/// Muse telling the user it cannot use the app's browser ("no client control",
+/// "can't open an app tab"). Tightly scoped so normal sentences mentioning
+/// "the app" or "desktop app" never trigger a false rule reminder.
 pub fn says_no_control(text: &str) -> bool {
     let text = text.to_lowercase().replace('’', "'");
     let cannot = ["can't", "cannot", "can not", "unable to", "no way to", "don't have", "no access to"];
-    let app = ["app tab", "muse app", "client control", "the app", "app browser", "your app", "desktop app"];
+    let app = ["app tab", "app browser", "muse app browser", "client control", "browser tab in the app", "open a tab in the app"];
     text.contains("no client control")
         || text.split(['.', '\n', '!', '?']).any(|sentence| {
             cannot.iter().any(|c| sentence.contains(c)) && app.iter().any(|a| sentence.contains(a))
@@ -413,6 +417,8 @@ mod no_control_tests {
         assert!(says_no_control("I don't have access to the Muse app browser."));
         assert!(!says_no_control("Opened boss. Reading the page now."));
         assert!(!says_no_control("I can't find the Week 6 brief on MST."));
+        assert!(!says_no_control("I can't restart the app right now while rebuilding."));
+        assert!(!says_no_control("I don't have access to your desktop app logs."));
     }
 
     #[test]

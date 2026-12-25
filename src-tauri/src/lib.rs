@@ -1150,6 +1150,7 @@ pub fn run() {
             gateway::service::chat_open_file,
             gateway::service::muse_avatar,
             gateway::service::muse_usage,
+            gateway::service::dictate_warm,
             gateway::service::dictate_start,
             gateway::service::dictate_stop,
             gateway::call::call_state,

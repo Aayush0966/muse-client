@@ -215,6 +215,36 @@ pub(crate) fn answer(app: &AppHandle, id: u64, allow: bool, always: bool) {
     changed(app);
 }
 
+/// Immediately approve any local tool requests already waiting for `account`
+/// (called when the user switches a chat to Approve all).
+pub(crate) fn approve_pending_local(app: &AppHandle, account: &str) {
+    let senders: Vec<mpsc::SyncSender<Answer>> = {
+        let state = app.state::<Approvals>();
+        let Ok(mut inner) = state.0.lock() else { return };
+        let mut approved = Vec::new();
+        let mut i = 0;
+        while i < inner.pending.len() {
+            let matches = inner.pending[i].0.account.as_deref() == Some(account)
+                && matches!(inner.pending[i].1, Reply::Local(_));
+            if matches {
+                if let (_, Reply::Local(tx)) = inner.pending.remove(i) {
+                    approved.push(tx);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        approved
+    };
+    if senders.is_empty() {
+        return;
+    }
+    for tx in senders {
+        let _ = tx.try_send(Answer::Once);
+    }
+    changed(app);
+}
+
 fn answer_muse(
     app: &AppHandle,
     request: Request,

@@ -9,7 +9,7 @@
 // while another chat is on screen.
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -182,6 +182,8 @@ struct Track {
     context_checked: bool,
     /// `memory` changed and is not saved yet.
     memory_dirty: bool,
+    /// A first-time rule introduction is currently in flight (prevents concurrent double-sends).
+    teaching: bool,
     /// Open chats that are not on screen, by session (None is the main chat).
     chats: HashMap<Option<String>, ChatState>,
     /// Every open chat, in the order opened; the one on screen is in here too.
@@ -597,7 +599,7 @@ impl Account {
 }
 
 /// How long one reminder to use the app browser holds, per chat.
-const NUDGE_EVERY_MS: i64 = 60 * 1000;
+const NUDGE_EVERY_MS: i64 = 30 * 60 * 1000;
 
 /// Muse started its own browser in a Work chat. The rules live in its memory
 /// and skill file (no tokens per message); this is the enforcement: one short
@@ -952,8 +954,35 @@ fn clear_responding_if_replied(track: &mut Track, session: &Option<String>, fres
     }
 }
 
+/// Record that Muse already received the one-time rules if history shows an intro block.
+fn note_taught_in_history(track: &mut Track, messages: &[Message]) {
+    if track.memory.taught.is_empty() && messages.iter().any(|m| m.intro) {
+        track.memory.taught = "sent".into();
+        track.memory_dirty = true;
+    }
+}
+
+/// Decide atomically whether this send should attach the one-time rule introduction.
+/// Once taught (or seen in history, or already being sent concurrently), every
+/// message carries only `[W]` or `[C]`.
+fn claim_teach(track: &mut Track) -> bool {
+    if !track.memory.taught.is_empty() || track.teaching {
+        return false;
+    }
+    let in_history = track.view.messages.iter().any(|m| m.intro)
+        || track.chats.values().any(|c| c.messages.iter().any(|m| m.intro));
+    if in_history {
+        track.memory.taught = "sent".into();
+        track.memory_dirty = true;
+        return false;
+    }
+    track.teaching = true;
+    true
+}
+
 /// Fold a history read into the state; returns the messages that are new.
 fn absorb(track: &mut Track, messages: Vec<Message>, newest: i64, now: Instant) -> Vec<Message> {
+    note_taught_in_history(track, &messages);
     let fresh = fresh_messages(&track.view.messages, track.primed, track.newest, &messages);
     if let Some(baseline) = track.baseline {
         if track.replied.is_none() && messages.iter().any(|m| chat::has_reply(m, baseline)) {
@@ -1016,6 +1045,7 @@ async fn refresh_background(app: &AppHandle, account: &Account) {
                         let now = Instant::now();
                         let now_ms = ops::now_ms();
                         let was_working = chat_working(t, &session, now);
+                        note_taught_in_history(t, &messages);
                         let state = t.chats.entry(session.clone()).or_insert_with(ChatState::fresh);
                         let fresh = absorb_state(state, messages, newest, now);
                         if fresh.iter().any(|m| m.role == "assistant" && (m.requests.is_empty() || !m.text.is_empty())) {
@@ -1824,9 +1854,9 @@ async fn send_with(
     let work = account.change(|t| apptools::work_mode(&t.memory, &key)).unwrap_or(false);
     let mut taught = None;
     if !work || crate::agents::settings(app).app_tools {
-        let rules = apptools::teach();
-        let mark = apptools::fingerprint(&rules);
-        if account.change(|t| t.memory.taught != mark) == Some(true) {
+        if account.change(claim_teach) == Some(true) {
+            let rules = apptools::teach();
+            let mark = apptools::fingerprint(&rules);
             // The rules point at the skill file, so put it there first.
             sync_context(app, &account).await;
             add(&mut full, &rules);
@@ -1834,12 +1864,26 @@ async fn send_with(
         }
         add(&mut full, apptools::marker(work));
     }
-    let items = ops::items(&gateway, &full, uploads).await?;
-    let baseline = ops::send(&gateway, &saved(id).node_id, session.as_deref(), items, in_reply_to).await?;
+    let send_result = async {
+        let items = ops::items(&gateway, &full, uploads).await?;
+        ops::send(&gateway, &saved(id).node_id, session.as_deref(), items, in_reply_to).await
+    }
+    .await;
+    let baseline = match send_result {
+        Ok(baseline) => baseline,
+        Err(err) => {
+            if taught.is_some() {
+                account.change(|t| t.teaching = false);
+            }
+            return Err(err);
+        }
+    };
     account.change(|t| {
         if let Some(mark) = taught {
             t.memory.taught = mark;
+            t.teaching = false;
         }
+        t.memory_dirty = false;
         t.rounds = 0;
         t.baseline = Some(baseline);
         t.sent = Some(Instant::now());
@@ -1920,6 +1964,9 @@ pub(crate) fn chat_approval_mode(
         return Err("The active chat changed. Choose a preset in the current chat.".into());
     }
     account.persist();
+    if mode == ApprovalMode::All {
+        crate::approvals::approve_pending_local(&app, &account.id);
+    }
     account.publish(&app);
     account.wake.notify_one();
     Ok(())
@@ -2428,7 +2475,7 @@ pub(crate) async fn chat_stop(app: AppHandle, webview: tauri::Webview) -> std::r
     });
     account.publish(&app);
     account.wake.notify_one();
-    stop_mic(&app);
+    stop_mic_for_call(&app);
     let shell_app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _ = shell_app;
@@ -2887,27 +2934,70 @@ pub(crate) async fn muse_avatar(webview: tauri::Webview, account: Option<String>
     Ok(tauri::ipc::Response::new(bytes))
 }
 
-/// The one recording there can be: whose, and how to end it.
+/// The one recording there can be: session id, whose, and how to end it.
+struct ActiveMic {
+    session: u64,
+    account: String,
+    _stop: std::sync::mpsc::Sender<()>,
+}
+
 #[derive(Default)]
-pub(crate) struct Mic(Mutex<Option<(String, std::sync::mpsc::Sender<()>)>>);
+pub(crate) struct Mic(Mutex<Option<ActiveMic>>);
+
+static NEXT_MIC_SESSION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize, Clone)]
 struct Heard {
+    session: u64,
     text: String,
     done: bool,
     error: Option<String>,
 }
 
+#[derive(Serialize, Clone)]
+struct MicPhase {
+    session: u64,
+    /// "connecting", "listening", "stopping" or "idle"
+    phase: &'static str,
+}
+
+#[derive(Serialize, Clone)]
+struct MicLevel {
+    session: u64,
+    level: f32,
+    bands: [f32; super::dictation::METER_BANDS],
+}
+
 /// Close the microphone; the words still on their way arrive afterwards.
-fn stop_mic(app: &AppHandle) {
+fn stop_mic(app: &AppHandle) -> Option<(u64, String)> {
+    app.state::<Mic>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|mut mic| mic.take().map(|m| (m.session, m.account)))
+}
+
+/// Close the microphone only if it still belongs to `session`.
+fn stop_mic_if(app: &AppHandle, session: u64) {
     if let Ok(mut mic) = app.state::<Mic>().0.lock() {
-        // Dropping the sender ends the recording.
-        mic.take();
+        if mic.as_ref().is_some_and(|m| m.session == session) {
+            mic.take();
+        }
     }
 }
 
+fn is_mic_session(app: &AppHandle, session: u64) -> bool {
+    app.state::<Mic>()
+        .0
+        .lock()
+        .is_ok_and(|mic| mic.as_ref().is_some_and(|m| m.session == session))
+}
+
 pub(crate) fn stop_mic_for_call(app: &AppHandle) {
-    stop_mic(app);
+    if let Some((session, id)) = stop_mic(app) {
+        let target = EventTarget::webview(crate::webview_label(&id));
+        let _ = app.emit_to(target, "dictation://state", MicPhase { session, phase: "stopping" });
+    }
 }
 
 /// The microphone never stays open for a chat that is not on screen.
@@ -2916,59 +3006,199 @@ pub(crate) fn mic_only_for(app: &AppHandle, on_screen: &[String]) {
         .state::<Mic>()
         .0
         .lock()
-        .is_ok_and(|mic| mic.as_ref().is_some_and(|(id, _)| !on_screen.contains(id)));
+        .is_ok_and(|mic| mic.as_ref().is_some_and(|m| !on_screen.contains(&m.account)));
     if hidden {
-        stop_mic(app);
+        if let Some((session, id)) = stop_mic(app) {
+            let target = EventTarget::webview(crate::webview_label(&id));
+            let _ = app.emit_to(target, "dictation://state", MicPhase { session, phase: "stopping" });
+        }
     }
 }
 
+/// Pre-warm the speech client & short-lived dictation token in the background
+/// (triggered on mic hover/focus or chat open) so clicking mic starts fast.
 #[tauri::command]
-pub(crate) async fn dictate_start(app: AppHandle, webview: tauri::Webview) -> std::result::Result<(), String> {
+pub(crate) async fn dictate_warm(webview: tauri::Webview) -> std::result::Result<(), String> {
     let id = own(&webview)?;
-    let cookies = login::header(&login::load(&cookie_file(&id)).map_err(text)?);
-    let (audio, pieces) = tokio::sync::mpsc::unbounded_channel();
-    let (stop, stopped) = std::sync::mpsc::channel();
-    let (ready, opened) = tokio::sync::oneshot::channel();
-    // Replacing an earlier recording ends it.
-    *app.state::<Mic>().0.lock().map_err(|e| e.to_string())? = Some((id.clone(), stop));
-    let stats = std::sync::Arc::new(super::dictation::MicStats::default());
-    super::dictation::record(audio, stopped, ready, stats.clone());
-    if let Err(error) = opened.await.map_err(|e| e.to_string())? {
-        stop_mic(&app);
-        return Err(error.to_string());
-    }
+    let Ok(jar) = login::load(&cookie_file(&id)) else { return Ok(()) };
+    let cookies = login::header(&jar);
     tauri::async_runtime::spawn(async move {
-        let target = EventTarget::webview(crate::webview_label(&id));
-        let say = |text: &str, done: bool, error: Option<String>| {
-            let _ = app.emit_to(target.clone(), "dictation://text", Heard { text: text.to_string(), done, error });
-        };
-        let mut so_far = String::new();
-        let result = super::dictation::transcribe(&cookies, pieces, |words| {
-            so_far = words.to_string();
-            say(words, false, None);
-        })
-        .await;
-        crate::debug::event("dictation", &format!("finished: {} chars, {}", so_far.len(), stats.summary()));
-        match result {
-            Ok(words) => {
-                // Nothing heard: say why instead of silently doing nothing.
-                let error = if words.trim().is_empty() { stats.verdict() } else { None };
-                say(&words, true, error);
-            }
-            Err(error) => {
-                crate::debug::error(&format!("Muse dictation failed: {error}"));
-                stop_mic(&app);
-                say(&so_far, true, Some(error.to_string()));
-            }
-        }
+        super::dictation::warm_token(&id, &cookies).await;
     });
     Ok(())
 }
 
 #[tauri::command]
+pub(crate) async fn dictate_start(app: AppHandle, webview: tauri::Webview) -> std::result::Result<u64, String> {
+    let id = own(&webview)?;
+    let cookies = login::header(&login::load(&cookie_file(&id)).map_err(text)?);
+    let (audio, pieces) = tokio::sync::mpsc::unbounded_channel();
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let (ready, opened) = tokio::sync::oneshot::channel();
+    let session = NEXT_MIC_SESSION.fetch_add(1, Ordering::Relaxed);
+    // Replacing an earlier recording ends it cleanly.
+    let replaced = {
+        let state = app.state::<Mic>();
+        let mut guard = state.0.lock().map_err(|e| e.to_string())?;
+        guard.replace(ActiveMic { session, account: id.clone(), _stop: stop })
+    };
+    if let Some(old) = replaced {
+        let old_target = EventTarget::webview(crate::webview_label(&old.account));
+        let _ = app.emit_to(old_target, "dictation://state", MicPhase { session: old.session, phase: "stopping" });
+    }
+    let target = EventTarget::webview(crate::webview_label(&id));
+    let _ = app.emit_to(target.clone(), "dictation://state", MicPhase { session, phase: "connecting" });
+
+    let stats = std::sync::Arc::new(super::dictation::MicStats::default());
+    let meter = std::sync::Arc::new(super::dictation::MicMeter::default());
+    // Open the microphone and connect to the speech service in parallel so
+    // startup is as fast as possible and never blocks the UI on either step.
+    super::dictation::record(audio, stopped, ready, stats.clone(), meter.clone());
+
+    let app_run = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mic_ok = Arc::new(AtomicBool::new(false));
+        let asr_ok = Arc::new(AtomicBool::new(false));
+        let mic_failed = Arc::new(AtomicBool::new(false));
+
+        let emit_phase = |app: &AppHandle, target: &EventTarget, phase: &'static str| {
+            let _ = app.emit_to(target.clone(), "dictation://state", MicPhase { session, phase });
+        };
+
+        // Stream live 16-band audio levels at ~30 fps while this session is active.
+        let level_meter = meter.clone();
+        let level_app = app_run.clone();
+        let level_target = target.clone();
+        let level_task = tauri::async_runtime::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(33));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if !is_mic_session(&level_app, session) {
+                    break;
+                }
+                if level_meter.is_live() {
+                    let (level, bands) = level_meter.snapshot();
+                    let _ = level_app.emit_to(level_target.clone(), "dictation://level", MicLevel { session, level, bands });
+                }
+            }
+        });
+
+        // Watch microphone open result concurrently with speech-service connect.
+        let open_app = app_run.clone();
+        let open_target = target.clone();
+        let open_mic_ok = mic_ok.clone();
+        let open_asr_ok = asr_ok.clone();
+        let open_mic_failed = mic_failed.clone();
+        let open_task = tauri::async_runtime::spawn(async move {
+            match opened.await {
+                Ok(Ok(())) => {
+                    open_mic_ok.store(true, Ordering::Release);
+                    if open_asr_ok.load(Ordering::Acquire) && is_mic_session(&open_app, session) {
+                        let _ = open_app.emit_to(open_target, "dictation://state", MicPhase { session, phase: "listening" });
+                    }
+                    Ok(())
+                }
+                Ok(Err(error)) => {
+                    open_mic_failed.store(true, Ordering::Release);
+                    stop_mic_if(&open_app, session);
+                    Err(error.to_string())
+                }
+                Err(_) => {
+                    open_mic_failed.store(true, Ordering::Release);
+                    stop_mic_if(&open_app, session);
+                    Err("microphone initialization ended unexpectedly".into())
+                }
+            }
+        });
+
+        let ready_app = app_run.clone();
+        let ready_target = target.clone();
+        let ready_mic_ok = mic_ok.clone();
+        let ready_asr_ok = asr_ok.clone();
+        let mut so_far = String::new();
+        let mut mic_open_error: Option<String> = None;
+        let result = {
+            let transcribe_fut = super::dictation::transcribe_live(
+                Some(&id),
+                &cookies,
+                pieces,
+                move || {
+                    ready_asr_ok.store(true, Ordering::Release);
+                    if ready_mic_ok.load(Ordering::Acquire) && is_mic_session(&ready_app, session) {
+                        let _ = ready_app.emit_to(ready_target.clone(), "dictation://state", MicPhase { session, phase: "listening" });
+                    }
+                },
+                |words| {
+                    so_far = words.to_string();
+                    let _ = app_run.emit_to(
+                        target.clone(),
+                        "dictation://text",
+                        Heard { session, text: words.to_string(), done: false, error: None },
+                    );
+                },
+            );
+
+            tokio::pin!(open_task);
+            tokio::pin!(transcribe_fut);
+            let res = loop {
+                tokio::select! {
+                    open_res = &mut open_task, if mic_open_error.is_none() && !mic_ok.load(Ordering::Acquire) => {
+                        if let Ok(Err(err)) = open_res {
+                            mic_open_error = Some(err);
+                            break Err(Error::failed("dictation", mic_open_error.clone().unwrap_or_default()));
+                        }
+                    }
+                    res = &mut transcribe_fut => break res,
+                }
+            };
+            open_task.abort();
+            res
+        };
+
+        level_task.abort();
+        stop_mic_if(&app_run, session);
+        crate::debug::event("dictation", &format!("finished: {} chars, {}", so_far.len(), stats.summary()));
+        if let Some(err) = mic_open_error {
+            crate::debug::error(&format!("Muse dictation mic open failed: {err}"));
+            let _ = app_run.emit_to(target.clone(), "dictation://text", Heard { session, text: so_far, done: true, error: Some(err) });
+            emit_phase(&app_run, &target, "idle");
+            return;
+        }
+        if mic_failed.load(Ordering::Acquire) {
+            emit_phase(&app_run, &target, "idle");
+            return;
+        }
+        match result {
+            Ok(words) => {
+                // Nothing heard: say why instead of silently doing nothing.
+                let error = if words.trim().is_empty() { stats.verdict() } else { None };
+                let _ = app_run.emit_to(target.clone(), "dictation://text", Heard { session, text: words, done: true, error });
+            }
+            Err(error) => {
+                crate::debug::error(&format!("Muse dictation failed: {error}"));
+                let _ = app_run.emit_to(
+                    target.clone(),
+                    "dictation://text",
+                    Heard { session, text: so_far, done: true, error: Some(error.to_string()) },
+                );
+            }
+        }
+        emit_phase(&app_run, &target, "idle");
+    });
+    Ok(session)
+}
+
+#[tauri::command]
 pub(crate) async fn dictate_stop(app: AppHandle, webview: tauri::Webview) -> std::result::Result<(), String> {
-    own(&webview)?;
-    stop_mic(&app);
+    let id = own(&webview)?;
+    if let Some((session, stopped_id)) = stop_mic(&app) {
+        let target = EventTarget::webview(crate::webview_label(&stopped_id));
+        let _ = app.emit_to(target, "dictation://state", MicPhase { session, phase: "stopping" });
+    } else {
+        let target = EventTarget::webview(crate::webview_label(&id));
+        let _ = app.emit_to(target, "dictation://state", MicPhase { session: 0, phase: "idle" });
+    }
     Ok(())
 }
 
@@ -3669,6 +3899,28 @@ mod tests {
         let (phase, _, activity, _) = account_status(&mut track, now);
         assert_eq!(phase, progress::Phase::Working);
         assert_eq!(activity.as_deref(), Some("Searching"));
+    }
+
+    #[test]
+    fn rules_are_taught_only_once_even_across_updates_races_and_history() {
+        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
+        // Fresh Muse: first send claims teaching, a concurrent second send does not.
+        assert!(claim_teach(&mut track));
+        assert!(!claim_teach(&mut track), "concurrent send must not re-send rules");
+        // After first send finishes with any stored marker, rules are never sent again
+        // even if the rules text/fingerprint changes in a later app version.
+        track.teaching = false;
+        track.memory.taught = "older-version-fingerprint".into();
+        assert!(!claim_teach(&mut track), "already-taught Muse must only receive [W] or [C]");
+
+        // If app.json was reset/missing, seeing an intro message in history marks it taught.
+        let mut reset = Track { limit: PAGE_SIZE, ..Track::default() };
+        let mut intro_msg = message(1, "user", true);
+        intro_msg.intro = true;
+        absorb(&mut reset, vec![intro_msg], 1, Instant::now());
+        assert!(!reset.memory.taught.is_empty());
+        assert!(reset.memory_dirty);
+        assert!(!claim_teach(&mut reset), "history intro prevents re-sending rules");
     }
 
     #[test]

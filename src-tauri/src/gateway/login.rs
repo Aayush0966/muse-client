@@ -114,8 +114,9 @@ pub fn write_private(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result
     if let Some(dir) = path.parent() {
         private_dir(dir)?;
     }
-    let temporary = path.with_extension("tmp");
-    let _ = fs::remove_file(&temporary);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", &super::conn::request_id()[..8]));
+    let temporary = path.with_file_name(name);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -123,8 +124,16 @@ pub fn write_private(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(&temporary)?.write_all(contents.as_ref())?;
-    fs::rename(temporary, path)
+    let write = options.open(&temporary).and_then(|mut f| f.write_all(contents.as_ref()));
+    if let Err(err) = write {
+        let _ = fs::remove_file(&temporary);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// A browser keeps its database locked, so read a copy of it.
