@@ -204,11 +204,20 @@ pub(crate) fn open(
 pub(crate) fn open_blank(app: &AppHandle, account: &str) -> Result<String, String> {
     let account = super::sanitize_id(account);
     let below = shown_tab(app, &account);
+    let theme = super::sanitize_id(&super::agents::settings(app).theme);
+    let url = if theme == "wallpaper" {
+        match super::wallpaper::compact_query(app) {
+            Some(c) => format!("newtab.html?theme={theme}&c={c}"),
+            None => format!("newtab.html?theme={theme}"),
+        }
+    } else {
+        format!("newtab.html?theme={theme}")
+    };
     open_url(
         app,
         &account,
         // Its own profile, so it cannot read the theme: it is told.
-        WebviewUrl::App(format!("newtab.html?theme={}", super::sanitize_id(&super::agents::settings(app).theme)).into()),
+        WebviewUrl::App(url.into()),
         None,
         true,
         Some(&below),
