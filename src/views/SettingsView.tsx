@@ -1,10 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { Page, Segmented, Switch } from "../components/bits";
-import { useCommand } from "../hooks";
+import { useCommand, useTauriEvent } from "../hooks";
 import { Accounts } from "./Accounts";
 import type { Account, RelayView, Settings, UpdateState } from "../types";
-import { themeOf, THEMES } from "../theme";
+import {
+  applyCustomWallpaperFile,
+  KEY_WALLPAPER,
+  loadWallpaperTheme,
+  syncWallpaperTheme,
+  themeOf,
+  THEMES,
+  type WallpaperTheme,
+} from "../theme";
 import { KEYS } from "../approval";
 
 /** Every section below, in order; the names are what the docs call them. */
@@ -341,9 +349,52 @@ export function SettingsView({
   onDebug: () => void;
 }) {
   const [settings, refresh] = useCommand<Settings>("get_settings", {}, "settings://changed");
+  const [wallpaper, setWallpaper] = useState<WallpaperTheme | null>(() => loadWallpaperTheme());
+  const [syncingWallpaper, setSyncingWallpaper] = useState(false);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  useTauriEvent<WallpaperTheme>("theme://wallpaper", (palette) => setWallpaper(palette));
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === KEY_WALLPAPER) setWallpaper(loadWallpaperTheme());
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
   const save = (patch: Partial<Settings>) =>
     settings ? invoke("set_settings", { settings: { ...settings, ...patch } }).then(refresh) : Promise.resolve();
   const change = (patch: Partial<Settings>) => void save(patch).catch(console.error);
+  const baseName = (path: string | null) => (path ? path.split(/[\\/]/).pop() || path : "");
+  const wallpaperLabel = !wallpaper
+    ? "Default adaptive palette"
+    : wallpaper.source === "matugen"
+      ? `Matched via matugen${wallpaper.wallpaper ? ` · ${baseName(wallpaper.wallpaper)}` : ""}`
+      : wallpaper.source === "pywal"
+        ? `Matched from pywal colors${wallpaper.wallpaper ? ` · ${baseName(wallpaper.wallpaper)}` : ""}`
+        : wallpaper.source === "image"
+          ? `Matched from wallpaper${wallpaper.wallpaper ? ` · ${baseName(wallpaper.wallpaper)}` : ""}`
+          : wallpaper.source === "custom"
+            ? `Matched from picked image${wallpaper.wallpaper ? ` · ${wallpaper.wallpaper}` : ""}`
+            : "Default adaptive palette";
+  const onSyncWallpaper = () => {
+    if (syncingWallpaper) return;
+    setSyncingWallpaper(true);
+    void syncWallpaperTheme()
+      .then((next) => {
+        if (next) setWallpaper(next);
+      })
+      .finally(() => setSyncingWallpaper(false));
+  };
+  const onPickWallpaper = (file: File | undefined) => {
+    if (!file) return;
+    setSyncingWallpaper(true);
+    void applyCustomWallpaperFile(file)
+      .then((next) => setWallpaper(next))
+      .catch(console.error)
+      .finally(() => {
+        setSyncingWallpaper(false);
+        if (fileRef.current) fileRef.current.value = "";
+      });
+  };
 
   return (
     <Page
@@ -375,6 +426,37 @@ export function SettingsView({
                     );
                   })}
                 </div>
+                {themeOf(settings.theme) === "wallpaper" && (
+                  <div className="wallpaper-bar">
+                    <div className="wallpaper-swatches" aria-hidden="true">
+                      {[
+                        wallpaper?.canvas ?? "#0d1015",
+                        wallpaper?.primary ?? "#8eb8ff",
+                        wallpaper?.secondary ?? "#9ce0d0",
+                        wallpaper?.tertiary ?? "#c5d9ff",
+                        wallpaper?.text ?? "#eef2f8",
+                      ].map((hex, i) => (
+                        <span key={i} className="wallpaper-swatch" style={{ background: hex }} />
+                      ))}
+                    </div>
+                    <span className="wallpaper-meta">{wallpaperLabel}</span>
+                    <div className="wallpaper-actions">
+                      <button type="button" className="button quiet" disabled={syncingWallpaper} onClick={onSyncWallpaper}>
+                        {syncingWallpaper ? "Syncing…" : "Sync wallpaper"}
+                      </button>
+                      <button type="button" className="button quiet" disabled={syncingWallpaper} onClick={() => fileRef.current?.click()}>
+                        Pick image…
+                      </button>
+                      <input
+                        ref={fileRef}
+                        type="file"
+                        accept="image/*"
+                        hidden
+                        onChange={(e) => onPickWallpaper(e.target.files?.[0])}
+                      />
+                    </div>
+                  </div>
+                )}
               </section>
             )}
             {settings && (

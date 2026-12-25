@@ -39,6 +39,8 @@ const COMMANDS: &[&str] = &[
     "set_skill_enabled",
     "get_settings",
     "set_settings",
+    "get_wallpaper_theme",
+    "refresh_wallpaper_theme",
     "open_agent_folder",
     "subscribe",
     "send_message",

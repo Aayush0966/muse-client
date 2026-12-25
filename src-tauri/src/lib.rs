@@ -43,6 +43,7 @@ mod debug;
 mod gateway;
 mod widgets;
 mod library;
+mod wallpaper;
 mod meet;
 mod muse_tabs;
 mod notify;
@@ -977,6 +978,7 @@ pub fn run() {
         .manage(AppState::default())
         .manage(tabs::Tabs::default())
         .manage(agents::Agents::default())
+        .manage(wallpaper::WallpaperState::default())
         .manage(approvals::Approvals::default())
         .manage(update::Updater::default())
         .manage(gateway::service::Light::default())
@@ -1000,6 +1002,14 @@ pub fn run() {
             shell::resume();
             // Live chat status & Muse identity monitor (tabs.rs).
             tabs::start_monitor(app.handle().clone());
+            // Keep wallpaper-adaptive theme fresh when selected.
+            let wp_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                loop {
+                    wallpaper::poll_if_changed(&wp_handle);
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                }
+            });
             let handle = app.handle().clone();
             if let Some(window) = app.get_window("main") {
                 #[cfg(target_os = "linux")]
@@ -1102,6 +1112,8 @@ pub fn run() {
             agents::set_skill_enabled,
             agents::get_settings,
             agents::set_settings,
+            wallpaper::get_wallpaper_theme,
+            wallpaper::refresh_wallpaper_theme,
             agents::open_agent_folder,
             gateway::service::subscribe,
             gateway::service::send_message,

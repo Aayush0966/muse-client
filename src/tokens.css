@@ -80,6 +80,163 @@
   --r-s: 8px; --r: 12px; --r-l: 15px; --r-xl: 22px;
 }
 
+[data-theme="monochrome"] {
+  --canvas: #09090a; --panel: #121214; --raised: #1a1a1d; --high: #2e2e33;
+  --line: rgba(245, 245, 247, 0.09); --edge: rgba(245, 245, 247, 0.2);
+  --text: #f5f5f7; --soft: #c7c7cc; --faint: #9a9aa2;
+  --wait: #f5f5f7; --bad: #ff7a7f; --good: #9ee0b8; --focus: #e5e5ea;
+  --ink-on-hue: #09090a;
+  --muse-1: #f5f5f7; --muse-2: #d4d4dc; --muse-3: #e8e8ed;
+  --muse-4: #b8b8c2; --muse-5: #dcdce2; --muse-6: #c7c7cc;
+  --glass: rgba(9, 9, 10, 0.8); --scrim: rgba(9, 9, 10, 0.78);
+  --prime-1: #d4d4dc; --prime-2: #ffffff; --prime-3: #b8b8c2;
+  --blend: linear-gradient(90deg, #3a3a40, #6c6c75, #b8b8c2, #ffffff, #d4d4dc, #5c5c66);
+  --bubble: linear-gradient(100deg, #2e2e33, #1e1e22);
+  --sky: linear-gradient(180deg, #e5e5ea, #f5f5f7);
+  --veil: linear-gradient(90deg, rgba(16, 16, 18, 0.84), rgba(16, 16, 18, 0.62) 36%, rgba(16, 16, 18, 0) 78%), linear-gradient(180deg, rgba(9, 9, 10, 0.14), rgba(9, 9, 10, 0) 45%, rgba(9, 9, 10, 0.6));
+  --aura:
+    radial-gradient(900px 620px at 4% 0%, rgba(130, 130, 140, 0.34), transparent 72%),
+    radial-gradient(1000px 700px at 100% 6%, rgba(92, 92, 102, 0.32), transparent 72%),
+    radial-gradient(900px 600px at 60% 108%, rgba(155, 155, 165, 0.24), transparent 72%), #09090a;
+  --silk: url("./art/monochrome-silk.webp"); --valley: url("./art/monochrome-valley.webp"); --ribbon: url("./art/monochrome-ribbon.webp");
+  --gem-1: url("./art/monochrome-iris.webp"); --gem-2: url("./art/monochrome-atlas.webp");
+  --sans: "Outfit Variable", system-ui, sans-serif;
+  --display: "Outfit Variable", system-ui, sans-serif; --display-weight: 300; --track: -0.035em;
+  --title: "Outfit Variable", system-ui, sans-serif; --title-weight: 400;
+  --r-s: 6px; --r: 12px; --r-l: 14px; --r-xl: 20px;
+}
+
+[data-theme="gruvbox"] {
+  --canvas: #1d2021; --panel: #282828; --raised: #32302f; --high: #504945;
+  --line: rgba(251, 241, 199, 0.09); --edge: rgba(251, 241, 199, 0.2);
+  --text: #fbf1c7; --soft: #d5c4a1; --faint: #bdae93;
+  --wait: #fabd2f; --bad: #fb4934; --good: #b8bb26; --focus: #fabd2f;
+  --ink-on-hue: #1d2021;
+  --muse-1: #fe8019; --muse-2: #b8bb26; --muse-3: #fabd2f;
+  --muse-4: #8ec07c; --muse-5: #d3869b; --muse-6: #83a598;
+  --glass: rgba(29, 32, 33, 0.82); --scrim: rgba(29, 32, 33, 0.8);
+  --prime-1: #fabd2f; --prime-2: #fbf1c7; --prime-3: #b8bb26;
+  --blend: linear-gradient(90deg, #d65d0e, #fe8019, #fabd2f, #fbf1c7, #b8bb26, #689d6a);
+  --bubble: linear-gradient(100deg, #7c3f18, #4b3123);
+  --sky: linear-gradient(180deg, #fabd2f, #fbf1c7);
+  --veil: linear-gradient(90deg, rgba(40, 40, 40, 0.88), rgba(40, 40, 40, 0.68) 36%, rgba(40, 40, 40, 0) 78%), linear-gradient(180deg, rgba(29, 32, 33, 0.14), rgba(29, 32, 33, 0) 45%, rgba(29, 32, 33, 0.62));
+  --aura:
+    radial-gradient(900px 620px at 4% 0%, rgba(214, 93, 14, 0.42), transparent 72%),
+    radial-gradient(1000px 700px at 100% 6%, rgba(121, 116, 14, 0.38), transparent 72%),
+    radial-gradient(900px 600px at 60% 108%, rgba(215, 153, 33, 0.32), transparent 72%), #1d2021;
+  --silk: url("./art/gruvbox-silk.webp"); --valley: url("./art/gruvbox-valley.webp"); --ribbon: url("./art/gruvbox-ribbon.webp");
+  --gem-1: url("./art/gruvbox-iris.webp"); --gem-2: url("./art/gruvbox-atlas.webp");
+  --sans: "Figtree Variable", system-ui, sans-serif;
+  --display: "Gilda Display", "Figtree Variable", serif; --display-weight: 400; --track: -0.02em;
+  --title: "Figtree Variable", system-ui, sans-serif; --title-weight: 600;
+  --r-s: 6px; --r: 10px; --r-l: 13px; --r-xl: 18px;
+}
+
+[data-theme="rosepine"] {
+  --canvas: #191724; --panel: #1f1d2e; --raised: #26233a; --high: #403d52;
+  --line: rgba(224, 222, 244, 0.09); --edge: rgba(224, 222, 244, 0.2);
+  --text: #e0def4; --soft: #c4c1dc; --faint: #9893b4;
+  --wait: #f6c177; --bad: #eb6f92; --good: #9ccfd8; --focus: #ebbcba;
+  --ink-on-hue: #191724;
+  --muse-1: #ebbcba; --muse-2: #9ccfd8; --muse-3: #c4a7e7;
+  --muse-4: #f6c177; --muse-5: #eb6f92; --muse-6: #7db4c7;
+  --glass: rgba(25, 23, 36, 0.82); --scrim: rgba(25, 23, 36, 0.8);
+  --prime-1: #ebbcba; --prime-2: #f4e8ee; --prime-3: #c4a7e7;
+  --blend: linear-gradient(90deg, #b4637a, #eb6f92, #ebbcba, #f4e8ee, #c4a7e7, #9ccfd8);
+  --bubble: linear-gradient(100deg, #5e3046, #392c54);
+  --sky: linear-gradient(180deg, #ebbcba, #f4e8ee);
+  --veil: linear-gradient(90deg, rgba(25, 23, 36, 0.86), rgba(25, 23, 36, 0.66) 36%, rgba(25, 23, 36, 0) 78%), linear-gradient(180deg, rgba(25, 23, 36, 0.12), rgba(25, 23, 36, 0) 45%, rgba(25, 23, 36, 0.6));
+  --aura:
+    radial-gradient(900px 620px at 4% 0%, rgba(235, 111, 146, 0.42), transparent 72%),
+    radial-gradient(1000px 700px at 100% 6%, rgba(156, 207, 216, 0.34), transparent 72%),
+    radial-gradient(900px 600px at 60% 108%, rgba(196, 167, 231, 0.38), transparent 72%), #191724;
+  --silk: url("./art/rosepine-silk.webp"); --valley: url("./art/rosepine-valley.webp"); --ribbon: url("./art/rosepine-ribbon.webp");
+  --gem-1: url("./art/rosepine-iris.webp"); --gem-2: url("./art/rosepine-atlas.webp");
+  --sans: "Mulish Variable", system-ui, sans-serif;
+  --display: "Italiana", "Mulish Variable", serif; --display-weight: 400; --track: -0.015em;
+  --title: "Mulish Variable", system-ui, sans-serif; --title-weight: 600;
+  --r-s: 8px; --r: 14px; --r-l: 16px; --r-xl: 24px;
+}
+
+[data-theme="catppuccin"] {
+  --canvas: #11111b; --panel: #181825; --raised: #1e1e2e; --high: #313244;
+  --line: rgba(205, 214, 244, 0.09); --edge: rgba(205, 214, 244, 0.2);
+  --text: #cdd6f4; --soft: #bac2de; --faint: #a6adc8;
+  --wait: #f9e2af; --bad: #f38ba8; --good: #a6e3a1; --focus: #cba6f7;
+  --ink-on-hue: #11111b;
+  --muse-1: #cba6f7; --muse-2: #89dceb; --muse-3: #f5c2e7;
+  --muse-4: #a6e3a1; --muse-5: #fab387; --muse-6: #89b4fa;
+  --glass: rgba(17, 17, 27, 0.82); --scrim: rgba(17, 17, 27, 0.8);
+  --prime-1: #cba6f7; --prime-2: #f5e0dc; --prime-3: #89dceb;
+  --blend: linear-gradient(90deg, #8839ef, #cba6f7, #f5c2e7, #f5e0dc, #89dceb, #74c7ec);
+  --bubble: linear-gradient(100deg, #4b316e, #283c59);
+  --sky: linear-gradient(180deg, #cba6f7, #f5e0dc);
+  --veil: linear-gradient(90deg, rgba(17, 17, 27, 0.86), rgba(17, 17, 27, 0.64) 36%, rgba(17, 17, 27, 0) 78%), linear-gradient(180deg, rgba(17, 17, 27, 0.14), rgba(17, 17, 27, 0) 45%, rgba(17, 17, 27, 0.6));
+  --aura:
+    radial-gradient(900px 620px at 4% 0%, rgba(136, 57, 239, 0.44), transparent 72%),
+    radial-gradient(1000px 700px at 100% 6%, rgba(4, 165, 229, 0.36), transparent 72%),
+    radial-gradient(900px 600px at 60% 108%, rgba(245, 194, 231, 0.28), transparent 72%), #11111b;
+  --silk: url("./art/catppuccin-silk.webp"); --valley: url("./art/catppuccin-valley.webp"); --ribbon: url("./art/catppuccin-ribbon.webp");
+  --gem-1: url("./art/catppuccin-iris.webp"); --gem-2: url("./art/catppuccin-atlas.webp");
+  --sans: "Outfit Variable", system-ui, sans-serif;
+  --display: "Outfit Variable", system-ui, sans-serif; --display-weight: 300; --track: -0.03em;
+  --title: "Outfit Variable", system-ui, sans-serif; --title-weight: 500;
+  --r-s: 9px; --r: 16px; --r-l: 18px; --r-xl: 24px;
+}
+
+[data-theme="nord"] {
+  --canvas: #1f242e; --panel: #272d39; --raised: #2e3440; --high: #434c5e;
+  --line: rgba(236, 239, 244, 0.09); --edge: rgba(236, 239, 244, 0.2);
+  --text: #eceff4; --soft: #d8dee9; --faint: #aeb8ca;
+  --wait: #ebcb8b; --bad: #bf616a; --good: #a3be8c; --focus: #88c0d0;
+  --ink-on-hue: #1f242e;
+  --muse-1: #88c0d0; --muse-2: #a3be8c; --muse-3: #8fbcbb;
+  --muse-4: #b48ead; --muse-5: #81a1c1; --muse-6: #ebcb8b;
+  --glass: rgba(31, 36, 46, 0.82); --scrim: rgba(31, 36, 46, 0.8);
+  --prime-1: #88c0d0; --prime-2: #eceff4; --prime-3: #8fbcbb;
+  --blend: linear-gradient(90deg, #5e81ac, #81a1c1, #88c0d0, #eceff4, #8fbcbb, #a3be8c);
+  --bubble: linear-gradient(100deg, #3a5270, #2f4d50);
+  --sky: linear-gradient(180deg, #88c0d0, #eceff4);
+  --veil: linear-gradient(90deg, rgba(31, 36, 46, 0.88), rgba(31, 36, 46, 0.68) 36%, rgba(31, 36, 46, 0) 78%), linear-gradient(180deg, rgba(31, 36, 46, 0.14), rgba(31, 36, 46, 0) 45%, rgba(31, 36, 46, 0.6));
+  --aura:
+    radial-gradient(900px 620px at 4% 0%, rgba(94, 129, 172, 0.48), transparent 72%),
+    radial-gradient(1000px 700px at 100% 6%, rgba(143, 188, 187, 0.36), transparent 72%),
+    radial-gradient(900px 600px at 60% 108%, rgba(136, 192, 208, 0.28), transparent 72%), #1f242e;
+  --silk: url("./art/nord-silk.webp"); --valley: url("./art/nord-valley.webp"); --ribbon: url("./art/nord-ribbon.webp");
+  --gem-1: url("./art/nord-iris.webp"); --gem-2: url("./art/nord-atlas.webp");
+  --sans: "Mulish Variable", system-ui, sans-serif;
+  --display: "Outfit Variable", system-ui, sans-serif; --display-weight: 300; --track: -0.025em;
+  --title: "Mulish Variable", system-ui, sans-serif; --title-weight: 600;
+  --r-s: 7px; --r: 12px; --r-l: 14px; --r-xl: 20px;
+}
+
+/* Fallback before dynamic wallpaper palette injects (#muse-wallpaper-theme). */
+[data-theme="wallpaper"] {
+  --canvas: #0d1015; --panel: #151921; --raised: #1d232e; --high: #343d4d;
+  --line: rgba(238, 242, 248, 0.09); --edge: rgba(238, 242, 248, 0.2);
+  --text: #eef2f8; --soft: #c5cedc; --faint: #98a4b8;
+  --wait: #eef2f8; --bad: #ff8a94; --good: #8fe0bb; --focus: #8eb8ff;
+  --ink-on-hue: #0d1015;
+  --muse-1: #8eb8ff; --muse-2: #9ce0d0; --muse-3: #c5d9ff;
+  --muse-4: #7ec7b8; --muse-5: #a7b8d8; --muse-6: #d2e4f8;
+  --glass: rgba(13, 16, 21, 0.8); --scrim: rgba(13, 16, 21, 0.78);
+  --prime-1: #8eb8ff; --prime-2: #eef2f8; --prime-3: #9ce0d0;
+  --blend: linear-gradient(90deg, #3c5f99, #6b96db, #8eb8ff, #eef2f8, #9ce0d0, #489c8a);
+  --bubble: linear-gradient(100deg, #273e61, #1f3b3b);
+  --sky: linear-gradient(180deg, #8eb8ff, #eef2f8);
+  --veil: linear-gradient(90deg, rgba(13, 16, 21, 0.84), rgba(13, 16, 21, 0.62) 36%, rgba(13, 16, 21, 0) 78%), linear-gradient(180deg, rgba(13, 16, 21, 0.14), rgba(13, 16, 21, 0) 45%, rgba(13, 16, 21, 0.6));
+  --aura:
+    radial-gradient(900px 620px at 4% 0%, rgba(107, 150, 219, 0.38), transparent 72%),
+    radial-gradient(1000px 700px at 100% 6%, rgba(72, 156, 138, 0.32), transparent 72%),
+    radial-gradient(900px 600px at 60% 108%, rgba(142, 184, 255, 0.24), transparent 72%), #0d1015;
+  --silk: url("./art/monochrome-silk.webp"); --valley: url("./art/monochrome-valley.webp"); --ribbon: url("./art/monochrome-ribbon.webp");
+  --gem-1: url("./art/monochrome-iris.webp"); --gem-2: url("./art/monochrome-atlas.webp");
+  --sans: "Outfit Variable", system-ui, sans-serif;
+  --display: "Outfit Variable", system-ui, sans-serif; --display-weight: 300; --track: -0.03em;
+  --title: "Outfit Variable", system-ui, sans-serif; --title-weight: 400;
+  --r-s: 8px; --r: 14px; --r-l: 16px; --r-xl: 22px;
+}
+
 /* The same in every theme. Declared where data-theme is, so that what builds on
    a theme's colours follows the nearest one. */
 :root, [data-theme] {
