@@ -15,6 +15,21 @@ const TRAY_ID: &str = "muse";
 static SHOWN: AtomicU8 = AtomicU8::new(0);
 static DOTTED: OnceLock<Option<(Vec<u8>, u32, u32)>> = OnceLock::new();
 
+/// Bring the window forward if hidden, minimized, or in the background.
+/// Does nothing if already visible and focused.
+fn show_window(app: &AppHandle) {
+    let Some(window) = app.get_window("main") else { return };
+    let visible = window.is_visible().unwrap_or(false);
+    let minimized = window.is_minimized().unwrap_or(false);
+    let focused = window.is_focused().unwrap_or(false);
+    if visible && !minimized && focused {
+        return;
+    }
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 /// Bring the window forward, or hide it if it's already in front.
 pub(crate) fn toggle_window(app: &AppHandle) {
     let Some(window) = app.get_window("main") else { return };
@@ -115,7 +130,7 @@ pub(crate) fn build(app: &tauri::App) -> Result<(), String> {
                 ..
             } = event
             {
-                toggle_window(tray.app_handle());
+                show_window(tray.app_handle());
             }
         });
     if let Some(icon) = app.default_window_icon() {
