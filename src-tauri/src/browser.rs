@@ -405,6 +405,21 @@ pub(crate) async fn chat_page_look(app: AppHandle, webview: tauri::Webview, tab_
         .map_err(Error::message)
 }
 
+/// The same for the app's own screens, of any Muse's page.
+#[tauri::command]
+pub(crate) async fn page_look(app: AppHandle, tab_id: String) -> Result<tauri::ipc::Response, String> {
+    let tab = crate::sanitize_id(&tab_id);
+    if !super::pages::is_page_id(&tab) || super::pages::account_of(&app, &tab).is_none() {
+        return Err("that page is closed".into());
+    }
+    let page = super::webview_for(&app, &tab)?;
+    tauri::async_runtime::spawn_blocking(move || snapshot(&page, Some(640)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(tauri::ipc::Response::new)
+        .map_err(Error::message)
+}
+
 #[cfg(not(target_os = "linux"))]
 fn snapshot(_wv: &tauri::Webview, _width: Option<i32>) -> Result<Vec<u8>, Error> {
     Err(Error::Bad("screenshots are only supported on Linux for now".into()))

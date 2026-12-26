@@ -1353,6 +1353,7 @@ pub fn run() {
             pages::chat_page_show,
             pages::chat_page_close,
             browser::chat_page_look,
+            browser::page_look,
             approvals::get_approvals,
             approvals::answer_approval,
             notify::test_notification,

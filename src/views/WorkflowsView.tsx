@@ -4,7 +4,7 @@ import { Mark, Segmented } from "../components/bits";
 import { FlowLine, FlowMap } from "../components/FlowMap";
 import { Icon } from "../components/icons";
 import { RunAsk, useRun } from "../components/RunBits";
-import { useCommand, useTauriEvent } from "../hooks";
+import { useCommand, useLook, useTauriEvent } from "../hooks";
 import { hueFor } from "../storage";
 import type { Account, TabStatus } from "../types";
 import { isOver, RUN_WORDS, took, when, type Listed, type Problem, type Run, type RunLine, type Taping, type Visit, type Workflow } from "../workflow";
@@ -368,32 +368,8 @@ function StartPanel({ accounts, tabs, activeId, flow, desk, onDesk }: Shared & {
 
 /** The page the run works in, as it looks now. */
 function PagePicture({ run, onPage }: { run: Run; onPage: () => void }) {
-  const [picture, setPicture] = useState("");
   const live = !isOver(run.status) && !!run.tab;
-  useEffect(() => {
-    if (!live) return;
-    let [gone, timer, held] = [false, 0, ""];
-    const look = async () => {
-      try {
-        const url = URL.createObjectURL(new Blob([await invoke<ArrayBuffer>("workflow_look", { run: run.id })], { type: "image/png" }));
-        if (gone) return URL.revokeObjectURL(url);
-        setPicture(url);
-        const old = held;
-        held = url;
-        if (old) window.setTimeout(() => URL.revokeObjectURL(old), 500);
-      } catch {
-        // Not loaded yet, or closed: keep the last one.
-      }
-      if (!gone) timer = window.setTimeout(() => void look(), 1200);
-    };
-    void look();
-    return () => {
-      gone = true;
-      window.clearTimeout(timer);
-      if (held) URL.revokeObjectURL(held);
-      setPicture("");
-    };
-  }, [run.id, live]);
+  const picture = useLook(live ? "workflow_look" : null, { run: run.id });
   if (!live) return null;
   return (
     <button className="run-page" onClick={onPage} title="Open the page">

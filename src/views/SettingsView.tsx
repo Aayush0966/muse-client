@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Page, Segmented, Switch } from "../components/bits";
 import { useCommand, useTauriEvent } from "../hooks";
 import { Accounts } from "./Accounts";
@@ -341,8 +341,16 @@ export function SettingsView({
   onRename,
   onRemove,
   onDebug,
+  section,
+  onSection,
+  skills,
+  meetings,
 }: {
   accounts: Account[];
+  section: string;
+  onSection: (id: string) => void;
+  skills: ReactNode;
+  meetings: ReactNode;
   museNameOf: (id: string) => string | null | undefined;
   onAdd: () => void;
   onRename: (id: string, label: string) => void;
@@ -400,6 +408,8 @@ export function SettingsView({
   return (
     <Page
       title="Settings"
+      section={section}
+      onSection={onSection}
       sections={[
         {
           id: "look",
@@ -501,6 +511,8 @@ export function SettingsView({
             </>
           ),
         },
+        { id: "skills", name: "Skills", content: skills, later: true },
+        { id: "meetings", name: "Meetings", content: meetings, later: true },
         {
           id: "notifications",
           name: "Notifications",
@@ -517,13 +529,13 @@ export function SettingsView({
                 <div className="list">
                   <Option
                     title="When Muse needs your OK"
-                    about="Answer right from the notification."
+                    about="Only while neither the app nor the pill is on screen. Answer right from the notification."
                     on={settings.notify_approvals}
                     onChange={(on) => change({ notify_approvals: on })}
                   />
                   <Option
                     title="When Muse finishes"
-                    about="Only longer tasks you aren't watching."
+                    about="Only longer tasks, while you can't see the app."
                     on={settings.notify_finished}
                     onChange={(on) => change({ notify_finished: on })}
                   />

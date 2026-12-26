@@ -113,14 +113,21 @@ function Sections({ sections, at, onPick }: { sections: { id: string; name: stri
 }
 
 /** `sections` shows one part of the page at a time, picked from a list. */
-export function Page({ title, intro, actions, sections, children }: {
+export function Page({ title, intro, actions, sections, section, onSection, children }: {
   title: string;
   intro?: string;
   actions?: ReactNode;
-  sections?: { id: string; name: string; content: ReactNode }[];
+  /** `later`: made when first opened, because it asks a Muse's computer. */
+  sections?: { id: string; name: string; content: ReactNode; later?: boolean }[];
+  /** The section on screen, when whoever uses the page keeps track of it. */
+  section?: string;
+  onSection?: (id: string) => void;
   children?: ReactNode;
 }) {
-  const [at, setAt] = useState(sections?.[0].id ?? "");
+  const [own, setOwn] = useState(sections?.[0].id ?? "");
+  const at = section && sections?.some((s) => s.id === section) ? section : own;
+  const seen = useRef(new Set<string>());
+  seen.current.add(at);
   return (
     <div className="page">
       <div className={`page-column${sections ? " with-sections" : ""}`}>
@@ -133,11 +140,11 @@ export function Page({ title, intro, actions, sections, children }: {
         </header>
         {sections ? (
           <>
-            <Sections sections={sections} at={at} onPick={setAt} />
+            <Sections sections={sections} at={at} onPick={onSection ?? setOwn} />
             {/* All stay mounted: a pairing or an update goes on out of sight. */}
             {sections.map((s) => (
               <div key={s.id} className="page-sections" hidden={s.id !== at}>
-                {s.content}
+                {(!s.later || seen.current.has(s.id)) && s.content}
               </div>
             ))}
           </>

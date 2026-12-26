@@ -228,10 +228,6 @@ impl Host for AppHost {
 }
 
 /// The user is looking at the app, which shows the run.
-fn in_front(app: &AppHandle) -> bool {
-    app.get_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false)
-}
-
 fn changed(app: &AppHandle) {
     let _ = app.emit(CHANGED_EVENT, ());
 }
@@ -276,7 +272,7 @@ fn launch(app: &AppHandle, run: Run, inputs: Vars, from: usize) -> Result<String
                         _ => "stopped with a problem",
                     };
                     crate::debug::action(&format!("workflow {} {word}", run.workflow));
-                    if run.status != Status::Stopped && !in_front(&app) {
+                    if run.status != Status::Stopped {
                         crate::notify::run(&app, &format!("{} {word}", run.name), &short(&run.message, 300), &run.id);
                     }
                 }

@@ -88,7 +88,7 @@ Settings has the same choices, and **Sign out**.
   minutes, or when the chat leaves the screen. Escape cancels it.
 - **Avatar:** your Muse's picture, where the website has one.
 
-Other screens: **Workflows** (saved tasks; see [docs/workflows.md](docs/workflows.md)), **Skills** (one list; each Muse's picture shows whether it has the
+Other screens: **Workflows** (saved tasks; see [docs/workflows.md](docs/workflows.md)), **Settings → Skills** (one list; each Muse's picture shows whether it has the
 skill) and **Usage** (plan, how much is used, and when the limit resets).
 
 ## How Muse uses the app
@@ -169,7 +169,7 @@ Close other WebKitGTK apps first, or they are counted too.
 
 ## Meetings
 
-**Meetings** sends a Muse to a Google Meet call (`src-tauri/src/meet/`). Linux only.
+**Settings → Meetings** sends a Muse to a Google Meet call (`src-tauri/src/meet/`). Linux only.
 
 - **The window:** Meet does not run in the app's own web view, so the call opens
   in your Chrome or Chromium, in a window you can see, with a profile of its own
@@ -205,7 +205,7 @@ deletes the folder. A document opened outside the app is first copied to the
 app's cache folder, under `opened/`.
 
 `~/.local/share/com.muse-client.app/meeting/` holds the meeting window's browser profile. The
-sound of a call is never saved. Its words are on the Meetings screen until you
+sound of a call is never saved. Its words are on the Meeting screen until you
 press **Done** or close the app; Muse keeps the "Meeting …" chat.
 
 ## When something breaks

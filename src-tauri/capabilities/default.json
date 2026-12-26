@@ -95,6 +95,7 @@
     "allow-workflow-runs",
     "allow-workflow-run-get",
     "allow-workflow-look",
+    "allow-page-look",
     "allow-workflow-pick",
     "allow-workflow-change",
     "allow-workflow-record-start",

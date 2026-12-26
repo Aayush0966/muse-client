@@ -5,6 +5,69 @@
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 
+/// Where something reaches the user. One place at a time, never two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    App,
+    Pill,
+    Desktop,
+}
+
+/// Asked in the pill, answered in the pill. Otherwise the app if it is being
+/// used, then the pill, then the app if it can at least be seen. A desktop
+/// notification is for when nothing of Muse is on screen.
+pub(crate) fn place(in_front: bool, pill: bool, asked_in_pill: bool, on_screen: impl FnOnce() -> bool) -> Place {
+    match (pill, in_front) {
+        (true, _) if asked_in_pill => Place::Pill,
+        (_, true) => Place::App,
+        (true, false) => Place::Pill,
+        (false, false) if on_screen() => Place::App,
+        _ => Place::Desktop,
+    }
+}
+
+/// The app's window is the one being used.
+pub(crate) fn in_front(app: &AppHandle) -> bool {
+    app.get_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false)
+}
+
+/// The app's window can be seen, used or not. Only Hyprland says so for a
+/// window that is not in front; elsewhere that counts as not seen.
+fn on_screen(app: &AppHandle) -> bool {
+    if in_front(app) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        let read = |what: &str| {
+            let out = std::process::Command::new("hyprctl").args([what, "-j"]).output().ok()?;
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).ok()
+        };
+        if let (Some(windows), Some(monitors)) = (read("clients"), read("monitors")) {
+            return seen_on_hyprland(&windows, &monitors, std::process::id());
+        }
+    }
+    false
+}
+
+/// The main window is on a workspace some monitor shows, and no other window
+/// fills that workspace.
+#[cfg(target_os = "linux")]
+fn seen_on_hyprland(windows: &serde_json::Value, monitors: &serde_json::Value, pid: u32) -> bool {
+    let windows = windows.as_array().map(Vec::as_slice).unwrap_or_default();
+    let monitors = monitors.as_array().map(Vec::as_slice).unwrap_or_default();
+    // The title starts with a dot while something waits (tray.rs).
+    let main = |w: &serde_json::Value| w["initialTitle"].as_str().is_some_and(|t| t.trim_start_matches("• ") == "Muse");
+    let Some(ours) = windows.iter().find(|w| w["pid"] == pid && main(w) && w["hidden"] != true) else {
+        return false;
+    };
+    let on = &ours["workspace"]["id"];
+    let shown = monitors.iter().any(|m| m["activeWorkspace"]["id"] == *on || m["specialWorkspace"]["id"] == *on);
+    let fills = |w: &serde_json::Value| w["fullscreen"].as_i64().unwrap_or(0) > 0 || w["fullscreen"] == true;
+    let covered = !fills(ours) && windows.iter().any(|w| w["workspace"]["id"] == *on && fills(w));
+    shown && !covered
+}
+
 /// How long the popup stays: a word in passing, and a question.
 #[cfg(target_os = "linux")]
 const GLANCE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -67,30 +130,54 @@ pub(crate) fn run(app: &AppHandle, title: &str, body: &str, run: &str) {
     show(app, title, body, Target::Run(run.to_string()));
 }
 
+/// What the user just did did not work: said wherever they are.
+pub(crate) fn problem(app: &AppHandle, title: &str, body: &str, tab: &str) {
+    post(app, title, body, Target::Tab(tab.to_string()));
+}
+
 /// Muse is waiting in `tab`.
 pub(crate) fn tab(app: &AppHandle, title: &str, body: &str, tab: &str) {
     show(app, title, body, Target::Tab(tab.to_string()));
 }
 
+/// A question waits for the user. The app and the pill show it by themselves
+/// (`place`); this moves it along as the user comes and goes, and sends it to
+/// the desktop once when neither of them can be seen.
 pub(crate) fn approval(app: &AppHandle, request: &super::approvals::Request, allow: bool, deny: bool) {
-    if !super::agents::settings(app).notify_approvals {
-        return;
-    }
-    // The question is already in front of the user.
-    if request.account.as_deref().is_some_and(|a| super::tabs::watching(app, a)) {
-        return;
-    }
-    let who = request
-        .account
-        .as_deref()
-        .map(|a| super::account_label(app, a))
-        .unwrap_or_else(|| "Muse".into());
-    show(
-        app,
-        &format!("{who} asks: {}", request.title),
-        &request.detail,
-        Target::Approval { id: request.id, account: request.account.clone(), allow, deny },
-    );
+    const LOOK: std::time::Duration = std::time::Duration::from_millis(500);
+    /// Looks in a row before a question that had a place moves to the desktop:
+    /// switching between two windows is not leaving.
+    const LEFT: u32 = 3;
+    let (app, request) = (app.clone(), request.clone());
+    tauri::async_runtime::spawn(async move {
+        let mut front = in_front(&app);
+        let (mut told, mut away) = (false, LEFT);
+        while super::approvals::is_waiting(&app, request.id) {
+            let now = in_front(&app);
+            if now != front {
+                front = now;
+                super::approvals::moved(&app);
+            }
+            if !told {
+                let account = request.account.as_deref();
+                let at = place(now, super::pill::shows(&app), account.is_some_and(|a| super::pill::in_turn(&app, a)), || on_screen(&app));
+                away = if at == Place::Desktop { away + 1 } else { 0 };
+                if away > LEFT {
+                    told = true;
+                    if super::agents::settings(&app).notify_approvals {
+                        let who = account.map(|a| super::account_label(&app, a)).unwrap_or_else(|| "Muse".into());
+                        post(
+                            &app,
+                            &format!("{who} asks: {}", request.title),
+                            &request.detail,
+                            Target::Approval { id: request.id, account: request.account.clone(), allow, deny },
+                        );
+                    }
+                }
+            }
+            tokio::time::sleep(LOOK).await;
+        }
+    });
 }
 
 /// A notification as the desktop gets it.
@@ -190,16 +277,25 @@ async fn ask_desktop(bus: &zbus::Connection, note: &Note, wanted: impl Fn() -> b
     Ok(pressed)
 }
 
-#[cfg(target_os = "linux")]
+/// A word in passing. The app marks the same thing on its own screen, so it is
+/// said only when that cannot be seen.
 fn show(app: &AppHandle, title: &str, body: &str, target: Target) {
+    if !on_screen(app) {
+        post(app, title, body, target);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn post(app: &AppHandle, title: &str, body: &str, target: Target) {
     let note = desktop_note(title, body, &target);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let since = std::time::Instant::now();
         let wanted = || match &target {
             Target::Tab(_) | Target::Run(_) => since.elapsed() < GLANCE,
-            // Until it is answered, here or in the app, or has run out.
-            Target::Approval { id, .. } => super::approvals::is_waiting(&app, *id),
+            // Until it is answered or has run out, or the user is back where
+            // the same question is shown.
+            Target::Approval { id, .. } => super::approvals::is_waiting(&app, *id) && !in_front(&app) && !super::pill::shows(&app),
         };
         let pressed = match zbus::Connection::session().await {
             Ok(bus) => ask_desktop(&bus, &note, wanted).await,
@@ -226,7 +322,7 @@ fn show(app: &AppHandle, title: &str, body: &str, target: Target) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn show(app: &AppHandle, title: &str, body: &str, _target: Target) {
+fn post(app: &AppHandle, title: &str, body: &str, _target: Target) {
     let _ = super::notify_user(app, title, body);
 }
 
@@ -239,11 +335,11 @@ pub(crate) fn test_notification(app: AppHandle) {
         .ok()
         .and_then(|a| a.clone())
         .unwrap_or_default();
-    tab(
+    post(
         &app,
         "Muse notifications work",
-        "This is how Muse will reach you when it needs a yes or no.",
-        &active,
+        "This is how Muse reaches you when neither the app nor the pill is on screen.",
+        Target::Tab(active),
     );
 }
 
@@ -251,6 +347,37 @@ pub(crate) fn test_notification(app: AppHandle) {
 mod tests {
     use super::*;
     use futures_util::StreamExt;
+
+    #[test]
+    fn a_question_has_one_place() {
+        let no = || false;
+        // Asked in the pill, answered there, also over the app.
+        assert_eq!(place(true, true, true, no), Place::Pill);
+        assert_eq!(place(false, true, true, no), Place::Pill);
+        // The app is in use.
+        assert_eq!(place(true, true, false, no), Place::App);
+        assert_eq!(place(true, false, true, no), Place::App);
+        // Somewhere else: the pill if there is one, then the app if seen.
+        assert_eq!(place(false, true, false, || true), Place::Pill);
+        assert_eq!(place(false, false, false, || true), Place::App);
+        assert_eq!(place(false, false, false, no), Place::Desktop);
+    }
+
+    #[test]
+    fn hyprland_says_whether_the_window_is_seen() {
+        let window = |pid: u32, title: &str, on: i64, full: i64| json!({"pid": pid, "initialTitle": title, "hidden": false, "fullscreen": full, "workspace": {"id": on}});
+        let monitors = json!([{"activeWorkspace": {"id": 2}, "specialWorkspace": {"id": 0}}, {"activeWorkspace": {"id": 5}, "specialWorkspace": {"id": -98}}]);
+        let seen = |windows: serde_json::Value| seen_on_hyprland(&windows, &monitors, 7);
+        assert!(seen(json!([window(7, "Muse", 5, 0), window(8, "Code", 5, 0)])));
+        assert!(seen(json!([window(7, "• Muse", -98, 0)])));
+        assert!(seen(json!([window(7, "Muse", 2, 2)])));
+        // On another workspace, under a full-screen window, or only quick ask.
+        assert!(!seen(json!([window(7, "Muse", 3, 0)])));
+        assert!(!seen(json!([window(7, "Muse", 2, 0), window(8, "Film", 2, 2)])));
+        assert!(!seen(json!([window(7, "Ask Muse", 2, 0)])));
+        assert!(!seen(json!([window(9, "Muse", 2, 0)])));
+        assert!(!seen(json!(null)));
+    }
 
     #[test]
     fn a_question_offers_both_answers_and_stays_around() {
