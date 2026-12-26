@@ -93,9 +93,14 @@ pub(crate) fn refresh(app: &AppHandle, dot: bool) {
 
 /// Best effort: with no system tray running, the app still works.
 pub(crate) fn build(app: &tauri::App) -> Result<(), String> {
-    let menu = MenuBuilder::new(app)
+    let mut menu_builder = MenuBuilder::new(app)
         .text("show", "Show Muse")
-        .text("hide", "Hide")
+        .text("hide", "Hide");
+    #[cfg(target_os = "linux")]
+    {
+        menu_builder = menu_builder.text("pill", "Toggle Top Pill");
+    }
+    let menu = menu_builder
         .separator()
         .text("quit", "Quit")
         .build()
@@ -116,6 +121,14 @@ pub(crate) fn build(app: &tauri::App) -> Result<(), String> {
                 if let Some(window) = app.get_window("main") {
                     let _ = window.hide();
                 }
+            }
+            "pill" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = crate::pill::toggle(&handle) {
+                        crate::debug::error(&format!("Muse pill toggle: {e}"));
+                    }
+                });
             }
             // Goes through lib.rs's ExitRequested handler, which saves
             // the tabs and closes webviews gracefully before exiting

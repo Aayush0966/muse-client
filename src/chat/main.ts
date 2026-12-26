@@ -457,7 +457,8 @@ async function copyFile(file: MuseFile): Promise<void> {
   if (mime) {
     await navigator.clipboard.write([new ClipboardItem({ [mime]: new Blob([bytes], { type: mime }) })]);
   } else {
-    await navigator.clipboard.writeText(new TextDecoder().decode(bytes));
+    const ok = await copyText(new TextDecoder().decode(bytes));
+    if (!ok) throw new Error("Copy failed");
   }
 }
 
@@ -1635,10 +1636,23 @@ const warmMic = () => {
 mic.addEventListener("pointerenter", warmMic);
 mic.addEventListener("focus", warmMic);
 
-mic.addEventListener("click", (event) => {
-  // Only a real click opens the microphone.
-  if (!event.isTrusted) return;
-  if (dictating) return stopDictation(true, false);
+function canStartDictation(): boolean {
+  if (document.body.classList.contains("signed-out") || !view) return false;
+  if ($<HTMLDialogElement>("ask").open) return false;
+  if (!$("search").hidden) return false;
+  const viewerOpen = !$("viewer").hidden;
+  if (viewerOpen && (document.body.classList.contains("viewer-full") || window.innerWidth < 1000)) {
+    return false;
+  }
+  return true;
+}
+
+function toggleDictation() {
+  if (dictating) {
+    if (!dictating.stopping) stopDictation(true, false);
+    return;
+  }
+  if (!canStartDictation()) return;
   problem(null);
   const before = box.value;
   dictating = { session: null, before, spoken: "", stopping: false, sendOnDone: false, cancelled: false };
@@ -1660,6 +1674,12 @@ mic.addEventListener("click", (event) => {
       problem(e);
       box.focus();
     });
+}
+
+mic.addEventListener("click", (event) => {
+  // Only a real click opens the microphone.
+  if (!event.isTrusted) return;
+  toggleDictation();
 });
 
 function matchesDictationSession(session: number): boolean {
@@ -1707,6 +1727,19 @@ function heard({ session, text, done, error }: { session: number; text: string; 
 }
 
 window.addEventListener("keydown", (event) => {
+  if (
+    event.isTrusted &&
+    !event.repeat &&
+    !event.isComposing &&
+    (event.ctrlKey || event.metaKey) &&
+    !event.altKey &&
+    !event.shiftKey &&
+    event.key.toLowerCase() === "m"
+  ) {
+    event.preventDefault();
+    toggleDictation();
+    return;
+  }
   if (!dictating) return;
   if (event.key === "Escape") {
     event.preventDefault();
@@ -1999,6 +2032,7 @@ void listen<CallView | null>("call://state", (event) => renderCall(event.payload
 void invoke<CallView | null>("call_state").then(renderCall).catch(() => {});
 void listen<View>("chat://state", (event) => show(event.payload), { target });
 void listen("chat://compose", () => void join().catch(problem), { target });
+void listen("chat://toggle-mic", () => toggleDictation(), { target });
 void listen<Parameters<typeof heard>[0]>("dictation://text", (event) => heard(event.payload), { target });
 void listen<Parameters<typeof onDictationPhase>[0]>("dictation://state", (event) => onDictationPhase(event.payload), { target });
 void listen<Parameters<typeof onDictationLevel>[0]>("dictation://level", (event) => onDictationLevel(event.payload), { target });

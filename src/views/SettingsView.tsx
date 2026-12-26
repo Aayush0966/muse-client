@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { Page, Segmented, Switch } from "../components/bits";
 import { useCommand, useTauriEvent } from "../hooks";
 import { Accounts } from "./Accounts";
+import { PillSettings } from "./PillSettings";
 import type { Account, RelayView, Settings, UpdateState } from "../types";
 import {
   applyCustomWallpaperFile,
@@ -539,6 +540,15 @@ export function SettingsView({
           ),
         },
         {
+          id: "pill",
+          name: "Top pill & Voice",
+          content: (
+            <>
+              <PillSettings />
+            </>
+          ),
+        },
+        {
           id: "access",
           name: "What Muse can do",
           content: (
@@ -611,6 +621,10 @@ export function SettingsView({
                       <kbd>Ctrl W</kbd>
                     </dt>
                     <dd>Close the open page tab</dd>
+                    <dt>
+                      <kbd>Ctrl M</kbd>
+                    </dt>
+                    <dd>Start or stop dictation in chat</dd>
                     <dt>
                       <kbd>Ctrl Shift M</kbd>
                     </dt>

@@ -129,3 +129,34 @@ export type Meeting = {
   summary: string;
   session: string | null;
 };
+
+// Mirrors src-tauri/src/pill.rs.
+export type PillVoice = "Heart" | "Michael";
+export type PillPace = 0 | 1 | 2;
+export type PillConfig = {
+  enabled: boolean;
+  voice_enabled: boolean;
+  awake_secs: number;
+  voice: PillVoice;
+  pace: PillPace;
+  reduced_motion: boolean;
+};
+export type PillStatus = {
+  supported: boolean;
+  platform: string;
+  wayland: boolean;
+  python3: string | null;
+  layer_shell: string | null;
+  ears_path: string | null;
+  voice_path: string | null;
+  ears_ready: boolean;
+  ears_reason: string | null;
+  voice_ready: boolean;
+  voice_reason: string | null;
+  echo_cancel_ready: boolean;
+  running: boolean;
+  visible: boolean;
+  muted: boolean;
+  last_error: string | null;
+  config: PillConfig;
+};

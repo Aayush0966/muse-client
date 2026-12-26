@@ -85,6 +85,16 @@ fn changed(app: &AppHandle) {
     super::tabs::changed(app);
     // The chats show these questions too.
     crate::gateway::service::publish_all(app);
+    crate::pill::sync_approvals(app);
+}
+
+/// Every request currently waiting for the user (local tools and Muse server).
+pub(crate) fn pending(app: &AppHandle) -> Vec<Request> {
+    app.state::<Approvals>()
+        .0
+        .lock()
+        .map(|inner| inner.pending.iter().map(|(r, _)| r.clone()).collect())
+        .unwrap_or_default()
 }
 
 /// Questions from tools on this computer waiting for `account`.

@@ -49,6 +49,7 @@
     "allow-chat-pages",
     "allow-chat-page-show",
     "allow-chat-page-close",
-    "allow-chat-page-look"
+    "allow-chat-page-look",
+    "allow-copy-text"
   ]
 }

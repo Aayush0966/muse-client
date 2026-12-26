@@ -28,6 +28,8 @@ const COMMANDS: &[&str] = &[
     "browser_forward",
     "set_covered",
     "set_split",
+    "toggle_chat_mic",
+    "copy_text",
     "chat_pages",
     "chat_page_show",
     "chat_page_close",
@@ -109,6 +111,11 @@ const COMMANDS: &[&str] = &[
     "update_state",
     "update_run",
     "update_restart",
+    "pill_status",
+    "pill_config_get",
+    "pill_config_set",
+    "pill_toggle",
+    "pill_restart",
 ];
 
 fn git(args: &[&str]) -> Option<String> {
@@ -118,7 +125,7 @@ fn git(args: &[&str]) -> Option<String> {
 
 /// Record what this build is made from, for updating (src/update.rs).
 fn stamp() {
-    let sources = ["src", "library", "capabilities", "Cargo.toml", "tauri.conf.json", "build.rs", "../src", "../chat.html", "../index.html", "../newtab.html", "../quick.html", "../package.json"];
+    let sources = ["src", "library", "pill", "capabilities", "Cargo.toml", "tauri.conf.json", "build.rs", "../src", "../chat.html", "../index.html", "../newtab.html", "../quick.html", "../package.json"];
     let mut status = vec!["status", "--porcelain", "--"];
     status.extend(sources);
     let commit = git(&["rev-parse", "HEAD"]).unwrap_or_default();

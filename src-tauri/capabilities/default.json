@@ -35,6 +35,8 @@
     "allow-browser-forward",
     "allow-set-covered",
     "allow-set-split",
+    "allow-toggle-chat-mic",
+    "allow-copy-text",
     "allow-get-approvals",
     "allow-answer-approval",
     "allow-test-notification",
@@ -69,6 +71,11 @@
     "allow-shell-stop-all",
     "allow-debug-export-logs",
     "allow-approval-rules",
-    "allow-approval-rule-remove"
+    "allow-approval-rule-remove",
+    "allow-pill-status",
+    "allow-pill-config-get",
+    "allow-pill-config-set",
+    "allow-pill-toggle",
+    "allow-pill-restart"
   ]
 }

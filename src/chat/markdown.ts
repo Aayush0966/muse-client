@@ -4,6 +4,7 @@
 // showing a message never contacts a server. Code is highlighted with
 // highlight.js, which escapes what it colours, so highlighted code is text
 // too — never innerHTML from Muse.
+import { invoke } from "@tauri-apps/api/core";
 import hljs from "highlight.js/lib/common";
 import { marked, type Token, type Tokens } from "marked";
 
@@ -33,32 +34,68 @@ function decode(text: string): string {
 /** How long a press must last to copy instead of open. */
 const LONG_PRESS_MS = 550;
 
-/** A link: click opens; right-click or a long press copies the real URL; a
-    Copy button shows while pointing at it. `data-href` lets the message list
-    every URL in plain text, so link text can never hide where it goes. */
+/** Allow only safe external schemes in DOM `href` attributes; never `javascript:`/`data:`/`sandbox:`. */
+function safeLinkHref(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "#";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:") {
+      return parsed.href;
+    }
+  } catch {
+    // Non-URL or invalid scheme stays "#".
+  }
+  return "#";
+}
+
+function copyIconSvg(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const rect = document.createElementNS(ns, "rect");
+  rect.setAttribute("x", "9");
+  rect.setAttribute("y", "9");
+  rect.setAttribute("width", "11");
+  rect.setAttribute("height", "11");
+  rect.setAttribute("rx", "2");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1");
+  svg.append(rect, path);
+  return svg;
+}
+
+/** A link: click opens; right-click, long press, or the inline copy icon copies
+    the real URL. `data-href` lets the message list every URL in plain text, so
+    link text can never hide where it goes. */
 function link(href: string, open: Open): { wrap: HTMLSpanElement; a: HTMLAnchorElement } {
   const wrap = el("span", "link");
   const a = el("a");
-  a.href = "#";
-  a.title = `${href}\nRight-click or hold to copy`;
+  a.href = safeLinkHref(href);
+  a.title = `${href}\nClick to open · Right-click or hold to copy`;
   a.dataset.href = href;
-  const copy = el("button", "link-copy", "Copy");
+  const copy = el("button", "link-copy");
   copy.type = "button";
-  copy.tabIndex = -1;
+  copy.title = "Copy link";
   copy.setAttribute("aria-label", `Copy link ${href}`);
+  const resetCopy = () => {
+    copy.replaceChildren(copyIconSvg());
+    wrap.classList.remove("copied", "copy-failed");
+  };
+  resetCopy();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const copied = () =>
     void copyText(href).then((ok) => {
       copy.textContent = ok ? "Copied" : "Copy failed";
-      wrap.classList.add("copied");
+      wrap.classList.toggle("copied", ok);
+      wrap.classList.toggle("copy-failed", !ok);
       clearTimeout(timer);
-      timer = setTimeout(() => {
-        copy.textContent = "Copy";
-        wrap.classList.remove("copied");
-      }, 1500);
+      timer = setTimeout(resetCopy, 1500);
     });
   copy.addEventListener("click", (event) => {
     event.preventDefault();
+    event.stopPropagation();
     copied();
   });
   let press: ReturnType<typeof setTimeout> | undefined;
@@ -84,6 +121,12 @@ function link(href: string, open: Open): { wrap: HTMLSpanElement; a: HTMLAnchorE
     if (href.startsWith("sandbox://") && !event.isTrusted) return;
     open(href);
   });
+  a.addEventListener("auxclick", (event) => {
+    if (event.button !== 1) return;
+    event.preventDefault();
+    if (href.startsWith("sandbox://") && !event.isTrusted) return;
+    open(href);
+  });
   wrap.append(a, copy);
   return { wrap, a };
 }
@@ -93,11 +136,16 @@ export function linksIn(node: ParentNode): string[] {
   return [...new Set([...node.querySelectorAll<HTMLAnchorElement>("a[data-href]")].map((a) => a.dataset.href!))];
 }
 
-/** Copy `text`, falling back to a hidden textarea when the Clipboard API
-    refuses — in the Tauri webview the async write can reject (no focus or
-    no permission), and the old code then just relabelled the button
-    "Select and copy" without copying anything. */
+/** Copy `text` via Rust's native Wayland/GTK clipboard command first (so
+    WebKitGTK on Wayland never drops clipboard ownership), falling back to the
+    browser Clipboard API and legacy `execCommand("copy")` on other platforms. */
 export async function copyText(text: string): Promise<boolean> {
+  try {
+    await invoke("copy_text", { text });
+    return true;
+  } catch {
+    // Non-Linux or outside Tauri: fall back to browser clipboard APIs.
+  }
   try {
     await navigator.clipboard.writeText(text);
     return true;

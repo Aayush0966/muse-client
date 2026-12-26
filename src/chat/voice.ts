@@ -143,6 +143,8 @@ export function createVoiceUI(opts: VoiceUIOptions): VoiceUI {
   let caretEl: HTMLSpanElement | null = null;
   let cardWidth = 0;
   let cardHeight = 0;
+  let waveSpaceHeight = 0;
+  const waveSpace = card.querySelector<HTMLElement>(".voice-wave-space");
 
   const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -192,6 +194,7 @@ export function createVoiceUI(opts: VoiceUIOptions): VoiceUI {
     if (rect.width <= 0 || rect.height <= 0) return;
     cardWidth = rect.width;
     cardHeight = rect.height;
+    waveSpaceHeight = waveSpace?.getBoundingClientRect().height ?? 0;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.round(rect.width * dpr);
     const h = Math.round(rect.height * dpr);
@@ -208,27 +211,40 @@ export function createVoiceUI(opts: VoiceUIOptions): VoiceUI {
     if (phase !== "idle") resizeCanvas();
   });
   ro.observe(card);
+  window.addEventListener("resize", () => {
+    if (phase !== "idle") resizeCanvas();
+  });
+
+  function waveMetrics(): { bottom: number; height: number } {
+    const pad = cardWidth < 340 ? 6 : 10;
+    const bottom = Math.max(24, cardHeight - pad);
+    const maxFromSpace = waveSpaceHeight > 0 ? waveSpaceHeight + 6 : Math.min(82, cardHeight * 0.44);
+    const height = Math.max(34, Math.min(82, maxFromSpace, cardHeight * 0.5));
+    return { bottom, height };
+  }
 
   /** Target (x, y) inside the card where newly materialized words appear. */
   function caretTarget(): { x: number; y: number } {
     const cardRect = card.getBoundingClientRect();
+    const waveReserve = Math.max(44, waveSpaceHeight + 12);
     if (caretEl && caretEl.isConnected) {
       const r = caretEl.getBoundingClientRect();
       if (r.width >= 0 && r.height > 0 && cardRect.width > 0) {
+        const maxX = Math.max(18, cardRect.width - 18);
+        const maxY = Math.max(18, cardRect.height - waveReserve);
         return {
-          x: Math.max(24, Math.min(cardRect.width - 96, r.left - cardRect.left + 4)),
-          y: Math.max(18, Math.min(cardRect.height - 96, r.top - cardRect.top + r.height * 0.55)),
+          x: Math.max(16, Math.min(maxX, r.left - cardRect.left + 4)),
+          y: Math.max(16, Math.min(maxY, r.top - cardRect.top + r.height * 0.55)),
         };
       }
     }
-    return { x: Math.min(110, Math.max(36, cardWidth * 0.18)), y: 34 };
+    return { x: Math.min(110, Math.max(24, cardWidth * 0.18)), y: Math.min(34, Math.max(18, cardHeight - waveReserve)) };
   }
 
   function spawnParticles(count: number, boost = 1) {
     if (reducedMotion() || cardWidth <= 0 || cardHeight <= 0) return;
     const target = caretTarget();
-    const waveBaseY = cardHeight - 10;
-    const waveMaxH = Math.min(76, cardHeight * 0.44);
+    const { bottom: waveBaseY, height: waveMaxH } = waveMetrics();
     for (let i = 0; i < count; i++) {
       if (particles.length >= 64) particles.shift();
       // Concentrate spawn points around the luminous central mound crest.
@@ -430,8 +446,7 @@ export function createVoiceUI(opts: VoiceUIOptions): VoiceUI {
     if (ctx && cardWidth > 0 && cardHeight > 0) {
       ctx.clearRect(0, 0, cardWidth, cardHeight);
 
-      const waveBottom = cardHeight - 10;
-      const waveHeight = Math.min(82, Math.max(54, cardHeight * 0.46));
+      const { bottom: waveBottom, height: waveHeight } = waveMetrics();
 
       // Subtle atmospheric aura glow under the active mound.
       const glowAlpha = phase === "connecting" ? 0.09 : 0.08 + smoothLevel * 0.22;
@@ -462,11 +477,11 @@ export function createVoiceUI(opts: VoiceUIOptions): VoiceUI {
   }
 
   function drawDotMatrix(c: CanvasRenderingContext2D, width: number, bottom: number, maxH: number) {
-    const padX = 16;
-    const stepX = 7.5;
-    const stepY = 7.2;
-    const cols = Math.max(12, Math.floor((width - padX * 2) / stepX));
-    const rows = Math.max(6, Math.floor(maxH / stepY));
+    const padX = width < 320 ? 10 : 16;
+    const stepX = width < 300 ? 6.5 : 7.5;
+    const stepY = maxH < 56 ? 6.4 : 7.2;
+    const cols = Math.max(10, Math.floor((width - padX * 2) / stepX));
+    const rows = Math.max(5, Math.floor(maxH / stepY));
     const startX = (width - (cols - 1) * stepX) * 0.5;
 
     for (let col = 0; col < cols; col++) {
@@ -510,11 +525,11 @@ export function createVoiceUI(opts: VoiceUIOptions): VoiceUI {
   }
 
   function drawAsciiWave(c: CanvasRenderingContext2D, width: number, bottom: number, maxH: number) {
-    const padX = 16;
-    const stepX = 8.4;
-    const stepY = 10.5;
-    const cols = Math.max(12, Math.floor((width - padX * 2) / stepX));
-    const rows = Math.max(5, Math.floor(maxH / stepY));
+    const padX = width < 320 ? 10 : 16;
+    const stepX = width < 300 ? 7.4 : 8.4;
+    const stepY = maxH < 56 ? 9.2 : 10.5;
+    const cols = Math.max(10, Math.floor((width - padX * 2) / stepX));
+    const rows = Math.max(4, Math.floor(maxH / stepY));
     const startX = (width - (cols - 1) * stepX) * 0.5;
 
     c.font = `600 10px ui-monospace, "JetBrains Mono", monospace`;

@@ -18,7 +18,7 @@ header .mark { --size: 56px; filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.4));
 header .thread { position: absolute; inset: 0 0 auto; }
 /* Only the sweep: the status beside it says the rest. */
 header .thread.busy { background: none; }
-.tools { display: flex; align-items: center; gap: 2px; min-width: 0; max-width: 60%; padding: 4px; border-radius: calc(var(--r) + 5px); background: var(--glass); box-shadow: var(--glass-edge); }
+.tools { display: flex; align-items: center; gap: 2px; min-width: 0; max-width: 66%; padding: 4px; border-radius: calc(var(--r) + 5px); background: var(--glass); box-shadow: var(--glass-edge); }
 #chat-picker { margin-right: 4px; }
 .icon { flex: none; display: grid; place-items: center; width: 38px; height: 38px; border-radius: var(--r); color: var(--text); transition: background var(--move), color var(--move); }
 .icon:hover:not(:disabled), .icon[aria-expanded="true"] { background: var(--soft-fill); }
@@ -93,12 +93,22 @@ article:hover .meta, article:focus-within .meta { opacity: 1; }
 .body hr { border: 0; border-top: 1px solid var(--line); }
 .body a { color: color-mix(in srgb, var(--hue) 70%, var(--bright)); text-underline-offset: 3px; text-decoration-color: color-mix(in srgb, var(--hue) 45%, transparent); }
 .body a:hover { text-decoration-color: currentColor; }
-/* A link's Copy button floats after it while pointing at it, without moving
-   the text around it. */
-.link { position: relative; }
-.link-copy { position: absolute; left: 100%; top: 50%; transform: translateY(-50%); margin-left: 2px; padding: 1px 6px; border-radius: var(--r-s); background: var(--high); color: var(--text); font-size: 11px; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity var(--move); z-index: 2; }
-.link:hover .link-copy, .link.copied .link-copy { opacity: 1; pointer-events: auto; }
-.links { margin: 0; padding: 8px 10px; list-style: none; max-width: 68ch; border-radius: var(--r); background: var(--glass); box-shadow: var(--glass-edge); }
+/* Inline Copy button beside each link: no hover gap, never clips off narrow panes,
+   and excluded from text selection so Ctrl+C across a paragraph stays clean. */
+.link { display: inline; }
+.link-copy {
+  display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+  vertical-align: -0.14em; margin-left: 4px; min-width: 20px; height: 20px; padding: 0 4px;
+  border-radius: var(--r-s); background: var(--soft-fill); color: var(--soft);
+  font: 600 11px/1 var(--sans); white-space: nowrap;
+  user-select: none; -webkit-user-select: none;
+  opacity: 0.65; transition: opacity var(--move), background var(--move), color var(--move);
+}
+.link-copy svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.link:hover .link-copy, .link:focus-within .link-copy, .link-copy:hover, .link-copy:focus-visible { opacity: 1; background: var(--high); color: var(--text); }
+.link.copied .link-copy { opacity: 1; padding: 0 6px; background: color-mix(in srgb, var(--good) 18%, var(--raised)); color: var(--good); }
+.link.copy-failed .link-copy { opacity: 1; padding: 0 6px; background: color-mix(in srgb, var(--bad) 18%, var(--raised)); color: var(--bad); }
+.links { margin: 0; padding: 8px 10px; list-style: none; max-width: min(100%, 68ch); border-radius: var(--r); background: var(--glass); box-shadow: var(--glass-edge); }
 .links li { display: flex; align-items: flex-start; gap: 8px; padding: 3px 0; }
 .links code { flex: 1; min-width: 0; font: 12px/1.5 var(--mono); color: var(--soft); overflow-wrap: anywhere; user-select: text; }
 .links button { flex: none; padding: 1px 8px; border-radius: var(--r-s); color: var(--faint); font-size: 11.5px; }
@@ -169,7 +179,8 @@ iframe { display: block; width: 100%; height: 340px; border: 0; border-radius: v
 #quote span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #quote button { width: 24px; height: 24px; border-radius: var(--r-s); color: var(--faint); text-align: center; }
 #quote button:hover { background: var(--high); color: var(--text); }
-#composer { display: flex; flex-direction: column; gap: 6px; padding: 14px 12px 12px; border-radius: var(--r-xl); background: var(--glass); box-shadow: var(--glass-edge), var(--lift); transition: box-shadow var(--move), padding var(--move); }
+footer { container-type: inline-size; container-name: composer; }
+#composer { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 14px 12px 12px; border-radius: var(--r-xl); background: var(--glass); box-shadow: var(--glass-edge), var(--lift); transition: box-shadow var(--move), padding var(--move); }
 #composer:focus-within { box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--focus) 75%, transparent), var(--lift); }
 #composer.dictating { padding: 0; overflow: hidden; }
 #composer.dictating > textarea, #composer.dictating > .actions { display: none; }
@@ -237,7 +248,9 @@ iframe { display: block; width: 100%; height: 340px; border: 0; border-radius: v
 }
 .voice-word.fresh {
   display: inline-block;
-  white-space: pre;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   animation: voice-materialize 280ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 @keyframes voice-materialize {
@@ -406,7 +419,7 @@ textarea { width: 100%; box-sizing: border-box; min-width: 0; resize: none; bord
 /* The box around it shows focus; a second, square ring inside looked wrong. */
 textarea:focus-visible { outline: none; }
 textarea::placeholder { color: var(--soft); }
-.actions { display: flex; align-items: center; gap: 2px; }
+.actions { display: flex; align-items: center; gap: 2px; min-width: 0; }
 /* Pickers: a pill button opening a menu — the shared pattern for the
    header selectors (approval mode, conversation), instead of a bare
    native dropdown. The menu opens up from the composer pill and down
@@ -417,7 +430,7 @@ textarea::placeholder { color: var(--soft); }
 .picker-button svg { flex: none; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 #work-mode .mode-dot { background: var(--hue); }
 #work-mode.chat .mode-dot { background: var(--faint); }
-.picker-menu { position: absolute; z-index: 5; width: 284px; max-width: 80vw; padding: 6px; border-radius: var(--r-l); background: var(--raised); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); }
+.picker-menu { position: absolute; z-index: 5; width: 284px; max-width: calc(100vw - 24px); padding: 6px; border-radius: var(--r-l); background: var(--raised); box-shadow: inset 0 0 0 1px var(--edge), var(--lift); }
 .picker-menu button { display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 8px 10px; border-radius: var(--r); text-align: left; }
 .picker-menu button:hover { background: var(--high); }
 .picker-menu button b { font-size: 14.5px; font-weight: 600; }
@@ -462,7 +475,7 @@ textarea::placeholder { color: var(--soft); }
 
 /* Going with the next message. */
 #attachments, #uses { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 2px 4px; max-height: 132px; overflow-y: auto; }
-.attached, .use { display: inline-flex; align-items: center; gap: 8px; max-width: 240px; padding: 4px 4px 4px 5px; border-radius: var(--r); background: var(--glass); box-shadow: var(--glass-edge); font-size: 12.5px; }
+.attached, .use { display: inline-flex; align-items: center; gap: 8px; max-width: min(240px, 100%); padding: 4px 4px 4px 5px; border-radius: var(--r); background: var(--glass); box-shadow: var(--glass-edge); font-size: 12.5px; }
 .attached img { width: 36px; height: 36px; border-radius: var(--r-s); object-fit: cover; }
 .attached .ext { width: 32px; height: 36px; }
 .attached-name { display: flex; flex-direction: column; min-width: 0; line-height: 1.35; }
@@ -638,16 +651,6 @@ body.viewer-dragging iframe { pointer-events: none; }
 .code .hljs-addition, #view-body.code .hljs-addition { color: var(--good); background: color-mix(in srgb, var(--good) 12%, transparent); }
 .code .hljs-deletion, #view-body.code .hljs-deletion { color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
 
-@media (max-width: 560px) {
-  .who span { visibility: hidden; }
-  #state { max-width: 42%; }
-}
-@media (max-width: 460px) {
-  header, main, .dock { padding-left: 14px; padding-right: 14px; }
-  .who span { display: none; }
-  header .mark { display: none; }
-}
-
 .chat-tab-close { opacity: .75; padding: 0 2px; border-radius: 4px; }
 .chat-tab-close:hover { opacity: 1; }
 
@@ -662,7 +665,7 @@ body.viewer-dragging iframe { pointer-events: none; }
 /* Floating voice call card (bottom-right, draggable, collapsible) */
 #call-toggle[aria-pressed="true"] { color: var(--good); }
 #call-card {
-  position: fixed; right: 20px; bottom: 20px; z-index: 40; width: 256px;
+  position: fixed; right: 20px; bottom: 20px; z-index: 40; width: 256px; max-width: calc(100vw - 20px);
   display: flex; flex-direction: column; gap: 10px; padding: 12px 14px 14px;
   border-radius: 18px;
   background: color-mix(in srgb, var(--panel) 88%, transparent);
@@ -803,6 +806,7 @@ body.activity-open #activity-badge { display: none; }
 [data-density="compact"] .code pre { padding: 9px 12px; line-height: 1.45; }
 [data-density="compact"] th, [data-density="compact"] td { padding: 5px 11px; }
 [data-density="compact"] #composer { padding: 6px 8px; gap: 2px; }
+[data-density="compact"] #composer.dictating { padding: 0; }
 
 /* Search covers the chat, not the panel beside it. */
 @media (min-width: 820px) { body.activity-open #search { right: calc(var(--activity-width) + var(--activity-gap)); } }
@@ -975,3 +979,87 @@ body.viewer-full #viewer { width: 100vw !important; }
 }
 .artifact-building .writing-bar { width: min(260px, 70%); }
 .artifact-building strong { font: var(--title-weight) 19px/1.3 var(--title); }
+
+/* Responsive dictation card, composer & narrow split-pane rules (down to 252 CSS px).
+   Kept at the end so they cleanly win over all base and [data-density="compact"] rules. */
+@container composer (max-width: 480px) {
+  #voice-card { min-height: 158px; padding: 14px 14px 10px; }
+  .voice-top { flex-direction: column; align-items: stretch; gap: 10px; min-height: 0; }
+  .voice-transcript { max-height: 92px; padding: 0 2px 2px; font-size: 16px; }
+  .voice-aside { width: 100%; flex-direction: row; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  .voice-meta { min-width: 0; gap: 8px; }
+  .voice-controls { margin-left: auto; gap: 6px; }
+  .voice-btn { width: 32px; height: 32px; }
+  .voice-btn.stop { width: 36px; height: 36px; }
+  .voice-wave-space { height: 62px; }
+  [data-density="compact"] #voice-card { min-height: 136px; padding: 11px 12px 8px; }
+  [data-density="compact"] .voice-wave-space { height: 52px; }
+}
+@container composer (max-width: 440px) {
+  #composer:not(.dictating) { padding: 10px 10px 9px; gap: 5px; }
+  [data-density="compact"] #composer:not(.dictating) { padding: 6px 8px; gap: 2px; }
+  #composer .icon { width: 34px; height: 34px; }
+  #composer .picker-button { height: 34px; padding: 0 10px; gap: 5px; font-size: 13px; }
+  #approval-mode { margin-left: 2px; }
+  #send { width: 38px; height: 36px; padding: 0; justify-content: center; margin-left: 2px; }
+  #send span { display: none; }
+  #stop { width: 36px; height: 36px; margin-left: 2px; }
+}
+@container composer (max-width: 340px) {
+  #voice-card { min-height: 146px; padding: 12px 12px 8px; }
+  .voice-top { gap: 8px; }
+  .voice-transcript { max-height: 80px; font-size: 15px; line-height: 1.42; }
+  .voice-aside { gap: 6px; }
+  .voice-meta { flex: 1 1 auto; justify-content: space-between; gap: 6px; }
+  .voice-status { font-size: 12.5px; gap: 5px; }
+  .voice-style button { height: 21px; padding: 0 7px; font-size: 10.5px; }
+  .voice-btn { width: 30px; height: 30px; }
+  .voice-btn svg { width: 14px; height: 14px; }
+  .voice-btn.stop { width: 34px; height: 34px; }
+  .voice-btn.stop svg { width: 13px; height: 13px; }
+  .voice-wave-space { height: 50px; }
+  [data-density="compact"] #voice-card { min-height: 128px; padding: 10px 10px 6px; }
+  [data-density="compact"] .voice-wave-space { height: 44px; }
+  #composer:not(.dictating) { padding: 9px 8px 8px; gap: 4px; }
+  textarea { padding: 2px 6px; font-size: 15px; }
+  .actions { flex-wrap: wrap; row-gap: 6px; }
+  #composer .icon { width: 32px; height: 32px; }
+  #composer .picker-button { height: 32px; padding: 0 8px; font-size: 12.5px; }
+  #send, #stop { width: 34px; height: 32px; }
+}
+
+@media (max-width: 560px) {
+  .who span { visibility: hidden; }
+  #state { max-width: 36%; height: 34px; padding: 0 10px; font-size: 13px; }
+  .tools { max-width: none; flex: 0 1 auto; }
+  #chats-button { max-width: 140px; }
+}
+@media (max-width: 460px) {
+  header, main, .dock, [data-density="compact"] main, [data-density="compact"] .dock { padding-left: 14px; padding-right: 14px; }
+  #chat-tabs { padding-left: 14px; padding-right: 14px; }
+  header { gap: 8px; }
+  .who h1, [data-density="compact"] .who h1 { font-size: 24px; }
+  .who span { display: none; }
+  header .mark { display: none; }
+  header .icon { width: 32px; height: 32px; }
+  #chat-picker { margin-right: 2px; flex: 0 1 auto; }
+  #chats-button { max-width: 108px; height: 32px; padding: 0 9px; font-size: 13px; }
+  #chats-menu { left: 0; right: auto; }
+  #artifacts-button { height: 32px; padding: 0 8px; }
+  .approval { padding: 14px 14px; }
+}
+@media (max-width: 360px) {
+  header, main, .dock, [data-density="compact"] main, [data-density="compact"] .dock { padding-left: 10px; padding-right: 10px; }
+  #chat-tabs { padding-left: 10px; padding-right: 10px; }
+  header { height: auto; min-height: var(--bar); flex-wrap: wrap; row-gap: 6px; padding-top: 8px; padding-bottom: 8px; }
+  .tools { max-width: 100%; flex-wrap: wrap; }
+  .dock, [data-density="compact"] .dock { padding-bottom: 10px; }
+  .who { min-width: 44px; }
+  .who h1, [data-density="compact"] .who h1 { font-size: 19px; }
+  header .icon { width: 30px; height: 30px; }
+  #chats-button { max-width: 96px; height: 30px; padding: 0 8px; font-size: 12.5px; }
+  #artifacts-button { height: 30px; padding: 0 8px; }
+  article.user > .body { max-width: 92%; padding: 10px 14px; }
+  .approval dl { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  #call-card { right: 10px; bottom: 10px; }
+}

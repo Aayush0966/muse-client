@@ -27,6 +27,11 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 - The Activity panel shows the page Muse is working in, live. Click it to open the page beside the chat.
 - Quick ask puts a question to either Muse from any program.
 
+**Top pill & voice** (Linux Wayland)
+- A slim bar docked at the top edge of your screen for quick prompts, live status, and one-tap approvals.
+- Optional hands-free local voice ("Hey Nova" via Nemotron ears and Kokoro speech), configurable in **Settings → Top pill & Voice**.
+- Risky and desktop actions triggered by voice always ask on the pill first.
+
 **In your meetings** (Linux)
 
 ![Iris in a Google Meet call, with what was said beside it](docs/images/meeting.webp)
@@ -99,6 +104,7 @@ There is no download yet. You can [build it yourself](#build-it-yourself).
 | `Ctrl 1` to `Ctrl 9` | Switch account |
 | `Ctrl Tab` | New page beside the chat |
 | `Ctrl F` | Search your chats |
+| `Ctrl M` | Start or stop dictation in chat |
 | `Alt A` / `Alt D` | Allow once, or don't allow, the first request waiting |
 | `Ctrl Shift M` | Show or hide the app from anywhere |
 | `Ctrl Shift Space` | Quick ask from anywhere |

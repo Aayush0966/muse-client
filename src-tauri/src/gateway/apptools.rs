@@ -257,6 +257,23 @@ pub fn mentions(mentions: &[Mention]) -> String {
     format!("{}\n{}\n{}", chat::USE_OPEN, lines.join("\n"), chat::USE_CLOSE)
 }
 
+/// Short human step label for the top-of-screen pill while a tool runs
+/// (e.g. "Screenshot", "Click", "Run command").
+pub fn pill_step(request: &Value) -> String {
+    let name = request["tool"].as_str().unwrap_or_default();
+    match name {
+        "desktop_screenshot" | "screenshot" => "Screenshot".into(),
+        "desktop_click" | "click" => "Click".into(),
+        "desktop_type" | "type" => "Type".into(),
+        "desktop_key" | "press_key" => "Press key".into(),
+        "desktop_focus" => "Focus window".into(),
+        "desktop_windows" => "List windows".into(),
+        "desktop_controls" => "Read controls".into(),
+        "run_command" => "Run command".into(),
+        _ => describe(None, request).0,
+    }
+}
+
 /// How a request reads in the conversation: (title, detail).
 pub fn describe(app: Option<&AppHandle>, request: &Value) -> (String, String) {
     let text = |key: &str| request[key].as_str().unwrap_or_default().to_string();
@@ -291,6 +308,7 @@ pub fn describe(app: Option<&AppHandle>, request: &Value) -> (String, String) {
         "desktop_help" => "Desktop tools help",
         "desktop_screenshot" => "Desktop screenshot",
         "desktop_windows" => "List desktop windows",
+        "desktop_controls" => "List window controls",
         "desktop_focus" => "Focus window",
         "desktop_click" => "Desktop click",
         "desktop_type" => "Desktop type",

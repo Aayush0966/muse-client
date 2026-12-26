@@ -44,10 +44,12 @@ mod gateway;
 mod widgets;
 mod library;
 mod wallpaper;
+mod wayland_pointer;
 mod meet;
 mod muse_tabs;
 mod notify;
 mod pages;
+mod pill;
 mod quick;
 mod relay;
 mod run;
@@ -97,6 +99,8 @@ struct AccountMeta {
 const COMMAND_TIMEOUT_SECS: u64 = 60;
 /// Output beyond this is cut, so one noisy command can't eat memory.
 const MAX_COMMAND_OUTPUT: usize = 1024 * 1024;
+/// Maximum UTF-8 payload accepted by native `copy_text`.
+const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 struct AppState {
@@ -220,8 +224,213 @@ fn focused_account(app: &tauri::AppHandle) -> Option<String> {
     app.state::<AppState>().visible_ids.lock().ok()?.first().cloned()
 }
 
-/// Intercept Ctrl+K, Ctrl+1..9, Ctrl+W, Ctrl+Tab, and Alt+1..9 across the GTK
-/// window (including inside child webviews).
+/// Pick the account whose chat dictation should be toggled: explicit request
+/// (if known), else the account currently on screen, else the active account,
+/// else the first known signed-in account. Never returns a page tab id.
+fn resolve_mic_account(app: &tauri::AppHandle, requested: Option<&str>) -> Option<String> {
+    let known = app.state::<AppState>().known_ids.lock().ok()?.clone();
+    if let Some(id) = requested.map(sanitize_id).filter(|id| known.contains(id)) {
+        return Some(id);
+    }
+    if let Some(id) = app
+        .state::<AppState>()
+        .visible_ids
+        .lock()
+        .ok()
+        .and_then(|v| v.first().cloned())
+        .filter(|id| known.contains(id))
+    {
+        return Some(id);
+    }
+    if let Some(id) = app
+        .state::<AppState>()
+        .active_id
+        .lock()
+        .ok()
+        .and_then(|a| a.clone())
+        .filter(|id| known.contains(id))
+    {
+        return Some(id);
+    }
+    let mut ids: Vec<String> = known.into_iter().collect();
+    ids.sort();
+    ids.iter()
+        .find(|id| gateway::service::signed_in(id))
+        .cloned()
+        .or_else(|| ids.into_iter().next())
+}
+
+/// Toggle dictation in the active account's chat webview. Emits
+/// `chat://toggle-mic` ONLY to that chat webview (never broadcast, never to
+/// untrusted web pages). Keeps any right-side split browser page open when the
+/// chat is already in view; switches to the chat first when covered or hidden.
+fn trigger_chat_mic(app: &tauri::AppHandle, requested: Option<&str>) -> Result<(), String> {
+    let account = resolve_mic_account(app, requested).ok_or("no active account")?;
+    let label = webview_label(&account);
+    let covered = app.state::<AppState>().covered.load(Ordering::Relaxed);
+    let on_screen = !covered
+        && app
+            .state::<AppState>()
+            .visible_ids
+            .lock()
+            .ok()
+            .is_some_and(|v| v.first().map(String::as_str) == Some(account.as_str()))
+        && in_view(app, &account, &account);
+    if on_screen {
+        if let Some(wv) = app.get_webview(&label) {
+            let _ = wv.set_focus();
+            return app
+                .emit_to(tauri::EventTarget::webview(label), "chat://toggle-mic", ())
+                .map_err(|e| e.to_string());
+        }
+    }
+    // Chat is covered (Settings/Now) or hidden behind a narrow full-width page:
+    // ask the shell to bring the chat into view first, then toggle its mic.
+    let _ = app.emit_to(tauri::EventTarget::webview("main"), "quick://open", account.clone());
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = ensure_chat(&handle, &account);
+        for _ in 0..16 {
+            let ready = !handle.state::<AppState>().covered.load(Ordering::Relaxed)
+                && in_view(&handle, &account, &account)
+                && handle.get_webview(&label).is_some();
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if let Some(wv) = handle.get_webview(&label) {
+            let _ = wv.set_focus();
+        }
+        let _ = handle.emit_to(tauri::EventTarget::webview(label), "chat://toggle-mic", ());
+    });
+    Ok(())
+}
+
+/// Toggle dictation in the active Muse's chat. Allowed only for the main
+/// interface webview (Command Palette & non-Linux Ctrl+M/Cmd+M fallback).
+#[tauri::command]
+async fn toggle_chat_mic(app: tauri::AppHandle, account: Option<String>) -> Result<(), String> {
+    trigger_chat_mic(&app, account.as_deref())
+}
+
+/// Only the app's own local screens (`main`, `quick`, or account chat pages
+/// `/chat.html` — never external page tabs `muse-p*`) may write the clipboard.
+fn is_local_app_webview(label: &str, url: Option<&Url>) -> bool {
+    if label == "main" {
+        return true;
+    }
+    let Some(u) = url else { return false };
+    if u.scheme() == "https" {
+        return false;
+    }
+    if label == quick::LABEL {
+        return u.path() == "/quick.html";
+    }
+    label
+        .strip_prefix("muse-")
+        .is_some_and(|id| !pages::is_page_id(id) && u.path() == "/chat.html")
+}
+
+fn validate_clipboard_text(text: &str) -> Result<(), String> {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return Err("text is too large for the clipboard".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn copy_via_wl_copy(text: &str) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+
+    let session_env = desktop::session_env();
+    let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || session_env.iter().any(|kv| kv.starts_with("WAYLAND_DISPLAY="));
+    if !on_wayland {
+        return Err("not on Wayland".into());
+    }
+    let mut cmd = tokio::process::Command::new("wl-copy");
+    if text.is_empty() {
+        cmd.arg("--clear").stdin(Stdio::null());
+    } else {
+        cmd.args(["--type", "text/plain;charset=utf-8"]).stdin(Stdio::piped());
+    }
+    // Never pipe stdout/stderr: wl-copy forks a background daemon that inherits
+    // open FDs, which would hang waiting for EOF.
+    cmd.stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    for kv in session_env {
+        if let Some((k, v)) = kv.split_once('=') {
+            if std::env::var_os(k).is_none() {
+                cmd.env(k, v);
+            }
+        }
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("wl-copy unavailable: {e}"))?;
+    if !text.is_empty() {
+        let mut stdin = child.stdin.take().ok_or("wl-copy stdin unavailable")?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            stdin.write_all(text.as_bytes()).await?;
+            stdin.flush().await
+        })
+        .await
+        .map_err(|_| "wl-copy write timed out".to_string())?
+        .map_err(|e| format!("wl-copy write failed: {e}"))?;
+        drop(stdin);
+    }
+    let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+        .await
+        .map_err(|_| "wl-copy timed out".to_string())?
+        .map_err(|e| format!("wl-copy wait failed: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("wl-copy exited with {status}"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn copy_via_gtk(app: &tauri::AppHandle, text: String) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+        clipboard.set_text(&text);
+        clipboard.store();
+        let _ = tx.send(());
+    })
+    .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(2)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|_| "clipboard did not answer".to_string())
+}
+
+/// Write UTF-8 text to the system clipboard reliably on Linux Wayland/Hyprland
+/// (preferring `wl-copy` so clipboard ownership persists across apps without
+/// blocking, with GTK clipboard fallback). On non-Linux, returns an error so
+/// JS falls back to `navigator.clipboard.writeText`.
+#[tauri::command]
+async fn copy_text(app: tauri::AppHandle, webview: tauri::Webview, text: String) -> Result<(), String> {
+    let url = webview.url().ok();
+    if !is_local_app_webview(webview.label(), url.as_ref()) {
+        return Err("only local app screens may write the clipboard".into());
+    }
+    validate_clipboard_text(&text)?;
+    #[cfg(target_os = "linux")]
+    {
+        if copy_via_wl_copy(&text).await.is_ok() {
+            return Ok(());
+        }
+        return copy_via_gtk(&app, text).await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, text);
+        Err("native clipboard copy is only supported on Linux".into())
+    }
+}
+
+/// Intercept Ctrl+K, Ctrl+M, Ctrl+1..9, Ctrl+W, Ctrl+Tab, and Alt+1..9 across
+/// the GTK window (including inside child webviews).
 #[cfg(target_os = "linux")]
 fn install_shortcuts(window: &Window) {
     use gtk::gdk;
@@ -235,12 +444,16 @@ fn install_shortcuts(window: &Window) {
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
         let super_key = state.contains(gdk::ModifierType::SUPER_MASK);
         let key = ev.keyval();
-        // Ctrl+K, Ctrl+1..9, and Ctrl+W belong to the interface even while a
-        // page has keyboard focus.
+        // Ctrl+K, Ctrl+M, Ctrl+1..9, and Ctrl+W belong to the interface even
+        // while a right-side page webview or top bar has keyboard focus.
         if ctrl && !alt && !shift && !super_key {
             if let Some(c) = key.to_unicode() {
                 if c.eq_ignore_ascii_case(&'k') {
                     let _ = app.emit("app://palette", ());
+                    return gtk::glib::Propagation::Stop;
+                }
+                if c.eq_ignore_ascii_case(&'m') {
+                    let _ = trigger_chat_mic(&app, None);
                     return gtk::glib::Propagation::Stop;
                 }
                 if c.eq_ignore_ascii_case(&'w') {
@@ -655,9 +868,12 @@ async fn sync_accounts(app: tauri::AppHandle, accounts: Vec<AccountMeta>) -> Res
     }
     gateway::service::sync(&app, &wanted);
     relay::sync(&app, &wanted);
+    pill::sync_accounts(&app);
     let ids: Vec<String> = wanted.into_iter().collect();
     pages::restore(&app, &ids);
-    layout_visible(&app)
+    layout_visible(&app)?;
+    pill::sync_accounts(&app);
+    Ok(())
 }
 
 /// Show one account and hide the rest. Only the first known id is used; it
@@ -705,7 +921,9 @@ async fn set_visible_accounts(app: tauri::AppHandle, ids: Vec<String>) -> Result
             pages::wake(&app, &shown)?;
         }
     }
-    layout_visible(&app)
+    layout_visible(&app)?;
+    pill::sync_accounts(&app);
+    Ok(())
 }
 
 /// Hide every pane while the interface shows a screen of its own, or bring
@@ -729,7 +947,9 @@ async fn set_split(app: tauri::AppHandle, chat: f64) -> Result<(), String> {
         return Err("not a size".into());
     }
     *app.state::<AppState>().split.lock().map_err(|e| e.to_string())? = Some(chat.clamp(0.28, 0.72));
-    layout_visible(&app)
+    layout_visible(&app)?;
+    pill::sync_accounts(&app);
+    Ok(())
 }
 
 /// Store an account's enabled skill names inside that account's webview
@@ -921,6 +1141,7 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 /// from the ExitRequested handler; the wait is fixed, so quit can
 /// never hang on a stuck webview.
 fn graceful_exit(app: tauri::AppHandle, code: Option<i32>) {
+    pill::shut(&app);
     pages::save(&app);
     gateway::call::shut(&app);
     gateway::signin::close(&app, None);
@@ -1006,6 +1227,7 @@ pub fn run() {
         .manage(gateway::service::Mic::default())
         .manage(gateway::call::VoiceCalls::default())
         .manage(meet::Meetings::default())
+        .manage(pill::Pill::default())
         // Widgets load from widget://, not srcdoc: a srcdoc document
         // inherits the window's policy (no inline scripts) and stays
         // blank. Served documents carry their own policy instead.
@@ -1050,6 +1272,7 @@ pub fn run() {
                     tauri::WindowEvent::Destroyed => {
                         gateway::signin::close(&handle, None);
                         quick::close(&handle);
+                        pill::shut(&handle);
                     }
                     tauri::WindowEvent::CloseRequested { api, .. }
                         if agents::settings(&handle).keep_running =>
@@ -1082,6 +1305,7 @@ pub fn run() {
             if let Err(e) = register_hotkey(app) {
                 crate::debug::error(&format!("global hotkey unavailable: {e}"));
             }
+            pill::start(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1118,6 +1342,8 @@ pub fn run() {
             browser_forward,
             set_covered,
             set_split,
+            toggle_chat_mic,
+            copy_text,
             pages::chat_pages,
             pages::chat_page_show,
             pages::chat_page_close,
@@ -1191,7 +1417,12 @@ pub fn run() {
             gateway::service::chat_search,
             gateway::service::chat_library,
             gateway::service::chat_local_decide,
-            gateway::service::chat_clipboard_image
+            gateway::service::chat_clipboard_image,
+            pill::pill_status,
+            pill::pill_config_get,
+            pill::pill_config_set,
+            pill::pill_toggle,
+            pill::pill_restart
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -1212,6 +1443,7 @@ pub fn run() {
             // still saves (last_url/pending make it safe even with
             // the webviews already gone).
             tauri::RunEvent::Exit => {
+                pill::shut(app);
                 pages::save(app);
                 gateway::call::shut(app);
                 meet::shut(app);
@@ -1240,6 +1472,57 @@ mod tests {
         // Large text needs more: there the page covers the chat.
         assert_eq!(pane((1100.0, 800.0), 1.25, true, Some(0.4)), (0.0, 140.0, 1100.0, 660.0));
         assert_eq!(pane((800.0, 600.0), 1.0, true, Some(0.4)), (0.0, 112.0, 800.0, 488.0));
+    }
+
+    #[test]
+    fn split_panes_never_overlap_and_preserve_css_min_width_across_zooms() {
+        for zoom in [0.8, 1.0, 1.25, 1.5] {
+            let width = 900.0 * zoom;
+            let chat = pane((width, 800.0), zoom, false, Some(0.28));
+            let page = pane((width, 800.0), zoom, true, Some(0.28));
+            // Chat and page panes never overlap and leave room for the zoomed gutter.
+            assert!(page.0 >= chat.0 + chat.2 + 10.0 * zoom - 0.5);
+            assert!(chat.2 >= 1.0 && page.2 >= 1.0);
+            // Effective CSS viewport width at minimum split (0.28) stays >= 252 CSS px.
+            assert!((chat.2 / zoom - 252.0).abs() <= 1.0, "zoom={zoom} css_w={}", chat.2 / zoom);
+        }
+    }
+
+    #[test]
+    fn toggle_chat_mic_is_restricted_to_main_capability_only() {
+        assert!(include_str!("../capabilities/default.json").contains("allow-toggle-chat-mic"));
+        assert!(!include_str!("../capabilities/light-chat.json").contains("allow-toggle-chat-mic"));
+        assert!(!include_str!("../capabilities/quick.json").contains("allow-toggle-chat-mic"));
+    }
+
+    #[test]
+    fn copy_text_allowed_across_all_three_local_capabilities() {
+        assert!(include_str!("../capabilities/default.json").contains("allow-copy-text"));
+        assert!(include_str!("../capabilities/light-chat.json").contains("allow-copy-text"));
+        assert!(include_str!("../capabilities/quick.json").contains("allow-copy-text"));
+    }
+
+    #[test]
+    fn copy_text_guards_local_webviews_and_size_cap() {
+        let local_chat = Url::parse("tauri://localhost/chat.html").unwrap();
+        let dev_chat = Url::parse("http://localhost:1420/chat.html").unwrap();
+        let local_quick = Url::parse("tauri://localhost/quick.html").unwrap();
+        let ext_https = Url::parse("https://example.com/chat.html").unwrap();
+
+        assert!(super::is_local_app_webview("main", None));
+        assert!(super::is_local_app_webview("quick", Some(&local_quick)));
+        assert!(super::is_local_app_webview("muse-acc1", Some(&local_chat)));
+        assert!(super::is_local_app_webview("muse-acc1", Some(&dev_chat)));
+
+        // External page tabs and remote HTTPS origins must be refused.
+        assert!(!super::is_local_app_webview("muse-page-1", Some(&local_chat)));
+        assert!(!super::is_local_app_webview("muse-acc1", Some(&ext_https)));
+        assert!(!super::is_local_app_webview("quick", Some(&ext_https)));
+        assert!(!super::is_local_app_webview("other", Some(&local_chat)));
+
+        assert!(super::validate_clipboard_text("").is_ok());
+        assert!(super::validate_clipboard_text("https://example.com/path?a=1").is_ok());
+        assert!(super::validate_clipboard_text(&"x".repeat(super::MAX_CLIPBOARD_BYTES + 1)).is_err());
     }
 
     /// Every registered command must be declared in build.rs COMMANDS

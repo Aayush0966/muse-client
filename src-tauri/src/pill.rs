@@ -1,0 +1,2296 @@
+// Top-of-screen Wayland pill (Linux): bundles and supervises the GTK4
+// gtk4-layer-shell helper in `src-tauri/pill/`, speaks newline-delimited JSON
+// over stdin/stdout, and bridges voice/text prompts, live Muse status,
+// approvals (with voice-turn approval seatbelt), and replies.
+//
+// On non-Linux targets, commands and hooks compile cleanly as safe no-ops
+// reporting `supported: false`.
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter, EventTarget, Manager};
+
+use crate::approvals::{ApprovalMode, Request as ApprovalRequest};
+use crate::gateway::login;
+
+const CHANGED_EVENT: &str = "pill://changed";
+const CONFIG_FILE: &str = "pill.json";
+const BUNDLE_HASH_FILE: &str = ".bundle.sha256";
+const MAX_SPEAKABLE_CHARS: usize = 320;
+
+#[cfg(target_os = "linux")]
+const BACKOFF_SECS: &[u64] = &[1, 2, 4, 8, 15, 30];
+#[cfg(target_os = "linux")]
+const MAX_QUICK_CRASHES: u32 = 6;
+#[cfg(target_os = "linux")]
+const HEALTHY_UPTIME_SECS: u64 = 20;
+
+/// Exact candidate paths probed for `libgtk4-layer-shell.so` (primary order
+/// matches Fedora/Arch, RHEL/Fedora lib64, Debian/Ubuntu, then `.so.0` fallback).
+const LAYER_SHELL_CANDIDATES: &[&str] = &[
+    "/usr/lib/libgtk4-layer-shell.so",
+    "/usr/lib64/libgtk4-layer-shell.so",
+    "/usr/lib/x86_64-linux-gnu/libgtk4-layer-shell.so",
+    "/usr/lib/libgtk4-layer-shell.so.0",
+    "/usr/lib64/libgtk4-layer-shell.so.0",
+    "/usr/lib/x86_64-linux-gnu/libgtk4-layer-shell.so.0",
+    "/usr/lib/aarch64-linux-gnu/libgtk4-layer-shell.so",
+    "/usr/lib/aarch64-linux-gnu/libgtk4-layer-shell.so.0",
+];
+
+/// Every runtime Python module in `src-tauri/pill/` (excluding `test_pill.py`),
+/// bundled directly into the binary so `muse-client` stays self-contained.
+#[cfg(target_os = "linux")]
+pub(crate) const BUNDLED_FILES: &[(&str, &str)] = &[
+    ("pill.py", include_str!("../pill/pill.py")),
+    ("protocol.py", include_str!("../pill/protocol.py")),
+    ("dialog.py", include_str!("../pill/dialog.py")),
+    ("island.py", include_str!("../pill/island.py")),
+    ("kit.py", include_str!("../pill/kit.py")),
+    ("theme.py", include_str!("../pill/theme.py")),
+    ("voice.py", include_str!("../pill/voice.py")),
+    ("speech.py", include_str!("../pill/speech.py")),
+    ("echo.py", include_str!("../pill/echo.py")),
+];
+
+// --------------------------------------------------------------- Config ----
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct PillConfig {
+    pub(crate) enabled: bool,
+    pub(crate) voice_enabled: bool,
+    pub(crate) awake_secs: u32,
+    pub(crate) voice: String,
+    pub(crate) pace: u8,
+    pub(crate) reduced_motion: bool,
+}
+
+impl Default for PillConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            voice_enabled: false,
+            awake_secs: 30,
+            voice: "Heart".to_string(),
+            pace: 1,
+            reduced_motion: false,
+        }
+    }
+}
+
+impl PillConfig {
+    pub(crate) fn default_for_env(env: &EnvProbe) -> Self {
+        let supported = env.supported();
+        Self {
+            enabled: supported,
+            voice_enabled: supported && (env.ears_path.is_some() || env.voice_path.is_some()),
+            awake_secs: 30,
+            voice: "Heart".to_string(),
+            pace: 1,
+            reduced_motion: false,
+        }
+    }
+
+    pub(crate) fn sanitized(mut self) -> Self {
+        self.awake_secs = self.awake_secs.clamp(5, 300);
+        self.voice = if self.voice == "Michael" {
+            "Michael".to_string()
+        } else {
+            "Heart".to_string()
+        };
+        self.pace = self.pace.min(2);
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct PillStatus {
+    pub(crate) supported: bool,
+    pub(crate) platform: String,
+    pub(crate) wayland: bool,
+    pub(crate) python3: Option<String>,
+    pub(crate) layer_shell: Option<String>,
+    pub(crate) ears_path: Option<String>,
+    pub(crate) voice_path: Option<String>,
+    pub(crate) ears_ready: bool,
+    pub(crate) ears_reason: Option<String>,
+    pub(crate) voice_ready: bool,
+    pub(crate) voice_reason: Option<String>,
+    pub(crate) echo_cancel_ready: bool,
+    pub(crate) running: bool,
+    pub(crate) visible: bool,
+    pub(crate) muted: bool,
+    pub(crate) last_error: Option<String>,
+    pub(crate) config: PillConfig,
+}
+
+// ------------------------------------------------------ Environment Probe ----
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EnvProbe {
+    pub(crate) platform: String,
+    pub(crate) wayland: bool,
+    pub(crate) python3: Option<String>,
+    pub(crate) layer_shell: Option<String>,
+    pub(crate) ears_path: Option<String>,
+    pub(crate) voice_path: Option<String>,
+}
+
+impl EnvProbe {
+    pub(crate) fn supported(&self) -> bool {
+        self.platform == "linux"
+            && self.wayland
+            && self.python3.is_some()
+            && self.layer_shell.is_some()
+    }
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+fn xdg_data_home() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home_dir().join(".local").join("share"))
+}
+
+pub(crate) fn find_layer_shell_in<P: AsRef<Path>>(candidates: &[P]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .map(|p| p.as_ref())
+        .find(|p| p.is_file())
+        .map(Path::to_path_buf)
+}
+
+pub(crate) fn find_layer_shell() -> Option<PathBuf> {
+    find_layer_shell_in(LAYER_SHELL_CANDIDATES)
+}
+
+/// Prepend `lib` to `LD_PRELOAD` without duplicating an already-present entry.
+pub(crate) fn merge_ld_preload(existing: Option<&str>, lib: &str) -> String {
+    let existing = existing.unwrap_or("").trim();
+    if existing.is_empty() {
+        return lib.to_string();
+    }
+    let already = existing
+        .split([':', ' '])
+        .any(|entry| entry == lib);
+    if already {
+        existing.to_string()
+    } else {
+        format!("{lib}:{existing}")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.is_file()
+        && std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn find_python3() -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("python3");
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for fallback in ["/usr/bin/python3", "/usr/local/bin/python3"] {
+        let p = Path::new(fallback);
+        if is_executable(p) {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn detect_wayland() -> bool {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    if std::env::var("XDG_SESSION_TYPE")
+        .map(|v| v.eq_ignore_ascii_case("wayland"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    // Also check session_env() in case the app was started from a systemd/tray unit.
+    crate::desktop::session_env()
+        .iter()
+        .any(|kv| kv.starts_with("WAYLAND_DISPLAY="))
+}
+
+#[cfg(target_os = "linux")]
+fn dir_has_nemotron_model(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if dir.join("encoder.int8.onnx").is_file()
+        || dir.join("encoder.onnx").is_file()
+        || dir.join("tokens.txt").is_file()
+    {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("sherpa-onnx-nemotron") && entry.path().is_dir() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn find_ears_path() -> Option<String> {
+    for var in ["MUSE_PILL_SPEECH_PYTHON", "MUSE_PILL_SPEECH_DIR", "NOVA_SPEECH_PYTHON", "NOVA_SPEECH_DIR"] {
+        if let Ok(val) = std::env::var(var) {
+            let val = val.trim();
+            if !val.is_empty() && Path::new(val).exists() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    let data = xdg_data_home();
+    let home = home_dir();
+    for dir in [
+        data.join("com.muse-client.app").join("ears"),
+        data.join("nova").join("ears"),
+        data.join("nova").join("listening"),
+    ] {
+        if dir.is_dir() && (dir.join("venv").is_dir() || dir_has_nemotron_model(&dir)) {
+            return Some(dir.display().to_string());
+        }
+    }
+    let scribe = home.join("work").join("tools").join("scribe");
+    let scribe_venv = scribe.join(".venv");
+    let scribe_py = scribe_venv.join("bin").join("python3");
+    let scribe_models = scribe.join("models");
+    if (is_executable(&scribe_py) || is_executable(&scribe_venv.join("bin").join("python")))
+        && dir_has_nemotron_model(&scribe_models)
+    {
+        return Some(scribe_venv.display().to_string());
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn dir_has_kokoro(dir: &Path) -> bool {
+    dir.is_dir()
+        && dir.join("kokoro-v1.0.onnx").is_file()
+        && dir.join("voices-v1.0.bin").is_file()
+}
+
+#[cfg(target_os = "linux")]
+fn find_voice_path() -> Option<String> {
+    if let Ok(val) = std::env::var("MUSE_PILL_VOICES_DIR") {
+        let val = val.trim();
+        if !val.is_empty() && dir_has_kokoro(Path::new(val)) {
+            return Some(val.to_string());
+        }
+    }
+    let data = xdg_data_home();
+    for dir in [
+        data.join("com.muse-client.app").join("voices"),
+        data.join("nova").join("voices"),
+    ] {
+        if dir_has_kokoro(&dir) {
+            return Some(dir.display().to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn probe_env() -> EnvProbe {
+    let platform = std::env::consts::OS.to_string();
+    #[cfg(target_os = "linux")]
+    {
+        EnvProbe {
+            platform,
+            wayland: detect_wayland(),
+            python3: find_python3().map(|p| p.display().to_string()),
+            layer_shell: find_layer_shell().map(|p| p.display().to_string()),
+            ears_path: find_ears_path(),
+            voice_path: find_voice_path(),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        EnvProbe {
+            platform,
+            wayland: false,
+            python3: None,
+            layer_shell: None,
+            ears_path: None,
+            voice_path: None,
+        }
+    }
+}
+
+// --------------------------------------------------- Config Persistence ----
+
+fn config_path() -> PathBuf {
+    login::config_dir().join(CONFIG_FILE)
+}
+
+pub(crate) fn load_config_from(path: &Path, env: &EnvProbe) -> PillConfig {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str::<PillConfig>(&text)
+            .map(PillConfig::sanitized)
+            .unwrap_or_else(|_| PillConfig::default_for_env(env)),
+        Err(_) => PillConfig::default_for_env(env),
+    }
+}
+
+pub(crate) fn save_config_to(path: &Path, config: &PillConfig) -> Result<(), String> {
+    let clean = config.clone().sanitized();
+    let json = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
+    login::write_private(path, json.as_bytes()).map_err(|e| e.to_string())
+}
+
+// ------------------------------------------------- Atomic Bundle Extract ----
+
+pub(crate) fn bundle_hash(files: &[(&str, &str)]) -> String {
+    let mut hasher = Sha256::new();
+    for (name, body) in files {
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(body.as_bytes());
+        hasher.update(b"\0");
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("pill"),
+        std::process::id()
+    );
+    let tmp = path.with_file_name(tmp_name);
+    std::fs::write(&tmp, contents).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {}: {e}", path.display())
+    })
+}
+
+/// Extract `files` atomically into `dir`, skipping work when `.bundle.sha256`
+/// matches and every bundled file is present.
+pub(crate) fn extract_files_to(dir: &Path, files: &[(&str, &str)]) -> Result<PathBuf, String> {
+    let hash = bundle_hash(files);
+    let marker = dir.join(BUNDLE_HASH_FILE);
+    let up_to_date = std::fs::read_to_string(&marker)
+        .map(|s| s.trim() == hash)
+        .unwrap_or(false)
+        && files.iter().all(|(name, _)| dir.join(name).is_file());
+    if up_to_date {
+        return Ok(dir.to_path_buf());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    for (name, body) in files {
+        atomic_write(&dir.join(name), body.as_bytes())?;
+    }
+    atomic_write(&marker, hash.as_bytes())?;
+    Ok(dir.to_path_buf())
+}
+
+#[cfg(target_os = "linux")]
+fn extract_bundle(app: &AppHandle) -> Result<PathBuf, String> {
+    let base = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| xdg_data_home().join("com.muse-client.app"));
+    extract_files_to(&base.join("pill"), BUNDLED_FILES)
+}
+
+// -------------------------------------------------- JSON-Lines Protocol ----
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PillAccount {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) busy: bool,
+}
+
+/// Messages sent from Rust -> Pill (`stdin`, one JSON object per line).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub(crate) enum PillCommand {
+    Config {
+        voice_enabled: bool,
+        awake_secs: u64,
+        voice: String,
+        pace: u8,
+        reduced_motion: bool,
+    },
+    Accounts {
+        active: Option<String>,
+        items: Vec<PillAccount>,
+    },
+    Status {
+        state: String,
+        label: String,
+        account: Option<String>,
+    },
+    Reply {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        speak: Option<String>,
+        account: Option<String>,
+        error: bool,
+        stopped: bool,
+    },
+    Approval {
+        id: u64,
+        account: Option<String>,
+        title: String,
+        detail: String,
+        tool: Option<String>,
+        destructive: bool,
+        always: bool,
+        session: bool,
+        expires_at: Option<u64>,
+    },
+    ApprovalCleared {
+        id: Option<u64>,
+    },
+    Show {
+        panel: bool,
+    },
+    Hide,
+    Quit,
+}
+
+/// Messages received from Pill -> Rust (`stdout`, one JSON object per line).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub(crate) enum PillEvent {
+    Ready {
+        #[serde(default)]
+        version: u32,
+        #[serde(default)]
+        ears: bool,
+        #[serde(default)]
+        ears_reason: String,
+        #[serde(default)]
+        ears_path: String,
+        #[serde(default)]
+        voice: bool,
+        #[serde(default)]
+        voice_reason: String,
+        #[serde(default)]
+        voice_path: String,
+        #[serde(default)]
+        echo_cancel: bool,
+    },
+    Say {
+        text: String,
+        #[serde(default)]
+        account: Option<String>,
+        #[serde(default)]
+        via: String,
+    },
+    Stop {
+        #[serde(default)]
+        account: Option<String>,
+    },
+    Approval {
+        id: u64,
+        decision: String,
+        #[serde(default)]
+        always: bool,
+    },
+    OpenApp {
+        #[serde(default)]
+        account: Option<String>,
+    },
+    SelectAccount {
+        account: String,
+    },
+    Mute {
+        muted: bool,
+    },
+    Ping {
+        #[serde(default)]
+        ts: u64,
+    },
+}
+
+// ------------------------------------------------- Voice Seatbelt Helper ----
+
+/// Voice seatbelt: a voice-originated turn can NEVER silently bypass
+/// destructive/desktop/shell approvals via `ApprovalMode::All`.
+/// Caps `ApprovalMode::All` to `ApprovalMode::Routine` while preserving
+/// `Ask` and `Routine` (so risky desktop/shell/write/gateway actions always
+/// prompt on the top pill).
+pub(crate) fn cap_for_voice(mode: ApprovalMode, voice_turn: bool) -> ApprovalMode {
+    if voice_turn && mode == ApprovalMode::All {
+        ApprovalMode::Routine
+    } else {
+        mode
+    }
+}
+
+/// Whether an approval request should display the destructive warning badge
+/// on the top pill.
+pub(crate) fn is_destructive_request(req: &ApprovalRequest) -> bool {
+    let title = req.title.to_ascii_lowercase();
+    let detail = req.detail.to_ascii_lowercase();
+    title.contains("destructive")
+        || title.contains("delete")
+        || detail.contains("looks destructive")
+        || detail.contains("delete or change things")
+}
+
+// ------------------------------------------------ Speakable Text Helper ----
+
+/// Strip Markdown, fenced code blocks, inline code ticks, HTML/app wrappers,
+/// and URLs into short, natural spoken prose for Kokoro TTS.
+pub(crate) fn speakable(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    // 1. Strip hidden app wrapper blocks if any leaked through.
+    let mut text = strip_tag_block(raw, "<muse-app-context>", "</muse-app-context>");
+    text = strip_tag_block(&text, "<muse-app-use>", "</muse-app-use>");
+    text = strip_tag_block(&text, "<muse-app-mode>", "</muse-app-mode>");
+
+    // 2. Drop fenced code blocks (```...``` and ~~~...~~~).
+    let mut unfenced = Vec::new();
+    let mut in_fence: Option<char> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(ch) = in_fence {
+            let fence = if ch == '`' { "```" } else { "~~~" };
+            if trimmed.starts_with(fence) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            in_fence = Some('`');
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            in_fence = Some('~');
+            continue;
+        }
+        unfenced.push(line);
+    }
+
+    // 3. Clean line-level markdown syntax.
+    let mut segments: Vec<String> = Vec::new();
+    for raw_line in unfenced {
+        let mut line = raw_line.trim().to_string();
+        if line.is_empty() || line == "[W]" || line == "[C]" {
+            continue;
+        }
+        // Horizontal rule (---, ***, ___)
+        if line.len() >= 3
+            && (line.chars().all(|c| c == '-' || c == ' ')
+                || line.chars().all(|c| c == '*' || c == ' ')
+                || line.chars().all(|c| c == '_' || c == ' '))
+        {
+            continue;
+        }
+        // Table divider row (|---|---|)
+        if line.starts_with('|')
+            && line
+                .chars()
+                .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+        {
+            continue;
+        }
+        // Blockquotes & GitHub callouts (> [!NOTE])
+        while let Some(rest) = line.strip_prefix('>') {
+            line = rest.trim_start().to_string();
+        }
+        for callout in ["[!NOTE]", "[!TIP]", "[!IMPORTANT]", "[!WARNING]", "[!CAUTION]"] {
+            if let Some(rest) = line.strip_prefix(callout) {
+                line = rest.trim_start().to_string();
+            }
+        }
+        // Headings (# ...)
+        let mut was_heading_or_bullet = false;
+        let stripped_hashes = line.trim_start_matches('#');
+        if stripped_hashes.len() < line.len()
+            && (stripped_hashes.is_empty() || stripped_hashes.starts_with(' '))
+        {
+            line = stripped_hashes.trim_start().to_string();
+            was_heading_or_bullet = true;
+        }
+        // Bullet / numbered list prefixes
+        if let Some(rest) = strip_list_prefix(&line) {
+            line = rest.to_string();
+            was_heading_or_bullet = true;
+        }
+        // Table rows: turn pipe cells into comma-separated phrases
+        if line.starts_with('|') || line.ends_with('|') {
+            let cells: Vec<&str> = line
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .collect();
+            line = cells.join(", ");
+            was_heading_or_bullet = true;
+        }
+
+        line = strip_markdown_links(&line);
+        line = strip_bare_urls(&line);
+        line = strip_inline_html(&line);
+        line = strip_inline_formatting(&line);
+        let line = collapse_spaces(&line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut piece = line;
+        if was_heading_or_bullet
+            && !piece.ends_with(['.', '!', '?', ':', ';'])
+        {
+            piece.push('.');
+        }
+        segments.push(piece);
+    }
+
+    let joined = collapse_spaces(&segments.join(" "));
+    if joined.is_empty() {
+        return String::new();
+    }
+    truncate_speakable(&joined, MAX_SPEAKABLE_CHARS)
+}
+
+fn strip_tag_block(input: &str, open: &str, close: &str) -> String {
+    let mut out = input.to_string();
+    while let Some(start) = out.find(open) {
+        if let Some(rel_end) = out[start..].find(close) {
+            out.replace_range(start..start + rel_end + close.len(), "");
+        } else {
+            out.truncate(start);
+            break;
+        }
+    }
+    out
+}
+
+fn strip_list_prefix(line: &str) -> Option<&str> {
+    for prefix in ["- [ ] ", "- [x] ", "- [X] ", "- ", "* ", "+ ", "• "] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return Some(rest.trim_start());
+        }
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0
+        && i + 1 < bytes.len()
+        && matches!(bytes[i], b'.' | b')')
+        && bytes[i + 1] == b' '
+    {
+        return Some(line[i + 2..].trim_start());
+    }
+    None
+}
+
+fn strip_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open_bracket) = rest.find('[') {
+        let is_image = open_bracket > 0 && rest.as_bytes()[open_bracket - 1] == b'!';
+        let prefix_end = if is_image { open_bracket - 1 } else { open_bracket };
+        let after_open = &rest[open_bracket + 1..];
+        let Some(close_bracket) = after_open.find(']') else {
+            out.push_str(rest);
+            return out;
+        };
+        let after_close = &after_open[close_bracket + 1..];
+        if let Some(after_paren) = after_close.strip_prefix('(') {
+            if let Some(close_paren) = after_paren.find(')') {
+                out.push_str(&rest[..prefix_end]);
+                let label = &after_open[..close_bracket];
+                out.push_str(label);
+                rest = &after_paren[close_paren + 1..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..open_bracket + 1]);
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_bare_urls(input: &str) -> String {
+    let mut tokens = Vec::new();
+    for raw_tok in input.split_whitespace() {
+        let trimmed_lead = raw_tok.trim_start_matches(['(', '<', '"', '\'']);
+        let lower = trimmed_lead.to_ascii_lowercase();
+        let is_url = lower.starts_with("https://")
+            || lower.starts_with("http://")
+            || lower.starts_with("file://")
+            || lower.starts_with("www.");
+        if is_url {
+            // Preserve sentence-ending punctuation if attached directly after URL.
+            let stripped = raw_tok.trim_end_matches([')', '>', '"', '\'']);
+            if let Some(last) = stripped.chars().last() {
+                if matches!(last, '.' | '!' | '?') && !stripped.ends_with("..") {
+                    if let Some(prev) = tokens.last_mut() {
+                        let prev: &mut String = prev;
+                        if !prev.ends_with(['.', '!', '?', ',', ';', ':']) {
+                            prev.push(last);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        tokens.push(raw_tok.to_string());
+    }
+    tokens.join(" ")
+}
+
+fn strip_inline_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '<' {
+            let mut tag = String::new();
+            let mut closed = false;
+            for next in chars.by_ref() {
+                if next == '>' {
+                    closed = true;
+                    break;
+                }
+                tag.push(next);
+                if tag.len() > 64 {
+                    break;
+                }
+            }
+            if closed {
+                let t = tag.trim().to_ascii_lowercase();
+                let looks_like_tag = t
+                    .trim_start_matches('/')
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphabetic());
+                if looks_like_tag {
+                    if t.starts_with("br") {
+                        out.push(' ');
+                    }
+                    continue;
+                }
+            }
+            out.push('<');
+            out.push_str(&tag);
+            if closed {
+                out.push('>');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn strip_inline_formatting(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &input[i..];
+        if rest.starts_with("**") || rest.starts_with("__") || rest.starts_with("~~") {
+            i += 2;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        if ch == '`' || ch == '*' {
+            i += ch.len_utf8();
+            continue;
+        }
+        // Only drop `_` when acting as emphasis delimiter (start/end of word), keep snake_case.
+        if ch == '_' {
+            let prev_alnum = i > 0 && input[..i].chars().next_back().is_some_and(char::is_alphanumeric);
+            let next_alnum = input[i + 1..].chars().next().is_some_and(char::is_alphanumeric);
+            if prev_alnum && next_alnum {
+                out.push('_');
+            }
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn collapse_spaces(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            // Avoid space before standard punctuation like "Check ."
+            if matches!(ch, '.' | ',' | '!' | '?' | ';' | ':') && out.ends_with(' ') {
+                out.pop();
+            }
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn truncate_speakable(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let cut_byte = text
+        .char_indices()
+        .nth(limit)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    let window = &text[..cut_byte];
+    // Prefer ending on a clean sentence boundary if past 40% of the budget.
+    if let Some(pos) = window.rfind(['.', '!', '?']) {
+        if pos >= cut_byte * 2 / 5 {
+            return window[..=pos].trim().to_string();
+        }
+    }
+    if let Some(space) = window.rfind(' ') {
+        let base = window[..space].trim_end_matches([',', ';', ':', '-', ' ']);
+        return format!("{base}…");
+    }
+    format!("{}…", window.trim())
+}
+
+// --------------------------------------------------------- Runtime State ----
+
+#[derive(Default)]
+struct PillInner {
+    config: PillConfig,
+    config_loaded: bool,
+    generation: u64,
+    #[cfg(target_os = "linux")]
+    stdin_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    #[cfg(target_os = "linux")]
+    child_pid: Option<u32>,
+    running: bool,
+    visible: bool,
+    muted: bool,
+    selected_account: Option<String>,
+    last_error: Option<String>,
+    live_ears: Option<(bool, String, String)>,
+    live_voice: Option<(bool, String, String)>,
+    echo_cancel_ready: bool,
+    #[cfg(target_os = "linux")]
+    turn_seq: u64,
+    #[cfg(target_os = "linux")]
+    active_account: Option<String>,
+    #[cfg(target_os = "linux")]
+    last_accounts_json: Option<String>,
+    known_approvals: HashSet<u64>,
+    #[cfg(target_os = "linux")]
+    stderr_tail: VecDeque<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Pill(Mutex<PillInner>);
+
+fn emit_changed(app: &AppHandle) {
+    let _ = app.emit(CHANGED_EVENT, ());
+}
+
+fn ensure_config_loaded(app: &AppHandle) -> (PillConfig, EnvProbe) {
+    let env = probe_env();
+    let state = app.state::<Pill>();
+    let Ok(mut inner) = state.0.lock() else {
+        return (PillConfig::default_for_env(&env), env);
+    };
+    if !inner.config_loaded {
+        inner.config = load_config_from(&config_path(), &env);
+        inner.config_loaded = true;
+        inner.visible = inner.config.enabled;
+    }
+    (inner.config.clone(), env)
+}
+
+fn build_status(app: &AppHandle) -> PillStatus {
+    let (config, env) = ensure_config_loaded(app);
+    let state = app.state::<Pill>();
+    let Ok(inner) = state.0.lock() else {
+        return PillStatus {
+            supported: env.supported(),
+            platform: env.platform,
+            wayland: env.wayland,
+            python3: env.python3,
+            layer_shell: env.layer_shell,
+            ears_path: env.ears_path.clone(),
+            voice_path: env.voice_path.clone(),
+            ears_ready: env.ears_path.is_some(),
+            ears_reason: None,
+            voice_ready: env.voice_path.is_some(),
+            voice_reason: None,
+            echo_cancel_ready: false,
+            running: false,
+            visible: false,
+            muted: false,
+            last_error: Some("pill state unavailable".into()),
+            config,
+        };
+    };
+    let (ears_ready, ears_reason, ears_path) = match &inner.live_ears {
+        Some((ready, reason, path)) => (
+            *ready,
+            (!reason.is_empty()).then(|| reason.clone()),
+            (!path.is_empty()).then(|| path.clone()).or_else(|| env.ears_path.clone()),
+        ),
+        None => (
+            env.ears_path.is_some(),
+            env.ears_path.is_none().then(|| "Nemotron speech model not found".to_string()),
+            env.ears_path.clone(),
+        ),
+    };
+    let (voice_ready, voice_reason, voice_path) = match &inner.live_voice {
+        Some((ready, reason, path)) => (
+            *ready,
+            (!reason.is_empty()).then(|| reason.clone()),
+            (!path.is_empty()).then(|| path.clone()).or_else(|| env.voice_path.clone()),
+        ),
+        None => (
+            env.voice_path.is_some(),
+            env.voice_path.is_none().then(|| "Kokoro voice model not found".to_string()),
+            env.voice_path.clone(),
+        ),
+    };
+    PillStatus {
+        supported: env.supported(),
+        platform: env.platform,
+        wayland: env.wayland,
+        python3: env.python3,
+        layer_shell: env.layer_shell,
+        ears_path,
+        voice_path,
+        ears_ready,
+        ears_reason,
+        voice_ready,
+        voice_reason,
+        echo_cancel_ready: inner.echo_cancel_ready,
+        running: inner.running,
+        visible: inner.running && inner.visible,
+        muted: inner.muted,
+        last_error: inner.last_error.clone(),
+        config: inner.config.clone(),
+    }
+}
+
+// -------------------------------------------------- Linux Subprocess Mgmt ----
+
+#[cfg(target_os = "linux")]
+fn send_command_locked(inner: &PillInner, cmd: &PillCommand) {
+    let Some(tx) = &inner.stdin_tx else { return };
+    if let Ok(mut line) = serde_json::to_string(cmd) {
+        line.push('\n');
+        let _ = tx.send(line);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn send_command(app: &AppHandle, cmd: &PillCommand) {
+    if let Ok(inner) = app.state::<Pill>().0.lock() {
+        send_command_locked(&inner, cmd);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn signal_process_group(pgid: u32, signal: &str) {
+    let target = format!("-{pgid}");
+    let _ = std::process::Command::new("kill")
+        .args(["-s", signal, "--", &target])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(target_os = "linux")]
+fn pid_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Stop any running pill child and its whole process group cleanly.
+#[cfg(target_os = "linux")]
+fn stop_process(app: &AppHandle, blocking_wait: bool) {
+    let (tx, pid) = {
+        let state = app.state::<Pill>();
+        let Ok(mut inner) = state.0.lock() else { return };
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.running = false;
+        inner.known_approvals.clear();
+        inner.last_accounts_json = None;
+        inner.live_ears = None;
+        inner.live_voice = None;
+        inner.echo_cancel_ready = false;
+        inner.active_account = None;
+        inner.turn_seq = inner.turn_seq.wrapping_add(1);
+        (inner.stdin_tx.take(), inner.child_pid.take())
+    };
+    if let Some(tx) = tx {
+        if let Ok(mut line) = serde_json::to_string(&PillCommand::Quit) {
+            line.push('\n');
+            let _ = tx.send(line);
+        }
+        drop(tx);
+    }
+    if let Some(pid) = pid {
+        let teardown = move || {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline && pid_alive(pid) {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            if pid_alive(pid) {
+                signal_process_group(pid, "TERM");
+                let term_deadline = Instant::now() + Duration::from_millis(450);
+                while Instant::now() < term_deadline && pid_alive(pid) {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+            if pid_alive(pid) {
+                signal_process_group(pid, "KILL");
+            }
+        };
+        if blocking_wait {
+            teardown();
+        } else {
+            std::thread::spawn(teardown);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_supervisor(app: &AppHandle) {
+    let (config, env) = ensure_config_loaded(app);
+    if !config.enabled {
+        return;
+    }
+    if !env.supported() {
+        if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+            inner.last_error = Some(missing_support_reason(&env));
+            inner.running = false;
+        }
+        emit_changed(app);
+        return;
+    }
+    let generation = {
+        let state = app.state::<Pill>();
+        let Ok(mut inner) = state.0.lock() else { return };
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.last_error = None;
+        inner.visible = true;
+        inner.generation
+    };
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        supervise(handle, generation).await;
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn missing_support_reason(env: &EnvProbe) -> String {
+    if !env.wayland {
+        return "Wayland session not detected (WAYLAND_DISPLAY unset)".into();
+    }
+    if env.python3.is_none() {
+        return "python3 not found in PATH".into();
+    }
+    if env.layer_shell.is_none() {
+        return "libgtk4-layer-shell.so not found (install gtk4-layer-shell)".into();
+    }
+    "Top pill is unsupported on this system".into()
+}
+
+#[cfg(target_os = "linux")]
+fn is_current_gen(app: &AppHandle, generation: u64) -> bool {
+    app.state::<Pill>()
+        .0
+        .lock()
+        .is_ok_and(|i| i.generation == generation && i.config.enabled)
+}
+
+#[cfg(target_os = "linux")]
+async fn supervise(app: AppHandle, generation: u64) {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let mut quick_crashes: u32 = 0;
+
+    while is_current_gen(&app, generation) {
+        let env = probe_env();
+        let Some(python3) = env.python3.clone() else {
+            set_error(&app, generation, "python3 not found in PATH".into());
+            break;
+        };
+        let bundle_dir = match extract_bundle(&app) {
+            Ok(dir) => dir,
+            Err(e) => {
+                set_error(&app, generation, format!("Could not extract pill bundle: {e}"));
+                break;
+            }
+        };
+        let entry = bundle_dir.join("pill.py");
+
+        let mut cmd = tokio::process::Command::new(&python3);
+        cmd.args(["-IBu", &entry.to_string_lossy()])
+            .current_dir(&bundle_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        // Place the pill in its own process group so teardown kills it plus
+        // its voice/speech/echo children cleanly.
+        cmd.process_group(0);
+
+        // Ensure Wayland/Hyprland/D-Bus session vars are present.
+        for kv in crate::desktop::session_env() {
+            if let Some((k, v)) = kv.split_once('=') {
+                if std::env::var_os(k).is_none() {
+                    cmd.env(k, v);
+                }
+            }
+        }
+        // Preload libgtk4-layer-shell.so so gtk4-layer-shell initializes before libwayland-client.
+        if let Some(lib) = &env.layer_shell {
+            let existing = std::env::var("LD_PRELOAD").ok();
+            cmd.env("LD_PRELOAD", merge_ld_preload(existing.as_deref(), lib));
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                set_error(&app, generation, format!("Failed to start pill: {e}"));
+                quick_crashes += 1;
+                if quick_crashes > MAX_QUICK_CRASHES {
+                    break;
+                }
+                let wait = BACKOFF_SECS[(quick_crashes as usize - 1).min(BACKOFF_SECS.len() - 1)];
+                sleep_while_gen(&app, generation, Duration::from_secs(wait)).await;
+                continue;
+            }
+        };
+
+        let pid = child.id();
+        let started_at = Instant::now();
+        let Some(mut child_stdin) = child.stdin.take() else { break };
+        let Some(child_stdout) = child.stdout.take() else { break };
+        let Some(child_stderr) = child.stderr.take() else { break };
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+        let initial_config = {
+            let state = app.state::<Pill>();
+            let Ok(mut inner) = state.0.lock() else { break };
+            if inner.generation != generation || !inner.config.enabled {
+                drop(inner);
+                let _ = child.start_kill();
+                if let Some(pid) = pid {
+                    signal_process_group(pid, "KILL");
+                }
+                break;
+            }
+            inner.stdin_tx = Some(tx);
+            inner.child_pid = pid;
+            inner.running = true;
+            inner.last_error = None;
+            inner.known_approvals.clear();
+            inner.last_accounts_json = None;
+            inner.stderr_tail.clear();
+            let cfg = inner.config.clone();
+            send_command_locked(
+                &inner,
+                &PillCommand::Config {
+                    voice_enabled: cfg.voice_enabled,
+                    awake_secs: u64::from(cfg.awake_secs),
+                    voice: cfg.voice.clone(),
+                    pace: cfg.pace,
+                    reduced_motion: cfg.reduced_motion,
+                },
+            );
+            if !inner.visible {
+                send_command_locked(&inner, &PillCommand::Hide);
+            }
+            cfg
+        };
+        let _ = initial_config;
+        emit_changed(&app);
+        sync_accounts(&app);
+        sync_approvals(&app);
+
+        // Stdin writer task.
+        let writer = tauri::async_runtime::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                if child_stdin.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                if child_stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+            let _ = child_stdin.shutdown().await;
+        });
+
+        // Stderr collector task (keeps last 8 lines for diagnostics).
+        let stderr_app = app.clone();
+        let stderr_task = tauri::async_runtime::spawn(async move {
+            let mut lines = BufReader::new(child_stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(mut inner) = stderr_app.state::<Pill>().0.lock() {
+                    if inner.stderr_tail.len() >= 8 {
+                        inner.stderr_tail.pop_front();
+                    }
+                    inner.stderr_tail.push_back(trimmed.to_string());
+                }
+            }
+        });
+
+        // Stdout event reader loop.
+        let mut stdout_lines = BufReader::new(child_stdout).lines();
+        while let Ok(Some(line)) = stdout_lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<PillEvent>(trimmed) {
+                Ok(event) => handle_event(&app, generation, event),
+                Err(e) => {
+                    crate::debug::error(&format!("Muse pill protocol: ignored line ({e})"));
+                }
+            }
+        }
+
+        let exit_status = child.wait().await.ok();
+        writer.abort();
+        let _ = tokio::time::timeout(Duration::from_millis(200), stderr_task).await;
+
+        // Clean up any stray descendants in the child's process group.
+        if let Some(pid) = pid {
+            signal_process_group(pid, "TERM");
+        }
+
+        let still_wanted = {
+            let state = app.state::<Pill>();
+            let Ok(mut inner) = state.0.lock() else { break };
+            if inner.generation != generation {
+                false
+            } else {
+                inner.running = false;
+                inner.stdin_tx = None;
+                inner.child_pid = None;
+                inner.known_approvals.clear();
+                inner.last_accounts_json = None;
+                let tail = inner
+                    .stderr_tail
+                    .back()
+                    .cloned()
+                    .unwrap_or_default();
+                let code_desc = exit_status
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "unknown status".into());
+                if inner.config.enabled {
+                    inner.last_error = Some(if tail.is_empty() {
+                        format!("Pill exited ({code_desc})")
+                    } else {
+                        format!("Pill exited ({code_desc}): {tail}")
+                    });
+                }
+                inner.config.enabled
+            }
+        };
+        emit_changed(&app);
+
+        if !still_wanted {
+            break;
+        }
+
+        if started_at.elapsed() >= Duration::from_secs(HEALTHY_UPTIME_SECS) {
+            quick_crashes = 0;
+        } else {
+            quick_crashes += 1;
+        }
+        if quick_crashes > MAX_QUICK_CRASHES {
+            set_error(
+                &app,
+                generation,
+                "Pill stopped after repeated crashes; click Restart in Settings to retry".into(),
+            );
+            break;
+        }
+        let wait = BACKOFF_SECS[(quick_crashes.saturating_sub(1) as usize).min(BACKOFF_SECS.len() - 1)];
+        crate::debug::error(&format!("Muse pill crashed; restarting in {wait}s (attempt {quick_crashes})"));
+        sleep_while_gen(&app, generation, Duration::from_secs(wait)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn sleep_while_gen(app: &AppHandle, generation: u64, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline && is_current_gen(app, generation) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(rem.min(Duration::from_millis(200))).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_error(app: &AppHandle, generation: u64, message: String) {
+    crate::debug::error(&format!("Muse pill: {message}"));
+    if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+        if inner.generation == generation {
+            inner.last_error = Some(message);
+            inner.running = false;
+        }
+    }
+    emit_changed(app);
+}
+
+// -------------------------------------------------- Pill Event Dispatch ----
+
+#[cfg(target_os = "linux")]
+fn resolve_target_account(app: &AppHandle, requested: Option<&str>) -> Option<String> {
+    if let Some(acc) = requested.filter(|s| !s.trim().is_empty()) {
+        let id = crate::sanitize_id(acc);
+        if crate::gateway::service::signed_in(&id) {
+            return Some(id);
+        }
+    }
+    let selected = app
+        .state::<Pill>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|i| i.selected_account.clone());
+    if let Some(id) = selected.filter(|id| crate::gateway::service::signed_in(id)) {
+        return Some(id);
+    }
+    let active = app
+        .state::<crate::AppState>()
+        .active_id
+        .lock()
+        .ok()
+        .and_then(|a| a.clone());
+    if let Some(id) = active.filter(|id| crate::gateway::service::signed_in(id)) {
+        return Some(id);
+    }
+    let (_, items) = crate::gateway::service::pill_accounts(app);
+    items.into_iter().next().map(|(id, _, _)| id)
+}
+
+#[cfg(target_os = "linux")]
+fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
+    if !is_current_gen(app, generation) {
+        return;
+    }
+    match event {
+        PillEvent::Ready {
+            ears,
+            ears_reason,
+            ears_path,
+            voice,
+            voice_reason,
+            voice_path,
+            echo_cancel,
+            ..
+        } => {
+            if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+                if inner.generation == generation {
+                    inner.live_ears = Some((ears, ears_reason, ears_path));
+                    inner.live_voice = Some((voice, voice_reason, voice_path));
+                    inner.echo_cancel_ready = echo_cancel;
+                }
+            }
+            emit_changed(app);
+            sync_accounts(app);
+            sync_approvals(app);
+        }
+        PillEvent::Say { text, account, via } => {
+            let trimmed = text.trim().to_string();
+            if trimmed.is_empty() {
+                return;
+            }
+            let from_voice = via.eq_ignore_ascii_case("voice");
+            let Some(target) = resolve_target_account(app, account.as_deref()) else {
+                let msg = "Sign in to a Muse in the app first.".to_string();
+                send_command(
+                    app,
+                    &PillCommand::Reply {
+                        text: msg.clone(),
+                        speak: Some(msg),
+                        account: None,
+                        error: true,
+                        stopped: false,
+                    },
+                );
+                send_command(
+                    app,
+                    &PillCommand::Status {
+                        state: "idle".into(),
+                        label: String::new(),
+                        account: None,
+                    },
+                );
+                return;
+            };
+            let turn_seq = {
+                let state = app.state::<Pill>();
+                let Ok(mut inner) = state.0.lock() else { return };
+                inner.selected_account = Some(target.clone());
+                inner.active_account = Some(target.clone());
+                inner.turn_seq = inner.turn_seq.wrapping_add(1);
+                send_command_locked(
+                    &inner,
+                    &PillCommand::Status {
+                        state: "working".into(),
+                        label: "Thinking...".into(),
+                        account: Some(target.clone()),
+                    },
+                );
+                inner.turn_seq
+            };
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                run_pill_turn(handle, generation, turn_seq, target, trimmed, from_voice).await;
+            });
+        }
+        PillEvent::Stop { account } => {
+            let target = resolve_target_account(app, account.as_deref());
+            if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+                inner.turn_seq = inner.turn_seq.wrapping_add(1);
+                inner.active_account = None;
+            }
+            if let Some(id) = target {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = crate::gateway::service::stop_account(&handle, &id).await {
+                        crate::debug::error(&format!("Muse pill stop: {e}"));
+                    }
+                    send_command(
+                        &handle,
+                        &PillCommand::Reply {
+                            text: String::new(),
+                            speak: Some(String::new()),
+                            account: Some(id.clone()),
+                            error: false,
+                            stopped: true,
+                        },
+                    );
+                    send_command(
+                        &handle,
+                        &PillCommand::Status {
+                            state: "idle".into(),
+                            label: String::new(),
+                            account: Some(id),
+                        },
+                    );
+                });
+            } else {
+                send_command(
+                    app,
+                    &PillCommand::Status {
+                        state: "idle".into(),
+                        label: String::new(),
+                        account: None,
+                    },
+                );
+            }
+        }
+        PillEvent::Approval { id, decision, always } => {
+            let allow = decision.eq_ignore_ascii_case("allow");
+            crate::approvals::answer(app, id, allow, allow && always);
+        }
+        PillEvent::OpenApp { account } => {
+            let target = resolve_target_account(app, account.as_deref());
+            if let Some(window) = app.get_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            if let Some(id) = target {
+                let _ = app.emit_to(EventTarget::webview("main"), "quick://open", id);
+            }
+        }
+        PillEvent::SelectAccount { account } => {
+            let id = crate::sanitize_id(&account);
+            if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+                inner.selected_account = Some(id);
+                inner.last_accounts_json = None;
+            }
+            sync_accounts(app);
+        }
+        PillEvent::Mute { muted } => {
+            if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+                if inner.generation == generation {
+                    inner.muted = muted;
+                }
+            }
+            emit_changed(app);
+        }
+        PillEvent::Ping { .. } => {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_turn_current(app: &AppHandle, generation: u64, turn_seq: u64) -> bool {
+    app.state::<Pill>()
+        .0
+        .lock()
+        .is_ok_and(|i| i.generation == generation && i.turn_seq == turn_seq)
+}
+
+#[cfg(target_os = "linux")]
+async fn run_pill_turn(
+    app: AppHandle,
+    generation: u64,
+    turn_seq: u64,
+    account: String,
+    text: String,
+    from_voice: bool,
+) {
+    let sent = crate::gateway::service::pill_send(&app, &account, &text, from_voice).await;
+    let (session, baseline, started_ms) = match sent {
+        Ok(triple) => triple,
+        Err(err) => {
+            if is_turn_current(&app, generation, turn_seq) {
+                let spoken = speakable(&err);
+                send_command(
+                    &app,
+                    &PillCommand::Reply {
+                        text: err,
+                        speak: Some(spoken),
+                        account: Some(account.clone()),
+                        error: true,
+                        stopped: false,
+                    },
+                );
+                send_command(
+                    &app,
+                    &PillCommand::Status {
+                        state: "idle".into(),
+                        label: String::new(),
+                        account: Some(account),
+                    },
+                );
+            }
+            return;
+        }
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut quiet_since: Option<Instant> = None;
+    let mut last_label = String::new();
+
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if !is_turn_current(&app, generation, turn_seq) {
+            return;
+        }
+        let Some(poll) = crate::gateway::service::pill_poll_turn(&app, &account, &session, baseline, started_ms) else {
+            break;
+        };
+        if poll.stopped {
+            crate::gateway::service::pill_clear_voice_turn(&app, &account, &session);
+            send_command(
+                &app,
+                &PillCommand::Reply {
+                    text: String::new(),
+                    speak: Some(String::new()),
+                    account: Some(account.clone()),
+                    error: false,
+                    stopped: true,
+                },
+            );
+            send_command(
+                &app,
+                &PillCommand::Status {
+                    state: "idle".into(),
+                    label: String::new(),
+                    account: Some(account),
+                },
+            );
+            return;
+        }
+        if poll.working {
+            if let Some(label) = poll.status_label.filter(|l| !l.trim().is_empty()) {
+                if label != last_label {
+                    last_label = label.clone();
+                    send_command(
+                        &app,
+                        &PillCommand::Status {
+                            state: "working".into(),
+                            label,
+                            account: Some(account.clone()),
+                        },
+                    );
+                }
+            }
+        }
+        let has_final = !poll.final_replies.is_empty();
+        if has_final && !poll.working && !poll.acting && !poll.has_pending_requests {
+            let since = *quiet_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(900) {
+                let display = poll.final_replies.join("\n\n");
+                let spoken = speakable(&display);
+                crate::gateway::service::pill_clear_voice_turn(&app, &account, &session);
+                if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+                    if inner.turn_seq == turn_seq {
+                        inner.active_account = None;
+                    }
+                }
+                send_command(
+                    &app,
+                    &PillCommand::Reply {
+                        text: display,
+                        speak: Some(spoken),
+                        account: Some(account.clone()),
+                        error: false,
+                        stopped: false,
+                    },
+                );
+                send_command(
+                    &app,
+                    &PillCommand::Status {
+                        state: "idle".into(),
+                        label: String::new(),
+                        account: Some(account),
+                    },
+                );
+                return;
+            }
+        } else {
+            quiet_since = None;
+        }
+    }
+
+    // Timeout fallback: finish cleanly without leaving the pill spinning forever.
+    crate::gateway::service::pill_clear_voice_turn(&app, &account, &session);
+    if is_turn_current(&app, generation, turn_seq) {
+        if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+            inner.active_account = None;
+        }
+        send_command(
+            &app,
+            &PillCommand::Status {
+                state: "idle".into(),
+                label: String::new(),
+                account: Some(account),
+            },
+        );
+    }
+}
+
+// ------------------------------------------------- Public Backend Hooks ----
+
+/// Start the pill on app launch if enabled in config and supported on this host.
+pub(crate) fn start(app: &AppHandle) {
+    let _ = ensure_config_loaded(app);
+    #[cfg(target_os = "linux")]
+    spawn_supervisor(app);
+}
+
+/// Tear down the pill subprocess and its entire process group cleanly on exit.
+pub(crate) fn shut(app: &AppHandle) {
+    #[cfg(target_os = "linux")]
+    stop_process(app, true);
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
+}
+
+/// Sync the signed-in account list & busy states to the running pill.
+pub(crate) fn sync_accounts(app: &AppHandle) {
+    #[cfg(target_os = "linux")]
+    {
+        let (app_active, raw_items) = crate::gateway::service::pill_accounts(app);
+        let state = app.state::<Pill>();
+        let Ok(mut inner) = state.0.lock() else { return };
+        if !inner.running {
+            return;
+        }
+        let items: Vec<PillAccount> = raw_items
+            .into_iter()
+            .map(|(id, label, busy)| PillAccount { id, label, busy })
+            .collect();
+        let active = inner
+            .selected_account
+            .clone()
+            .filter(|id| items.iter().any(|a| &a.id == id))
+            .or_else(|| app_active.filter(|id| items.iter().any(|a| &a.id == id)))
+            .or_else(|| items.first().map(|a| a.id.clone()));
+        if active != inner.selected_account {
+            inner.selected_account = active.clone();
+        }
+        let cmd = PillCommand::Accounts { active, items };
+        if let Ok(serialized) = serde_json::to_string(&cmd) {
+            if inner.last_accounts_json.as_deref() == Some(serialized.as_str()) {
+                return;
+            }
+            inner.last_accounts_json = Some(serialized.clone());
+            if let Some(tx) = &inner.stdin_tx {
+                let _ = tx.send(format!("{serialized}\n"));
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
+}
+
+/// Broadcast newly queued and resolved/expired approvals from `approvals.rs`.
+pub(crate) fn sync_approvals(app: &AppHandle) {
+    #[cfg(target_os = "linux")]
+    {
+        let pending = crate::approvals::pending(app);
+        let state = app.state::<Pill>();
+        let Ok(mut inner) = state.0.lock() else { return };
+        if !inner.running {
+            inner.known_approvals.clear();
+            return;
+        }
+        let current_ids: HashSet<u64> = pending.iter().map(|r| r.id).collect();
+        let removed: Vec<u64> = inner
+            .known_approvals
+            .iter()
+            .copied()
+            .filter(|id| !current_ids.contains(id))
+            .collect();
+        for id in removed {
+            inner.known_approvals.remove(&id);
+            send_command_locked(&inner, &PillCommand::ApprovalCleared { id: Some(id) });
+        }
+        for req in pending {
+            if inner.known_approvals.insert(req.id) {
+                send_command_locked(
+                    &inner,
+                    &PillCommand::Approval {
+                        id: req.id,
+                        account: req.account.clone(),
+                        title: req.title.clone(),
+                        detail: req.detail.clone(),
+                        tool: req.tool.clone(),
+                        destructive: is_destructive_request(&req),
+                        always: req.always,
+                        session: req.session,
+                        expires_at: req.expires_at,
+                    },
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
+}
+
+/// Push a live Muse working status line to the pill (when active for this account).
+pub(crate) fn on_live_status(app: &AppHandle, account: &str, label: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let clean = label.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let state = app.state::<Pill>();
+        let Ok(inner) = state.0.lock() else { return };
+        if !inner.running || inner.active_account.as_deref() != Some(account) {
+            return;
+        }
+        send_command_locked(
+            &inner,
+            &PillCommand::Status {
+                state: "working".into(),
+                label: clean.to_string(),
+                account: Some(account.to_string()),
+            },
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (app, account, label);
+}
+
+/// Push an app-tool step name (e.g. "Screenshot", "Click", "Run command") to the pill.
+pub(crate) fn on_tool_step(app: &AppHandle, account: &str, step: &str) {
+    on_live_status(app, account, step);
+}
+
+/// Toggle pill visibility (used by both the tray menu and `pill_toggle` command).
+pub(crate) fn toggle(app: &AppHandle) -> Result<PillStatus, String> {
+    let (mut config, env) = ensure_config_loaded(app);
+    if !env.supported() {
+        #[cfg(target_os = "linux")]
+        return Err(missing_support_reason(&env));
+        #[cfg(not(target_os = "linux"))]
+        return Err("Top pill is only supported on Linux Wayland".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (running, visible) = {
+            let state = app.state::<Pill>();
+            let inner = state.0.lock().map_err(|e| e.to_string())?;
+            (inner.running, inner.visible)
+        };
+        if !config.enabled {
+            config.enabled = true;
+            save_config_to(&config_path(), &config)?;
+            if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+                inner.config = config;
+                inner.visible = true;
+            }
+            spawn_supervisor(app);
+        } else if !running {
+            if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+                inner.visible = true;
+            }
+            spawn_supervisor(app);
+        } else if visible {
+            if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+                inner.visible = false;
+                send_command_locked(&inner, &PillCommand::Hide);
+            }
+        } else if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+            inner.visible = true;
+            send_command_locked(&inner, &PillCommand::Show { panel: false });
+        }
+        emit_changed(app);
+        Ok(build_status(app))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = config;
+        Err("Top pill is only supported on Linux Wayland".into())
+    }
+}
+
+// -------------------------------------------------------- Tauri Commands ----
+
+#[tauri::command]
+pub(crate) fn pill_status(app: AppHandle) -> PillStatus {
+    build_status(&app)
+}
+
+#[tauri::command]
+pub(crate) fn pill_config_get(app: AppHandle) -> PillConfig {
+    ensure_config_loaded(&app).0
+}
+
+#[tauri::command]
+pub(crate) fn pill_config_set(app: AppHandle, config: PillConfig) -> Result<PillStatus, String> {
+    let (_, env) = ensure_config_loaded(&app);
+    let clean = config.sanitized();
+    save_config_to(&config_path(), &clean)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let (was_enabled, was_running) = {
+            let state = app.state::<Pill>();
+            let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+            let was_enabled = inner.config.enabled;
+            let was_running = inner.running;
+            inner.config = clean.clone();
+            inner.config_loaded = true;
+            if clean.enabled && was_running {
+                send_command_locked(
+                    &inner,
+                    &PillCommand::Config {
+                        voice_enabled: clean.voice_enabled,
+                        awake_secs: u64::from(clean.awake_secs),
+                        voice: clean.voice.clone(),
+                        pace: clean.pace,
+                        reduced_motion: clean.reduced_motion,
+                    },
+                );
+            }
+            (was_enabled, was_running)
+        };
+        if !clean.enabled && (was_enabled || was_running) {
+            stop_process(&app, false);
+        } else if clean.enabled && !was_running && env.supported() {
+            spawn_supervisor(&app);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = env;
+        let state = app.state::<Pill>();
+        let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+        inner.config = clean;
+        inner.config_loaded = true;
+    }
+
+    emit_changed(&app);
+    Ok(build_status(&app))
+}
+
+#[tauri::command]
+pub(crate) fn pill_toggle(app: AppHandle) -> Result<PillStatus, String> {
+    toggle(&app)
+}
+
+#[tauri::command]
+pub(crate) fn pill_restart(app: AppHandle) -> Result<PillStatus, String> {
+    let (config, env) = ensure_config_loaded(&app);
+    if !env.supported() {
+        #[cfg(target_os = "linux")]
+        return Err(missing_support_reason(&env));
+        #[cfg(not(target_os = "linux"))]
+        return Err("Top pill is only supported on Linux Wayland".into());
+    }
+    if !config.enabled {
+        return Err("Top pill is turned off".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        stop_process(&app, true);
+        spawn_supervisor(&app);
+        emit_changed(&app);
+        Ok(build_status(&app))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("Top pill is only supported on Linux Wayland".into())
+}
+
+// ------------------------------------------------------------ Unit Tests ----
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "muse-pill-test-{tag}-{}-{}",
+            std::process::id(),
+            crate::gateway::conn::request_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn config_defaults_and_roundtrip_sanitization() {
+        let supported_env = EnvProbe {
+            platform: "linux".into(),
+            wayland: true,
+            python3: Some("/usr/bin/python3".into()),
+            layer_shell: Some("/usr/lib/libgtk4-layer-shell.so".into()),
+            ears_path: Some("/home/u/.local/share/nova/ears".into()),
+            voice_path: None,
+        };
+        let def = PillConfig::default_for_env(&supported_env);
+        assert!(def.enabled);
+        assert!(def.voice_enabled);
+        assert_eq!(def.awake_secs, 30);
+        assert_eq!(def.voice, "Heart");
+        assert_eq!(def.pace, 1);
+        assert!(!def.reduced_motion);
+
+        let unsupported_env = EnvProbe {
+            platform: "macos".into(),
+            ..EnvProbe::default()
+        };
+        let mac_def = PillConfig::default_for_env(&unsupported_env);
+        assert!(!mac_def.enabled);
+        assert!(!mac_def.voice_enabled);
+
+        let dir = temp_dir("cfg");
+        let path = dir.join("pill.json");
+        // Missing file falls back to env defaults.
+        assert_eq!(load_config_from(&path, &supported_env), def);
+
+        // Save out-of-range values and confirm clamping + private save roundtrip.
+        let messy = PillConfig {
+            enabled: true,
+            voice_enabled: false,
+            awake_secs: 999,
+            voice: "UnknownVoice".into(),
+            pace: 9,
+            reduced_motion: true,
+        };
+        save_config_to(&path, &messy).unwrap();
+        let loaded = load_config_from(&path, &supported_env);
+        assert_eq!(loaded.awake_secs, 300);
+        assert_eq!(loaded.voice, "Heart");
+        assert_eq!(loaded.pace, 2);
+        assert!(loaded.reduced_motion);
+        assert!(!loaded.voice_enabled);
+
+        let michael = PillConfig { voice: "Michael".into(), awake_secs: 1, pace: 0, ..loaded };
+        save_config_to(&path, &michael).unwrap();
+        let loaded2 = load_config_from(&path, &supported_env);
+        assert_eq!(loaded2.voice, "Michael");
+        assert_eq!(loaded2.awake_secs, 5);
+        assert_eq!(loaded2.pace, 0);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn speakable_strips_markdown_code_urls_and_truncates() {
+        assert_eq!(speakable("   \n\t "), "");
+        assert_eq!(speakable("```rust\nfn main() { println!(\"hi\"); }\n```"), "");
+
+        let reply = "## Done\n\nOpened **Firefox** at [Mozilla](https://mozilla.org) and checked https://example.com/status?ok=1.\n\n```bash\necho secret\n```\n\n- Ran `cargo test`\n- All 20 tests pass";
+        let out = speakable(reply);
+        assert!(!out.contains("```"));
+        assert!(!out.contains("echo secret"));
+        assert!(!out.contains("https://"));
+        assert!(!out.contains("**"));
+        assert!(!out.contains('`'));
+        assert!(out.contains("Done."));
+        assert!(out.contains("Opened Firefox at Mozilla"));
+        assert!(out.contains("Ran cargo test."));
+        assert!(out.contains("All 20 tests pass."));
+
+        // Keeps snake_case intact while stripping emphasis underscores.
+        assert_eq!(speakable("Updated _pill_status_ and _quiet_ text."), "Updated pill_status and quiet text.");
+
+        // Strips app wrappers and GitHub callouts.
+        let callout = "<muse-app-context>hidden</muse-app-context>\n> [!WARNING] Check disk space\n[W]";
+        assert_eq!(speakable(callout), "Check disk space");
+
+        // Long prose truncates cleanly at a sentence boundary within budget.
+        let long = "First sentence is short and clear. Second sentence explains what happened on the desktop. Third sentence gives extra detail about the window layout. Fourth sentence adds even more context that should not be spoken aloud because it exceeds the spoken budget easily and would take too long to read out loud in a voice assistant.";
+        let short = speakable(long);
+        assert!(short.chars().count() <= MAX_SPEAKABLE_CHARS + 1, "len={}", short.chars().count());
+        assert!(short.ends_with('.') || short.ends_with('…'));
+    }
+
+    #[test]
+    fn json_protocol_roundtrip_matches_pill_ui_contract() {
+        // Rust -> Pill commands
+        let cfg = serde_json::to_value(&PillCommand::Config {
+            voice_enabled: true,
+            awake_secs: 30,
+            voice: "Heart".into(),
+            pace: 1,
+            reduced_motion: false,
+        })
+        .unwrap();
+        assert_eq!(cfg["t"], "config");
+        assert_eq!(cfg["voice_enabled"], true);
+        assert_eq!(cfg["awake_secs"], 30);
+        assert_eq!(cfg["voice"], "Heart");
+        assert_eq!(cfg["pace"], 1);
+        assert_eq!(cfg["reduced_motion"], false);
+
+        let reply = serde_json::to_value(&PillCommand::Reply {
+            text: "Full **markdown**".into(),
+            speak: Some("Full markdown".into()),
+            account: Some("main".into()),
+            error: false,
+            stopped: false,
+        })
+        .unwrap();
+        assert_eq!(reply["t"], "reply");
+        assert_eq!(reply["speak"], "Full markdown");
+
+        let cleared = serde_json::to_value(&PillCommand::ApprovalCleared { id: Some(42) }).unwrap();
+        assert_eq!(cleared["t"], "approval_cleared");
+        assert_eq!(cleared["id"], 42);
+
+        let show = serde_json::to_value(&PillCommand::Show { panel: true }).unwrap();
+        assert_eq!(show["t"], "show");
+        assert_eq!(show["panel"], true);
+
+        assert_eq!(serde_json::to_value(&PillCommand::Hide).unwrap()["t"], "hide");
+        assert_eq!(serde_json::to_value(&PillCommand::Quit).unwrap()["t"], "quit");
+
+        // Pill -> Rust events
+        let ready: PillEvent = serde_json::from_str(
+            r#"{"t":"ready","version":1,"ears":true,"ears_reason":"","ears_path":"/ears","voice":true,"voice_reason":"","voice_path":"/voices","echo_cancel":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(ready, PillEvent::Ready { version: 1, ears: true, voice: true, echo_cancel: true, .. }));
+
+        let say: PillEvent = serde_json::from_str(
+            r#"{"t":"say","text":"open firefox","account":"muse-1","via":"voice"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            say,
+            PillEvent::Say {
+                text: "open firefox".into(),
+                account: Some("muse-1".into()),
+                via: "voice".into(),
+            }
+        );
+
+        let approval: PillEvent = serde_json::from_str(
+            r#"{"t":"approval","id":7,"decision":"allow","always":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            approval,
+            PillEvent::Approval { id: 7, decision: "allow".into(), always: false }
+        );
+
+        let open: PillEvent = serde_json::from_str(r#"{"t":"open_app","account":null}"#).unwrap();
+        assert_eq!(open, PillEvent::OpenApp { account: None });
+
+        let stop: PillEvent = serde_json::from_str(r#"{"t":"stop","account":"a1"}"#).unwrap();
+        assert_eq!(stop, PillEvent::Stop { account: Some("a1".into()) });
+
+        let select: PillEvent = serde_json::from_str(r#"{"t":"select_account","account":"a2"}"#).unwrap();
+        assert_eq!(select, PillEvent::SelectAccount { account: "a2".into() });
+
+        let mute: PillEvent = serde_json::from_str(r#"{"t":"mute","muted":true}"#).unwrap();
+        assert_eq!(mute, PillEvent::Mute { muted: true });
+
+        let ping: PillEvent = serde_json::from_str(r#"{"t":"ping","ts":123456}"#).unwrap();
+        assert_eq!(ping, PillEvent::Ping { ts: 123456 });
+    }
+
+    #[test]
+    fn voice_seatbelt_caps_approve_all() {
+        // Voice turns can never stay at ApprovalMode::All.
+        assert_eq!(cap_for_voice(ApprovalMode::All, true), ApprovalMode::Routine);
+        assert_eq!(cap_for_voice(ApprovalMode::Routine, true), ApprovalMode::Routine);
+        assert_eq!(cap_for_voice(ApprovalMode::Ask, true), ApprovalMode::Ask);
+        // Non-voice turns keep their chosen preset intact.
+        assert_eq!(cap_for_voice(ApprovalMode::All, false), ApprovalMode::All);
+        assert_eq!(cap_for_voice(ApprovalMode::Routine, false), ApprovalMode::Routine);
+        assert_eq!(cap_for_voice(ApprovalMode::Ask, false), ApprovalMode::Ask);
+    }
+
+    #[test]
+    fn layer_shell_probing_and_ld_preload_merging() {
+        let dir = temp_dir("layershell");
+        let missing = dir.join("missing.so");
+        let second = dir.join("libgtk4-layer-shell.so");
+        let third = dir.join("lib64-gtk4-layer-shell.so");
+        std::fs::write(&second, b"fake").unwrap();
+        std::fs::write(&third, b"fake").unwrap();
+
+        let found = find_layer_shell_in(&[missing.as_path(), second.as_path(), third.as_path()]);
+        assert_eq!(found.as_deref(), Some(second.as_path()));
+        assert_eq!(find_layer_shell_in(&[missing.as_path()]), None);
+
+        assert_eq!(merge_ld_preload(None, "/usr/lib/libgtk4-layer-shell.so"), "/usr/lib/libgtk4-layer-shell.so");
+        assert_eq!(
+            merge_ld_preload(Some("/usr/lib/other.so"), "/usr/lib/libgtk4-layer-shell.so"),
+            "/usr/lib/libgtk4-layer-shell.so:/usr/lib/other.so"
+        );
+        assert_eq!(
+            merge_ld_preload(Some("/usr/lib/libgtk4-layer-shell.so:/usr/lib/other.so"), "/usr/lib/libgtk4-layer-shell.so"),
+            "/usr/lib/libgtk4-layer-shell.so:/usr/lib/other.so"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn atomic_bundle_extract_writes_and_skips_when_hash_matches() {
+        let dir = temp_dir("bundle");
+        let files = [("a.py", "print('a')\n"), ("b.py", "print('b')\n")];
+        extract_files_to(&dir, &files).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.py")).unwrap(), "print('a')\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.py")).unwrap(), "print('b')\n");
+        let marker = std::fs::read_to_string(dir.join(BUNDLE_HASH_FILE)).unwrap();
+        assert_eq!(marker, bundle_hash(&files));
+
+        // Second call with unchanged files is a fast no-op.
+        extract_files_to(&dir, &files).unwrap();
+
+        // Updated file replaces atomically and updates hash.
+        let files2 = [("a.py", "print('a2')\n"), ("b.py", "print('b')\n")];
+        extract_files_to(&dir, &files2).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.py")).unwrap(), "print('a2')\n");
+        assert_eq!(std::fs::read_to_string(dir.join(BUNDLE_HASH_FILE)).unwrap(), bundle_hash(&files2));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn destructive_request_detection() {
+        let base = ApprovalRequest {
+            id: 1,
+            account: Some("a".into()),
+            title: "Muse wants to run a command".into(),
+            detail: "cargo test".into(),
+            tool: None,
+            always: false,
+            session: false,
+            at: 0,
+            expires_at: None,
+        };
+        assert!(!is_destructive_request(&base));
+        assert!(is_destructive_request(&ApprovalRequest {
+            title: "Muse wants to run a destructive shell command".into(),
+            ..base.clone()
+        }));
+        assert!(is_destructive_request(&ApprovalRequest {
+            detail: "LOOKS DESTRUCTIVE (rm)".into(),
+            ..base
+        }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bundled_files_cover_every_runtime_python_module() {
+        let pill_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("pill");
+        let mut on_disk: Vec<String> = std::fs::read_dir(&pill_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                (name.ends_with(".py") && name != "test_pill.py").then_some(name)
+            })
+            .collect();
+        on_disk.sort();
+        let mut bundled: Vec<String> = BUNDLED_FILES.iter().map(|(n, _)| (*n).to_string()).collect();
+        bundled.sort();
+        assert_eq!(bundled, on_disk);
+        for (name, body) in BUNDLED_FILES {
+            assert!(!body.trim().is_empty(), "empty bundled file: {name}");
+        }
+    }
+}

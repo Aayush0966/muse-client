@@ -7,3 +7,4 @@ How to work in the user's own browser without getting in their way.
 - Need the user to sign in or solve a CAPTCHA? Use `attention` with one clear sentence.
 - Need a yes or no before doing something? Use `ask` and obey the answer.
 - Need the user's other Muse? Use `ask_muse` with one clear question; its answer comes back to you.
+- Need to control a native Linux/Hyprland app or window? Read the `hyprland-desktop` skill (`desktop_windows`, `desktop_controls`, window-cropped `desktop_screenshot`, `desktop_focus`, `desktop_click`, `desktop_type`, `desktop_key`; requires Work mode and Desktop access in Settings).

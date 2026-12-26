@@ -5,6 +5,7 @@ pub(crate) const SKILLS: &[(&str, &str)] = &[
     ("ask-first.md", include_str!("../library/skills/ask-first.md")),
     ("deep-research.md", include_str!("../library/skills/deep-research.md")),
     ("fill-forms.md", include_str!("../library/skills/fill-forms.md")),
+    ("hyprland-desktop.md", include_str!("../library/skills/hyprland-desktop.md")),
     ("muse-client.md", include_str!("../library/skills/muse-client.md")),
     ("safe-browsing.md", include_str!("../library/skills/safe-browsing.md")),
     ("software-engineering.md", include_str!("../library/skills/software-engineering.md")),

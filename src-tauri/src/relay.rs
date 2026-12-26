@@ -21,14 +21,14 @@ use wreq::ws::message::Message;
 pub const METHODS: &[&str] = &[
     "ping", "open", "read_tab", "list_tabs", "close_tab", "click", "type", "inspect", "screenshot", "attention", "ask_muse",
     "read_file", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff",
-    "desktop_help", "desktop_screenshot", "desktop_windows", "desktop_focus", "desktop_click", "desktop_type", "desktop_key",
+    "desktop_help", "desktop_screenshot", "desktop_windows", "desktop_controls", "desktop_focus", "desktop_click", "desktop_type", "desktop_key",
     "shell_run", "shell_poll", "shell_kill", "shell_list", "ask_cosmo",
 ];
 /// Tools that touch files or programs, inside the folders the user allowed.
 #[cfg(test)]
 const COMPUTER: &[&str] = &["read_file", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff"];
 /// Tools that drive the real desktop: they need Desktop access on.
-const DESKTOP: &[&str] = &["desktop_help", "desktop_screenshot", "desktop_windows", "desktop_focus", "desktop_click", "desktop_type", "desktop_key"];
+const DESKTOP: &[&str] = &["desktop_help", "desktop_screenshot", "desktop_windows", "desktop_controls", "desktop_focus", "desktop_click", "desktop_type", "desktop_key"];
 /// The full shell (shell.rs): needs the Full shell switch. They run in
 /// shell.rs, never in apptools::run, so no other path (chat blocks) can
 /// reach them.

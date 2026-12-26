@@ -1,0 +1,675 @@
+"""Unit tests for the Muse top-of-screen pill package.
+
+Covers:
+- JSON-lines protocol parsing, formatting, and config clamping
+- Hands-free "Hey Nova" wake word & speech endpoint/unfinished handling
+- Instant barge-in interruption (with and without echo cancellation)
+- Strict voice approval matching ("yes"/"no" vs loose sentences that MUST NOT approve)
+- Approval queueing, destructive flags, exact ID matching, and approval_cleared
+- Local Nemotron/Kokoro model discovery & graceful degradation when binaries/models are missing
+"""
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+PILL_DIR = Path(__file__).resolve().parent
+if str(PILL_DIR) not in sys.path:
+    sys.path.insert(0, str(PILL_DIR))
+
+import dialog  # noqa: E402
+import island  # noqa: E402
+import pill  # noqa: E402
+import protocol  # noqa: E402
+import speech  # noqa: E402
+import theme  # noqa: E402
+import voice  # noqa: E402
+
+
+class FakeLoop:
+    """Synchronous GLib loop stand-in for testing Runtime without GTK."""
+
+    def __init__(self):
+        self.timeouts = []
+
+    def idle_add(self, fn, *args):
+        fn(*args)
+        return 1
+
+    def timeout_add(self, ms, fn, *args):
+        self.timeouts.append((ms, fn, args))
+        return len(self.timeouts)
+
+    def run_timeouts(self):
+        pending = list(self.timeouts)
+        self.timeouts.clear()
+        for _, fn, args in pending:
+            fn(*args)
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_parse_valid_and_invalid_lines(self):
+        self.assertIsNone(protocol.parse_message(""))
+        self.assertIsNone(protocol.parse_message("   \n"))
+        self.assertIsNone(protocol.parse_message("not json"))
+        self.assertIsNone(protocol.parse_message("[1, 2, 3]"))
+        self.assertIsNone(protocol.parse_message('{"no_tag": true}'))
+        msg = protocol.parse_message('{"t": "status", "state": "working", "label": "Screenshot"}\n')
+        self.assertEqual(msg["t"], "status")
+        self.assertEqual(msg["label"], "Screenshot")
+
+    def test_format_and_builders(self):
+        line = protocol.format_message(protocol.say_event("open spotify", account="alice@example.com", via="voice"))
+        parsed = json.loads(line)
+        self.assertEqual(parsed, {"t": "say", "text": "open spotify", "account": "alice@example.com", "via": "voice"})
+
+        # Non-"voice" via coerces to "text"
+        self.assertEqual(protocol.say_event("hi", via="other")["via"], "text")
+
+        # Approval denies always=False even if always=True passed with allow=False
+        self.assertEqual(
+            protocol.approval_event(42, allow=False, always=True),
+            {"t": "approval", "id": 42, "decision": "deny", "always": False},
+        )
+        self.assertEqual(
+            protocol.approval_event(42, allow=True, always=True),
+            {"t": "approval", "id": 42, "decision": "allow", "always": True},
+        )
+
+        # Ready event carries schema version and capability fields
+        r = protocol.ready_event(ears=True, voice=False, voice_reason="missing", echo_cancel=True)
+        self.assertEqual(r["t"], "ready")
+        self.assertEqual(r["version"], protocol.PROTOCOL_VERSION)
+        self.assertTrue(r["ears"])
+        self.assertFalse(r["voice"])
+        self.assertEqual(r["voice_reason"], "missing")
+        self.assertTrue(r["echo_cancel"])
+
+        with self.assertRaises(ValueError):
+            protocol.format_message({"missing_t": 1})
+
+    def test_config_normalization_and_clamping(self):
+        cfg = protocol.normalize_config({"awake_secs": 9999, "pace": 99, "voice": "Unknown", "voice_enabled": False})
+        self.assertFalse(cfg["voice_enabled"])
+        self.assertEqual(cfg["awake_secs"], 600)
+        self.assertEqual(cfg["pace"], 2)
+        self.assertEqual(cfg["voice"], "Heart")
+
+        merged = protocol.normalize_config({"voice": "Michael", "pace": 0, "reduced_motion": True}, base=cfg)
+        self.assertEqual(merged["voice"], "Michael")
+        self.assertEqual(merged["pace"], 0)
+        self.assertTrue(merged["reduced_motion"])
+        self.assertFalse(merged["voice_enabled"])
+
+    def test_writer_emits_ndjson(self):
+        buf = io.StringIO()
+        w = protocol.Writer(buf)
+        self.assertTrue(w.send(protocol.stop_event("alice")))
+        self.assertTrue(w.send(protocol.open_app_event(None)))
+        lines = buf.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(json.loads(lines[0]), {"t": "stop", "account": "alice"})
+        self.assertEqual(json.loads(lines[1]), {"t": "open_app", "account": None})
+
+
+class DialogBase(unittest.TestCase):
+    def setUp(self):
+        self.t = 100.0
+        self.io = Mock()
+        self.d = dialog.Dialog(self.io, clock=lambda: self.t, awake=30)
+
+    def emitted(self):
+        return [c.args[0] for c in self.io.emit.call_args_list]
+
+    def says(self):
+        return [m for m in self.emitted() if m["t"] == "say"]
+
+
+class WakeWordAndBargeInTests(DialogBase):
+    def test_wake_word_gates_listening(self):
+        for ignored in ("open chrome", "I read about nova yesterday", "okay computer open chrome", "yes", "stop"):
+            self.d.heard(ignored)
+        self.io.emit.assert_not_called()
+
+        self.d.heard("Hey Nova, open Chrome.")
+        self.assertEqual(self.says(), [{"t": "say", "text": "open Chrome", "account": None, "via": "voice"}])
+
+    def test_wake_word_variants(self):
+        for line in (
+            "Hay Nova, what time is it",
+            "Hanova, what time is it",
+            "He Nova what time is it",
+            "OK Nova what time is it",
+            "Nova what time is it",
+            "um hey Nova what time is it",
+        ):
+            with self.subTest(line):
+                self.d.busy = False
+                self.d.heard(line)
+                self.assertEqual(self.says()[-1]["text"], "what time is it")
+                self.assertEqual(self.says()[-1]["via"], "voice")
+
+    def test_wake_word_alone_keeps_listening_until_timeout(self):
+        self.d.heard("Hey Nova")
+        self.assertEqual(self.d.mode(), "listening")
+        self.t += 31
+        self.d.tick()
+        self.assertEqual(self.d.mode(), "idle")
+        self.d.heard("open terminal")
+        self.assertEqual(self.says(), [])
+
+    def test_go_to_sleep_stops_and_sleeps(self):
+        self.d.heard("Hey Nova, check my calendar")
+        self.assertTrue(self.d.busy)
+        self.d.heard("go to sleep")
+        self.assertFalse(self.d.attentive())
+        self.assertEqual(self.emitted()[-1]["t"], "stop")
+
+    def test_typed_input_uses_text_via_and_selected_account(self):
+        self.d.handle_backend({
+            "t": "accounts",
+            "active": "work@example.com",
+            "items": [
+                {"id": "personal@example.com", "label": "Personal", "busy": False},
+                {"id": "work@example.com", "label": "Work", "busy": False},
+            ],
+        })
+        self.d.typed("summarize today's notes")
+        self.assertEqual(
+            self.says(),
+            [{"t": "say", "text": "summarize today's notes", "account": "work@example.com", "via": "text"}],
+        )
+
+    def test_barge_in_while_speaking_with_clean_mic(self):
+        self.d.clean_mic = True
+        self.d.heard("Hey Nova tell me the weather")
+        self.d.handle_backend({
+            "t": "reply",
+            "text": "It will be sunny in Kathmandu all day with a light breeze.",
+            "speak": "It will be sunny in Kathmandu all day with a light breeze.",
+        })
+        self.assertTrue(self.d.talking)
+
+        # Own echo must be ignored
+        self.d.heard("sunny in Kathmandu", partial=True)
+        self.d.heard("it will be sunny all day")
+        self.io.hush.assert_not_called()
+
+        # Real barge-in immediately hushes TTS and listens
+        self.d.heard("actually what about tomorrow", partial=True)
+        self.io.hush.assert_called_once()
+        self.assertFalse(self.d.talking)
+        self.d.heard("actually what about tomorrow")
+        self.assertEqual(self.says()[-1]["text"], "actually what about tomorrow")
+        self.assertEqual(self.says()[-1]["via"], "voice")
+
+    def test_barge_in_without_echo_cancel_only_orders_or_wake_interrupt(self):
+        self.d.clean_mic = False
+        self.d.heard("Hey Nova tell me the weather")
+        self.d.handle_backend({"t": "reply", "text": "Rain all afternoon."})
+        self.assertTrue(self.d.talking)
+
+        self.d.heard("what about tomorrow then")
+        self.io.hush.assert_not_called()
+
+        self.d.heard("stop", partial=True)
+        self.io.hush.assert_called_once()
+        self.assertFalse(self.d.talking)
+
+    def test_barge_in_while_working_forwards_command_without_stopping(self):
+        self.d.clean_mic = True
+        self.d.heard("Hey Nova clean up downloads")
+        self.assertTrue(self.d.busy)
+        self.d.heard("only the zip files please")
+        self.assertTrue(self.d.busy)
+        self.assertNotIn("stop", [m["t"] for m in self.emitted()])
+        self.assertEqual(self.says()[-1]["text"], "only the zip files please")
+
+    def test_stop_command_sends_stop(self):
+        self.d.heard("Hey Nova run the build")
+        self.d.heard("stop")
+        self.assertEqual(self.emitted()[-1], {"t": "stop", "account": None})
+
+    def test_be_quiet_hushes_without_stopping_work(self):
+        self.d.heard("Hey Nova organize files")
+        self.d.say("Working on your files now.")
+        self.d.heard("stop talking")
+        self.assertFalse(self.d.talking)
+        self.assertTrue(self.d.busy)
+        self.assertEqual([m["t"] for m in self.emitted()], ["say"])
+
+    def test_spoken_strips_markdown_code_and_urls(self):
+        raw = "Check **status** at https://www.github.com/org/repo and run ```rm -rf /tmp/x``` `ls` — 7.40 GiB (50%)."
+        out = dialog.spoken(raw)
+        self.assertNotIn("```", out)
+        self.assertNotIn("https://", out)
+        self.assertIn("Github", out)
+        self.assertIn("7.4 gigs", out)
+        self.assertIn("50 percent", out)
+
+
+class StrictApprovalTests(DialogBase):
+    def _queue(self, approval_id=7, title="Run shell command", detail="rm -rf /tmp/old", destructive=True, always=True):
+        self.d.handle_backend({
+            "t": "approval",
+            "id": approval_id,
+            "account": "work@example.com",
+            "title": title,
+            "detail": detail,
+            "tool": "shell",
+            "destructive": destructive,
+            "always": always,
+            "session": False,
+        })
+        self.d.said()
+        self.io.emit.reset_mock()
+
+    def test_strict_yes_approves_with_exact_id_and_never_always(self):
+        for phrase in ("yes", "yeah go ahead", "sure", "do it", "yes please", "allow it", "confirm action", "okay, go ahead"):
+            with self.subTest(phrase):
+                self._queue(approval_id=19)
+                self.d.heard(phrase)
+                self.assertEqual(
+                    self.emitted(),
+                    [{"t": "approval", "id": 19, "decision": "allow", "always": False}],
+                )
+                self.assertIsNone(self.d.current_approval)
+
+    def test_strict_no_denies_with_exact_id(self):
+        for phrase in ("no", "nope", "don't", "don't run it", "not now", "do not confirm", "deny", "reject"):
+            with self.subTest(phrase):
+                self._queue(approval_id=23)
+                self.d.heard(phrase)
+                self.assertEqual(
+                    self.emitted(),
+                    [{"t": "approval", "id": 23, "decision": "deny", "always": False}],
+                )
+
+    def test_loose_sentences_must_never_approve(self):
+        loose_phrases = (
+            "okay",
+            "hmm",
+            "right",
+            "yes but later",
+            "go ahead and delete everything",
+            "I said yes to him yesterday",
+            "confirm the other thing",
+            "sure thing maybe tomorrow",
+            "no, wait, actually let me check",
+        )
+        for phrase in loose_phrases:
+            with self.subTest(phrase):
+                self._queue(approval_id=31)
+                self.d.heard(phrase)
+                approvals_sent = [m for m in self.emitted() if m["t"] == "approval" and m["decision"] == "allow"]
+                self.assertEqual(approvals_sent, [], f"Loose phrase unexpectedly approved: {phrase!r}")
+
+    def test_partial_yes_never_approves(self):
+        self._queue(approval_id=41)
+        self.d.heard("yes", partial=True)
+        self.io.emit.assert_not_called()
+        self.assertIsNotNone(self.d.current_approval)
+
+    def test_explicit_correction_denies_and_forwards_instruction(self):
+        self._queue(approval_id=45)
+        self.d.heard("no, send it to Sam instead")
+        self.assertEqual(
+            self.emitted(),
+            [
+                {"t": "approval", "id": 45, "decision": "deny", "always": False},
+                {"t": "say", "text": "no, send it to Sam instead", "account": None, "via": "voice"},
+            ],
+        )
+
+    def test_destructive_action_blocks_always_even_on_button_click(self):
+        self._queue(approval_id=50, destructive=True, always=True)
+        self.d.verdict(True, always=True)
+        self.assertEqual(
+            self.emitted(),
+            [{"t": "approval", "id": 50, "decision": "allow", "always": False}],
+        )
+
+    def test_approval_cleared_dismisses_matching_id_and_advances_queue(self):
+        self._queue(approval_id=10, title="First action", destructive=False)
+        self.d.handle_backend({
+            "t": "approval",
+            "id": 11,
+            "title": "Second action",
+            "detail": "ls -la",
+            "destructive": False,
+        })
+        self.assertEqual(len(self.d.approvals), 2)
+        self.d.handle_backend({"t": "approval_cleared", "id": 10})
+        self.assertEqual(len(self.d.approvals), 1)
+        self.assertEqual(self.d.current_approval.id, 11)
+        self.d.handle_backend({"t": "approval_cleared", "id": None})
+        self.assertEqual(len(self.d.approvals), 0)
+
+    def test_stop_denies_pending_approval_and_stops_turn(self):
+        self.d.busy = True
+        self._queue(approval_id=77)
+        self.d.heard("stop")
+        self.assertEqual(
+            self.emitted(),
+            [
+                {"t": "approval", "id": 77, "decision": "deny", "always": False},
+                {"t": "stop", "account": None},
+            ],
+        )
+
+
+class GracefulDegradationAndDiscoveryTests(unittest.TestCase):
+    def test_missing_voice_and_ears_degrades_gracefully(self):
+        class MissingVoice:
+            @staticmethod
+            def status():
+                return "Nemotron ASR model not found"
+
+            @staticmethod
+            def model_path():
+                return ""
+
+            @staticmethod
+            def command():
+                raise RuntimeError("missing")
+
+        class MissingSpeech:
+            @staticmethod
+            def status():
+                return "Kokoro voices not found"
+
+            @staticmethod
+            def voice_path():
+                return ""
+
+            @staticmethod
+            def command():
+                raise RuntimeError("missing")
+
+        class MissingEcho:
+            def start(self):
+                return False
+
+            def stop(self):
+                pass
+
+        buf = io.StringIO()
+        loop = FakeLoop()
+        rt = pill.Runtime(
+            loop=loop,
+            writer=protocol.Writer(buf),
+            voice_backend=MissingVoice,
+            speech_backend=MissingSpeech,
+            echo_cls=MissingEcho,
+        )
+        rt.start(watch_stdin=False)
+
+        events = [json.loads(line) for line in buf.getvalue().splitlines()]
+        ready_events = [e for e in events if e["t"] == "ready"]
+        self.assertTrue(ready_events)
+        last_ready = ready_events[-1]
+        self.assertFalse(last_ready["ears"])
+        self.assertIn("Nemotron", last_ready["ears_reason"])
+        self.assertFalse(last_ready["voice"])
+        self.assertIn("Kokoro", last_ready["voice_reason"])
+        self.assertFalse(last_ready["echo_cancel"])
+
+        # Typing, approvals, replies, and Open in Muse all still work cleanly!
+        rt.dialog.typed("check server status")
+        rt.handle_stdin({"t": "reply", "text": "All systems green.", "error": False})
+        loop.run_timeouts()
+        self.assertFalse(rt.dialog.talking)
+        rt.handle_stdin({"t": "approval", "id": 9, "title": "Click OK", "detail": "button", "destructive": False})
+        rt.dialog.verdict(True)
+        rt.open_app("alice@example.com")
+
+        all_events = [json.loads(line) for line in buf.getvalue().splitlines()]
+        types = [e["t"] for e in all_events]
+        self.assertIn("say", types)
+        self.assertIn("approval", types)
+        self.assertIn("open_app", types)
+        rt.close()
+
+    def test_model_discovery_reuses_nova_and_scribe_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Fake Scribe layout
+            scribe_py = root / "work/tools/scribe/.venv/bin/python"
+            scribe_py.parent.mkdir(parents=True)
+            scribe_py.write_text("#!/bin/sh\n")
+            scribe_model = root / "work/tools/scribe/models/sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8"
+            scribe_model.mkdir(parents=True)
+            for f in voice.FILES:
+                (scribe_model / f).write_bytes(b"x")
+
+            py_found, model_found = voice.discover(home=root, xdg_data=root / ".local/share", env={})
+            self.assertEqual(py_found, scribe_py)
+            self.assertEqual(model_found, scribe_model)
+
+            # Fake Nova Kokoro layout
+            nova_voices = root / ".local/share/nova/voices"
+            (nova_voices / "venv/bin").mkdir(parents=True)
+            (nova_voices / "venv/bin/python").write_text("#!/bin/sh\n")
+            (nova_voices / speech.MODEL).write_bytes(b"x")
+            (nova_voices / speech.BANK).write_bytes(b"x")
+
+            voices_found = speech.discover(home=root, xdg_data=root / ".local/share", env={})
+            self.assertEqual(voices_found, nova_voices)
+
+            # Missing paths return None cleanly
+            empty = root / "empty"
+            empty.mkdir()
+            self.assertEqual(voice.discover(home=empty, xdg_data=empty, env={}), (None, None))
+            self.assertIsNone(speech.discover(home=empty, xdg_data=empty, env={}))
+
+    def test_theme_fonts_and_spring_do_not_crash_without_bundled_fonts(self):
+        # Must return bool and never raise when Instrument fonts are absent
+        result = theme.fonts()
+        self.assertIsInstance(result, bool)
+
+        # Spring converges cleanly
+        s = island.Spring(0.0)
+        for _ in range(80):
+            s.step(100.0, 0.016, frequency=19, damping=0.8)
+        self.assertAlmostEqual(s.x, 100.0, delta=0.5)
+
+    def test_echo_starts_before_speech_so_sink_is_inherited_and_same_pgid(self):
+        events = []
+        done = threading.Event()
+        seen_sink = []
+        popen_kwargs = []
+
+        class BlockingStdout:
+            def __init__(self, stop_evt):
+                self._stop = stop_evt
+
+            def __iter__(self):
+                self._stop.wait(timeout=5.0)
+                return iter(())
+
+            def close(self):
+                self._stop.set()
+
+        class FakeProc:
+            def __init__(self, name):
+                self.name = name
+                self._stop = threading.Event()
+                self.stdin = io.StringIO()
+                self.stdout = BlockingStdout(self._stop)
+                self.terminated = False
+                self.waited = False
+
+            def poll(self):
+                return 0 if self.waited else None
+
+            def terminate(self):
+                self.terminated = True
+                self._stop.set()
+
+            def wait(self, timeout=None):
+                self.waited = True
+                self._stop.set()
+                return 0
+
+            def kill(self):
+                self.terminated = True
+                self._stop.set()
+
+        class ReadyVoice:
+            @staticmethod
+            def status():
+                return ""
+
+            @staticmethod
+            def model_path():
+                return "/tmp/ears"
+
+            @staticmethod
+            def command():
+                return ["fake-voice"]
+
+        class ReadySpeech:
+            @staticmethod
+            def status():
+                return ""
+
+            @staticmethod
+            def voice_path():
+                return "/tmp/voices"
+
+            @staticmethod
+            def command():
+                return ["fake-speech"]
+
+        class TrackingEcho:
+            def __init__(self):
+                self.stopped = False
+
+            def start(self):
+                events.append("echo.start")
+                os.environ["MUSE_PILL_SINK"] = "muse_pill_voice"
+                return True
+
+            def stop(self):
+                self.stopped = True
+                os.environ.pop("MUSE_PILL_SINK", None)
+
+        def fake_popen(cmd, **kwargs):
+            popen_kwargs.append((cmd[0], kwargs))
+            if cmd[0] == "fake-speech":
+                events.append("speech.spawn")
+                seen_sink.append(os.environ.get("MUSE_PILL_SINK"))
+            elif cmd[0] == "fake-voice":
+                events.append("voice.spawn")
+                done.set()
+            return FakeProc(cmd[0])
+
+        buf = io.StringIO()
+        loop = FakeLoop()
+        try:
+            with patch.object(pill.subprocess, "Popen", side_effect=fake_popen):
+                rt = pill.Runtime(
+                    loop=loop,
+                    writer=protocol.Writer(buf),
+                    voice_backend=ReadyVoice,
+                    speech_backend=ReadySpeech,
+                    echo_cls=TrackingEcho,
+                )
+                rt.start(watch_stdin=False)
+                self.assertTrue(done.wait(timeout=2.0), "voice stack did not finish booting")
+
+                self.assertEqual(events, ["echo.start", "speech.spawn", "voice.spawn"])
+                self.assertEqual(seen_sink, ["muse_pill_voice"])
+                for name, kw in popen_kwargs:
+                    self.assertFalse(kw.get("start_new_session", False), f"{name} must stay in pill process group")
+
+                mic_proc, tts_proc = rt.mic, rt.tts
+                rt.close()
+                # Close must synchronously terminate and wait on both child processes
+                self.assertTrue(mic_proc.terminated and mic_proc.waited)
+                self.assertTrue(tts_proc.terminated and tts_proc.waited)
+                self.assertTrue(rt.echo.stopped)
+        finally:
+            os.environ.pop("MUSE_PILL_SINK", None)
+
+    def test_initial_config_voice_disabled_avoids_spurious_voice_boot(self):
+        echo_started = []
+        voice_cmds = []
+        speech_cmds = []
+
+        class ReadyVoice:
+            @staticmethod
+            def status():
+                return ""
+
+            @staticmethod
+            def model_path():
+                return "/tmp/ears"
+
+            @staticmethod
+            def command():
+                voice_cmds.append(True)
+                return ["fake-voice"]
+
+        class ReadySpeech:
+            @staticmethod
+            def status():
+                return ""
+
+            @staticmethod
+            def voice_path():
+                return "/tmp/voices"
+
+            @staticmethod
+            def command():
+                speech_cmds.append(True)
+                return ["fake-speech"]
+
+        class TrackingEcho:
+            def start(self):
+                echo_started.append(True)
+                return True
+
+            def stop(self):
+                pass
+
+        buf = io.StringIO()
+        loop = FakeLoop()
+        # Keep stdin open via a pipe so reader thread does not immediately hit EOF
+        r_fd, w_fd = os.pipe()
+        try:
+            with os.fdopen(r_fd, "r", encoding="utf-8") as r_stream, os.fdopen(w_fd, "w", encoding="utf-8") as w_stream:
+                rt = pill.Runtime(
+                    loop=loop,
+                    writer=protocol.Writer(buf),
+                    voice_backend=ReadyVoice,
+                    speech_backend=ReadySpeech,
+                    echo_cls=TrackingEcho,
+                    stdin_stream=r_stream,
+                )
+                rt.start(watch_stdin=True)
+                # Rust sends initial config with voice_enabled: false before deferred timer fires
+                rt.handle_stdin({"t": "config", "voice_enabled": False, "awake_secs": 30, "voice": "Heart", "pace": 1})
+                loop.run_timeouts()
+
+                self.assertEqual(echo_started, [])
+                self.assertEqual(voice_cmds, [])
+                self.assertEqual(speech_cmds, [])
+
+                ready_events = [json.loads(line) for line in buf.getvalue().splitlines() if '"ready"' in line]
+                self.assertTrue(ready_events)
+                self.assertFalse(ready_events[-1]["ears"])
+                self.assertFalse(ready_events[-1]["voice"])
+                rt.close()
+                w_stream.close()
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    unittest.main()

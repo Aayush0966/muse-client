@@ -230,6 +230,10 @@ export default function App() {
       if (e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPalette((open) => !open);
+      } else if (e.key.toLowerCase() === "m" && e.isTrusted && !e.repeat) {
+        e.preventDefault();
+        setPalette(false);
+        void invoke("toggle_chat_mic", { account: activeId }).catch(console.error);
       } else if (e.key.toLowerCase() === "w" && view === "chat" && shown?.kind === "page") {
         e.preventDefault();
         void invoke("close_tab", { tabId: shown.tab_id }).catch(console.error);
@@ -270,6 +274,13 @@ export default function App() {
         })),
     ),
     { key: "new", label: "New tab", hint: "Action", icon: <Icon name="plus" />, run: () => newTab(activeId) },
+    {
+      key: "dictate",
+      label: `Dictate to ${nameOf(activeId)}`,
+      hint: "Ctrl M",
+      icon: <Icon name="mic" />,
+      run: () => void invoke("toggle_chat_mic", { account: activeId }).catch(console.error),
+    },
     {
       key: "reload-chat",
       label: `Reload the chat with ${nameOf(activeId)}`,

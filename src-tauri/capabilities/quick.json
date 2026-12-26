@@ -12,6 +12,7 @@
     "allow-quick-status",
     "allow-quick-open",
     "allow-quick-hide",
+    "allow-copy-text",
     "opener:default",
     "core:window:allow-start-dragging"
   ]

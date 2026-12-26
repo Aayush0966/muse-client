@@ -192,6 +192,9 @@ struct Track {
     drafts: Vec<progress::LiveDraft>,
     /// Per-stream sequence cursors for the current `chat.subscribe` connection.
     seqs: progress::SeqCursors,
+    /// Chats currently running a voice-originated pill turn: ApprovalMode::All
+    /// is capped via the voice seatbelt so destructive/desktop actions ask.
+    voice_turns: HashSet<Option<String>>,
 }
 
 pub(crate) struct Account {
@@ -369,6 +372,7 @@ pub(crate) fn sync(app: &AppHandle, ids: &HashSet<String>) {
     for id in ids.iter().filter(|id| signed_in(id)) {
         let _ = account(app, id);
     }
+    crate::pill::sync_accounts(app);
 }
 
 impl Account {
@@ -426,7 +430,11 @@ impl Account {
     }
 
     fn approval_mode(&self, session: &Option<String>) -> ApprovalMode {
-        self.change(|t| t.approval_modes.get(session).copied()).flatten().unwrap_or_default()
+        self.change(|t| {
+            let raw = t.approval_modes.get(session).copied().unwrap_or_default();
+            crate::pill::cap_for_voice(raw, t.voice_turns.contains(session))
+        })
+        .unwrap_or_default()
     }
 
     /// The view with the live extras.
@@ -494,7 +502,7 @@ impl Account {
 
     /// A record from the live subscription.
     fn observe(&self, app: &AppHandle, record: &Value) -> Effect {
-        let (effect, show) = self
+        let (effect, show, pill_status) = self
             .change(|t| {
                 if t.main_session_id.is_none() {
                     if let Some(main_id) = progress::main_session_hint(record) {
@@ -511,7 +519,7 @@ impl Account {
                         || t.statuses.contains_key(id)
                 });
                 if !t.seqs.accept(&session, record) {
-                    return (Effect::Nothing, false);
+                    return (Effect::Nothing, false, None);
                 }
                 let now_ms = ops::now_ms();
                 if record["event"].as_str().is_some_and(|e| e.starts_with("approvals.")) {
@@ -538,7 +546,7 @@ impl Account {
                         _ => {}
                     }
                     t.view.working = is_working(t, Instant::now());
-                    return (effect, effect == Effect::Show);
+                    return (effect, effect == Effect::Show, None);
                 }
                 let log_before = t.log.len();
                 let mut status = None;
@@ -546,10 +554,14 @@ impl Account {
                 // A background chat starting or stopping moves its tab dot,
                 // even when nothing on screen changed.
                 let mut show = false;
+                let mut pill_status = None;
                 if let Some(status) = status {
                     show = t.open.contains(&status.session);
                     let key = apptools::key(status.session.as_deref());
                     let was_busy = t.statuses.get(&key).is_some_and(|s| s.busy);
+                    if status.busy && !status.text.trim().is_empty() {
+                        pill_status = Some(status.text.clone());
+                    }
                     if !status.busy {
                         if progress::settle(&mut t.log, &status.session, now_ms) {
                             t.log_dirty = true;
@@ -578,11 +590,15 @@ impl Account {
                     t.log_dirty = true;
                 }
                 t.view.working = is_working(t, Instant::now());
-                (effect, show)
+                (effect, show, pill_status)
             })
-            .unwrap_or((Effect::Nothing, false));
+            .unwrap_or((Effect::Nothing, false, None));
+        if let Some(label) = pill_status {
+            crate::pill::on_live_status(app, &self.id, &label);
+        }
         if effect == Effect::Show || show {
             self.publish(app);
+            crate::pill::sync_accounts(app);
         }
         effect
     }
@@ -1188,11 +1204,16 @@ fn approval_mode_for(track: &Track, approval: &Approval) -> ApprovalMode {
     });
     // A question with no session anywhere is shown in the open chat, so the
     // open chat's preset decides — it is not "Ask" by default.
-    let Some(session) = session else { return track.view.approval_mode };
+    let Some(session) = session else {
+        return crate::pill::cap_for_voice(
+            track.view.approval_mode,
+            track.voice_turns.contains(&track.view.session),
+        );
+    };
     let main = session.is_some() && session == &track.main_session_id;
     let session: &Option<String> = if main { &None } else { session };
     if let Some(mode) = track.approval_modes.get(session) {
-        return *mode;
+        return crate::pill::cap_for_voice(*mode, track.voice_turns.contains(session));
     }
     let known = session.is_none()
         || track.open.contains(session)
@@ -1221,10 +1242,16 @@ fn mode_of_work(track: &Track) -> ApprovalMode {
     let working: Vec<ApprovalMode> = chats
         .iter()
         .filter(|s| chat_working(track, s, now))
-        .map(|s| track.approval_modes.get(s).copied().unwrap_or_default())
+        .map(|s| {
+            let raw = track.approval_modes.get(s).copied().unwrap_or_default();
+            crate::pill::cap_for_voice(raw, track.voice_turns.contains(s))
+        })
         .collect();
     if working.is_empty() {
-        return track.view.approval_mode;
+        return crate::pill::cap_for_voice(
+            track.view.approval_mode,
+            track.voice_turns.contains(&track.view.session),
+        );
     }
     strictest(&working)
 }
@@ -1337,6 +1364,7 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
             ..Activity::default()
         };
         account.log(&app, entry.clone());
+        crate::pill::on_tool_step(&app, &account.id, &apptools::pill_step(&request));
         let outcome = if rounds > apptools::MOST_ROUNDS {
             let text = "Stopped: too many steps without the user. Tell them where you are and wait.".to_string();
             Outcome { ok: false, text, image: None }
@@ -1769,6 +1797,19 @@ async fn send_with(
     uploads: &[ops::Upload],
     mentions: &[Mention],
 ) -> Result<()> {
+    send_with_opts(app, id, text, in_reply_to, uploads, mentions, false, false).await.map(|_| ())
+}
+
+async fn send_with_opts(
+    app: &AppHandle,
+    id: &str,
+    text: &str,
+    in_reply_to: Option<&str>,
+    uploads: &[ops::Upload],
+    mentions: &[Mention],
+    force_work: bool,
+    from_voice: bool,
+) -> Result<(Option<String>, i64, i64)> {
     let mut full = text.trim().to_string();
     if full.is_empty() && uploads.is_empty() && mentions.is_empty() {
         return Err(Error::failed("chat.stream", "nothing to send"));
@@ -1790,10 +1831,21 @@ async fn send_with(
     // `sync_context`), never injected into chat messages. Each message carries
     // only `[W]` or `[C]` so Muse knows the chat's mode without rule spam.
     let key = apptools::key(session.as_deref());
-    let work = account.change(|t| apptools::work_mode(&t.memory, &key)).unwrap_or(false);
-    if !work || crate::agents::settings(app).app_tools {
+    let work = if force_work {
+        account.change(|t| {
+            t.memory.modes.insert(key.clone(), "work".to_string());
+            if t.view.session == session {
+                t.view.work_mode = true;
+            }
+        });
+        true
+    } else {
+        account.change(|t| apptools::work_mode(&t.memory, &key)).unwrap_or(false)
+    };
+    if !work || force_work || crate::agents::settings(app).app_tools {
         add(&mut full, apptools::marker(work));
     }
+    let started_ms = ops::now_ms();
     let items = ops::items(&gateway, &full, uploads).await?;
     let baseline = ops::send(&gateway, &saved(id).node_id, session.as_deref(), items, in_reply_to).await?;
     account.change(|t| {
@@ -1804,6 +1856,11 @@ async fn send_with(
         t.replied = None;
         let key = apptools::key(session.as_deref());
         t.stopped.remove(&key);
+        if from_voice {
+            t.voice_turns.insert(session.clone());
+        } else {
+            t.voice_turns.remove(&session);
+        }
         if t.statuses.get(&key).is_some_and(|s| !s.busy) {
             t.statuses.remove(&key);
         }
@@ -1811,8 +1868,9 @@ async fn send_with(
     });
     account.persist();
     account.publish(app);
+    crate::pill::sync_accounts(app);
     account.wake.notify_one();
-    Ok(())
+    Ok((session, baseline, started_ms))
 }
 
 /// Put text in the message box without sending it.
@@ -1864,21 +1922,24 @@ pub(crate) fn chat_approval_mode(
     mode: ApprovalMode,
 ) -> std::result::Result<(), String> {
     let account = account(&app, &own(&webview)?).map_err(text)?;
-    let saved = account.change(|t| {
-        if t.view.session != session {
-            return false;
-        }
-        t.memory.approvals.insert(apptools::key(session.as_deref()), mode);
-        t.approval_modes.insert(session, mode);
-        t.view.approval_mode = mode;
-        t.approvals_read = None;
-        true
-    });
-    if saved != Some(true) {
+    let (saved, voice_active) = account
+        .change(|t| {
+            if t.view.session != session {
+                return (false, false);
+            }
+            let voice_active = t.voice_turns.contains(&session);
+            t.memory.approvals.insert(apptools::key(session.as_deref()), mode);
+            t.approval_modes.insert(session, mode);
+            t.view.approval_mode = mode;
+            t.approvals_read = None;
+            (true, voice_active)
+        })
+        .unwrap_or((false, false));
+    if !saved {
         return Err("The active chat changed. Choose a preset in the current chat.".into());
     }
     account.persist();
-    if mode == ApprovalMode::All {
+    if mode == ApprovalMode::All && !voice_active {
         crate::approvals::approve_pending_local(&app, &account.id);
     }
     account.publish(&app);
@@ -2351,13 +2412,12 @@ pub(crate) async fn widget_state_backend(
     Ok(serde_json::json!({"version": version, "applied": true}))
 }
 
-/// Stop EVERYTHING in this chat: the turn, its subagents and browser
+/// Stop EVERYTHING in `id`'s active chat: the turn, its subagents and browser
 /// tasks (backend cancel), app-tool rounds (halts), shell jobs and the
 /// mic on this computer. Status clears even if the cancel call fails,
 /// and halted rounds never send late results.
-#[tauri::command]
-pub(crate) async fn chat_stop(app: AppHandle, webview: tauri::Webview) -> std::result::Result<(), String> {
-    let account = account(&app, &own(&webview)?).map_err(text)?;
+pub(crate) async fn stop_account(app: &AppHandle, id: &str) -> std::result::Result<(), String> {
+    let account = account(app, id).map_err(text)?;
     let session = account.view().session;
     account.change(|t| {
         t.halts += 1;
@@ -2370,6 +2430,7 @@ pub(crate) async fn chat_stop(app: AppHandle, webview: tauri::Webview) -> std::r
         t.statuses.remove(&key);
         t.drafts.retain(|d| d.session != session);
         t.stopped.insert(key.clone(), ops::now_ms());
+        t.voice_turns.remove(&session);
         t.working_since.remove(&key);
         progress::settle(&mut t.log, &session, ops::now_ms());
         // The app's own steps (ask_muse, a page action) end here too.
@@ -2387,19 +2448,25 @@ pub(crate) async fn chat_stop(app: AppHandle, webview: tauri::Webview) -> std::r
             state.replied = None;
         }
     });
-    account.publish(&app);
+    account.publish(app);
+    crate::pill::sync_accounts(app);
     account.wake.notify_one();
-    stop_mic_for_call(&app);
+    stop_mic_for_call(app);
     let shell_app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _ = shell_app;
         crate::shell::stop_all("stopped from chat");
     });
-    let gateway = account.gateway(&app).await.map_err(text)?;
+    let gateway = account.gateway(app).await.map_err(text)?;
     ops::cancel(&gateway, session.as_deref()).await.map_err(text)?;
-    account.publish(&app);
+    account.publish(app);
     account.wake.notify_one();
     Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn chat_stop(app: AppHandle, webview: tauri::Webview) -> std::result::Result<(), String> {
+    stop_account(&app, &own(&webview)?).await
 }
 
 fn go_to(app: &AppHandle, account: &Account, session: Option<String>) {
@@ -3274,6 +3341,128 @@ pub(crate) fn quick_status(app: &AppHandle, id: &str) -> Value {
     json!({"phase": phase.as_str(), "activity": activity, "name": name})
 }
 
+// ---- Top-of-screen Wayland pill (pill.rs) ----
+
+pub(crate) struct PillTurnPoll {
+    pub(crate) final_replies: Vec<String>,
+    pub(crate) working: bool,
+    pub(crate) acting: bool,
+    pub(crate) stopped: bool,
+    pub(crate) status_label: Option<String>,
+    pub(crate) has_pending_requests: bool,
+}
+
+/// Active signed-in account and list of `(id, display_label, busy)` for the pill.
+pub(crate) fn pill_accounts(app: &AppHandle) -> (Option<String>, Vec<(String, String, bool)>) {
+    let mut ids = account_ids(app);
+    ids.sort_by_key(|id| crate::account_label(app, id).to_lowercase());
+    let active = app
+        .state::<crate::AppState>()
+        .active_id
+        .lock()
+        .ok()
+        .and_then(|a| a.clone())
+        .filter(|id| signed_in(id));
+    let items = ids
+        .into_iter()
+        .filter(|id| signed_in(id))
+        .map(|id| {
+            let (phase, _, _, name) = status(app, &id);
+            let label = name
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| crate::account_label(app, &id));
+            (id, label, phase.active())
+        })
+        .collect();
+    (active, items)
+}
+
+/// Send a pill prompt into `id`'s open chat in Work mode (`[W]`), enabling the
+/// voice-approval seatbelt when `from_voice` is true.
+pub(crate) async fn pill_send(
+    app: &AppHandle,
+    id: &str,
+    text: &str,
+    from_voice: bool,
+) -> std::result::Result<(Option<String>, i64, i64), String> {
+    if !signed_in(id) {
+        return Err("That Muse is not signed in.".into());
+    }
+    send_with_opts(app, id, text, None, &[], &[], true, from_voice)
+        .await
+        .map_err(self::text)
+}
+
+/// Clear the voice-turn seatbelt flag once the pill turn has settled or stopped.
+pub(crate) fn pill_clear_voice_turn(app: &AppHandle, id: &str, session: &Option<String>) {
+    if let Some(account) = existing(app, id) {
+        account.change(|t| {
+            t.voice_turns.remove(session);
+        });
+    }
+}
+
+/// Inspect the progress of a turn started by `pill_send`.
+pub(crate) fn pill_poll_turn(
+    app: &AppHandle,
+    id: &str,
+    session: &Option<String>,
+    baseline: i64,
+    started_ms: i64,
+) -> Option<PillTurnPoll> {
+    let account = existing(app, id)?;
+    account.change(|t| {
+        let now = Instant::now();
+        let key = apptools::key(session.as_deref());
+        let stopped = t.stopped.get(&key).is_some_and(|at| *at >= started_ms);
+        let (messages, acting): (&[Message], bool) = if &t.view.session == session {
+            (&t.view.messages, t.acting)
+        } else {
+            t.chats
+                .get(session)
+                .map(|c| (c.messages.as_slice(), c.acting))
+                .unwrap_or((&[], false))
+        };
+        let working = chat_working(t, session, now);
+        let status_label = t
+            .statuses
+            .get(&key)
+            .filter(|s| live_busy(t, &key, s))
+            .map(|s| s.text.clone());
+        let mark = t.memory.marks.get(&key).copied();
+        let (due_reqs, _) = apptools::due(mark, messages, t.newest, ops::now_ms());
+        let has_pending_requests = !due_reqs.is_empty();
+
+        // Collect assistant replies from the final round after the last tool-result/user message.
+        let after_baseline: Vec<&Message> = messages.iter().filter(|m| m.seq > baseline).collect();
+        let last_user_pos = after_baseline.iter().rposition(|m| m.role == "user");
+        let tail = match last_user_pos {
+            Some(pos) => &after_baseline[pos + 1..],
+            None => &after_baseline[..],
+        };
+        let mut final_replies: Vec<String> = tail
+            .iter()
+            .filter(|m| chat::is_reply(m, baseline) && m.requests.is_empty())
+            .map(|m| m.text.clone())
+            .collect();
+        if final_replies.is_empty() {
+            final_replies = after_baseline
+                .iter()
+                .filter(|m| chat::is_reply(m, baseline))
+                .map(|m| m.text.clone())
+                .collect();
+        }
+        PillTurnPoll {
+            final_replies,
+            working,
+            acting,
+            stopped,
+            status_label,
+            has_pending_requests,
+        }
+    })
+}
+
 /// The accounts the app currently has.
 fn account_ids(app: &AppHandle) -> Vec<String> {
     app.state::<crate::AppState>()
@@ -3333,6 +3522,7 @@ fn login_changed(app: &AppHandle, id: &str) {
     let _ = app.emit_to(EventTarget::webview(crate::webview_label(id)), "chat://signin", Value::Null);
     let _ = app.emit_to(EventTarget::webview("main"), "login://changed", Value::Null);
     crate::tabs::changed(app);
+    crate::pill::sync_accounts(app);
 }
 
 pub(crate) fn sign_in_failed(app: &AppHandle, id: &str, error: &str) {
@@ -3446,6 +3636,28 @@ mod tests {
         switch(&mut track, Some("side".into()));
         track.sent = Some(Instant::now());
         assert_eq!(approval_mode_for(&track, &waiting[0]), ApprovalMode::Ask);
+    }
+
+    #[test]
+    fn voice_turn_caps_approve_all_for_gateway_and_relay_approvals() {
+        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
+        track.approval_modes.insert(None, ApprovalMode::All);
+        track.view.approval_mode = ApprovalMode::All;
+        track.sent = Some(Instant::now());
+        let reply = json!({"pending_approvals": [
+            {"approval_id": "a1", "decision_options": [{"kind": "approve"}, {"kind": "deny"}]},
+            {"approval_id": "a2", "session_id": "subagent-1", "decision_options": [{"kind": "approve"}, {"kind": "deny"}]},
+        ]});
+        let waiting = chat::approvals(&reply, 0);
+        // Without voice turn, Approve all holds.
+        assert_eq!(mode_of_work(&track), ApprovalMode::All);
+        assert_eq!(approval_mode_for(&track, &waiting[0]), ApprovalMode::All);
+        assert_eq!(approval_mode_for(&track, &waiting[1]), ApprovalMode::All);
+        // During a voice-originated turn, Approve all is capped to Routine.
+        track.voice_turns.insert(None);
+        assert_eq!(mode_of_work(&track), ApprovalMode::Routine);
+        assert_eq!(approval_mode_for(&track, &waiting[0]), ApprovalMode::Routine);
+        assert_eq!(approval_mode_for(&track, &waiting[1]), ApprovalMode::Routine);
     }
 
     #[test]
