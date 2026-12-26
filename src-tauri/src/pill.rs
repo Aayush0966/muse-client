@@ -5,7 +5,7 @@
 //
 // On non-Linux targets, commands and hooks compile cleanly as safe no-ops
 // reporting `supported: false`.
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 #[cfg(target_os = "linux")]
@@ -19,9 +19,11 @@ use crate::approvals::{ApprovalMode, Request as ApprovalRequest};
 use crate::gateway::login;
 
 const CHANGED_EVENT: &str = "pill://changed";
+const OPEN_EVENT: &str = "pill://open";
 const CONFIG_FILE: &str = "pill.json";
 const BUNDLE_HASH_FILE: &str = ".bundle.sha256";
-const MAX_SPEAKABLE_CHARS: usize = 320;
+const MAX_SPEAKABLE_CHARS: usize = 180;
+const MAX_PILL_DISPLAY_CHARS: usize = 180;
 
 #[cfg(target_os = "linux")]
 const BACKOFF_SECS: &[u64] = &[1, 2, 4, 8, 15, 30];
@@ -65,6 +67,7 @@ pub(crate) const BUNDLED_FILES: &[(&str, &str)] = &[
 pub(crate) struct PillConfig {
     pub(crate) enabled: bool,
     pub(crate) voice_enabled: bool,
+    pub(crate) auto_hide: bool,
     pub(crate) awake_secs: u32,
     pub(crate) voice: String,
     pub(crate) pace: u8,
@@ -76,6 +79,7 @@ impl Default for PillConfig {
         Self {
             enabled: false,
             voice_enabled: false,
+            auto_hide: true,
             awake_secs: 30,
             voice: "Heart".to_string(),
             pace: 1,
@@ -90,6 +94,7 @@ impl PillConfig {
         Self {
             enabled: supported,
             voice_enabled: supported && (env.ears_path.is_some() || env.voice_path.is_some()),
+            auto_hide: true,
             awake_secs: 30,
             voice: "Heart".to_string(),
             pace: 1,
@@ -449,12 +454,28 @@ pub(crate) struct PillAccount {
     pub(crate) busy: bool,
 }
 
+/// Token usage summary accumulated across an entire pill session (prompts,
+/// pill directive, tool calls & results, screenshots, assistant replies, and
+/// local Ollama voice_fix if used).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TokenSummary {
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) total_tokens: u64,
+    pub(crate) image_tokens: u64,
+    pub(crate) turns: u64,
+    pub(crate) tool_calls: u64,
+    pub(crate) estimated: bool,
+    pub(crate) label: String,
+}
+
 /// Messages sent from Rust -> Pill (`stdin`, one JSON object per line).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub(crate) enum PillCommand {
     Config {
         voice_enabled: bool,
+        auto_hide: bool,
         awake_secs: u64,
         voice: String,
         pace: u8,
@@ -468,14 +489,33 @@ pub(crate) enum PillCommand {
         state: String,
         label: String,
         account: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
     Reply {
         text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         speak: Option<String>,
         account: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
         error: bool,
         stopped: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tokens: Option<TokenSummary>,
+    },
+    SessionSummary {
+        account: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+        total_tokens: u64,
+        image_tokens: u64,
+        turns: u64,
+        tool_calls: u64,
+        estimated: bool,
+        label: String,
     },
     Approval {
         id: u64,
@@ -486,6 +526,8 @@ pub(crate) enum PillCommand {
         destructive: bool,
         always: bool,
         session: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chat_session: Option<String>,
         expires_at: Option<u64>,
     },
     ApprovalCleared {
@@ -540,6 +582,17 @@ pub(crate) enum PillEvent {
     OpenApp {
         #[serde(default)]
         account: Option<String>,
+        #[serde(default)]
+        session: Option<String>,
+    },
+    SessionEnd {
+        #[serde(default)]
+        account: Option<String>,
+        #[serde(default)]
+        session: Option<String>,
+    },
+    Visibility {
+        visible: bool,
     },
     SelectAccount {
         account: String,
@@ -555,29 +608,374 @@ pub(crate) enum PillEvent {
 
 // ------------------------------------------------- Voice Seatbelt Helper ----
 
-/// Voice seatbelt: a voice-originated turn can NEVER silently bypass
-/// destructive/desktop/shell approvals via `ApprovalMode::All`.
-/// Caps `ApprovalMode::All` to `ApprovalMode::Routine` while preserving
-/// `Ask` and `Routine` (so risky desktop/shell/write/gateway actions always
-/// prompt on the top pill).
+/// Pill full-access policy: when a chat has full access (`ApprovalMode::All`)
+/// during a pill turn, auto-allow all non-destructive actions (safe commands,
+/// file edits/writes inside allowed folders, desktop control, browser tools,
+/// non-destructive server actions) WITHOUT prompting, while STILL prompting
+/// `Allow / Deny` with the exact command for destructive or breaking actions.
+/// `sudo` and password/polkit dialogs remain strictly refused.
 pub(crate) fn cap_for_voice(mode: ApprovalMode, voice_turn: bool) -> ApprovalMode {
     if voice_turn && mode == ApprovalMode::All {
-        ApprovalMode::Routine
+        ApprovalMode::NonDestructive
     } else {
         mode
     }
 }
 
+/// Whether free-form text (approval title/detail, command, or Muse ask)
+/// indicates a genuinely destructive or breaking operation.
+pub(crate) fn is_destructive_text(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "destructive",
+        "looks destructive",
+        "delete or change things",
+        "git push",
+        "force push",
+        "force-push",
+        "git reset",
+        "git clean",
+        "git rebase",
+        "git branch -d",
+        "drop table",
+        "drop database",
+        "send email",
+        "send message",
+        "post to",
+        "dd if=",
+    ];
+    if PHRASES.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    const WORDS: &[&str] = &[
+        "rm",
+        "rmdir",
+        "mv",
+        "unlink",
+        "shred",
+        "truncate",
+        "wipefs",
+        "fdisk",
+        "parted",
+        "delete",
+        "remove",
+        "purge",
+        "wipe",
+        "destroy",
+        "publish",
+        "purchase",
+        "payment",
+        "billing",
+        "charge",
+        "chmod",
+        "chown",
+        "chgrp",
+        "kill",
+        "killall",
+        "pkill",
+        "systemctl",
+        "reboot",
+        "shutdown",
+        "poweroff",
+        "halt",
+        "crontab",
+    ];
+    let has_word = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/')))
+        .filter(|w| !w.is_empty())
+        .map(crate::computer::base)
+        .any(|w| WORDS.contains(&w) || w.starts_with("mkfs"));
+    if has_word {
+        return true;
+    }
+    false
+}
+
 /// Whether an approval request should display the destructive warning badge
-/// on the top pill.
+/// on the top pill (and require confirmation even under pill full access).
 pub(crate) fn is_destructive_request(req: &ApprovalRequest) -> bool {
-    let title = req.title.to_ascii_lowercase();
-    let detail = req.detail.to_ascii_lowercase();
-    req.gate
-        || title.contains("destructive")
-        || title.contains("delete")
-        || detail.contains("looks destructive")
-        || detail.contains("delete or change things")
+    req.gate || is_destructive_text(&req.title) || is_destructive_text(&req.detail)
+}
+
+/// Whether a Muse server-side approval looks destructive or breaking (so pill
+/// full access prompts instead of auto-approving).
+pub(crate) fn is_destructive_muse_approval(approval: &crate::gateway::chat::Approval) -> bool {
+    if is_destructive_text(&approval.title) || is_destructive_text(&approval.summary) {
+        return true;
+    }
+    approval
+        .details
+        .iter()
+        .any(|(k, v)| is_destructive_text(k) || is_destructive_text(v))
+}
+
+/// Format an approval request's `detail` for the top pill:
+/// - Redacts secrets via `debug::redact`.
+/// - Surfaces the exact `$ <command>` line right at the top so the user ALWAYS
+///   sees the exact command without scrolling past metadata boilerplate.
+pub(crate) fn format_approval_detail(req: &ApprovalRequest) -> String {
+    let redacted = crate::debug::redact(&req.detail);
+    let mut command_lines: Vec<String> = Vec::new();
+    let mut rest_lines: Vec<String> = Vec::new();
+    let mut in_command = false;
+
+    for raw_line in redacted.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            in_command = false;
+            continue;
+        }
+        // Drop verbose full-shell footer boilerplate so the command stays crisp.
+        if trimmed.starts_with('(') && trimmed.contains("This is a full shell:") {
+            in_command = false;
+            continue;
+        }
+        if trimmed.starts_with("$ ") {
+            in_command = true;
+            command_lines.push(trimmed.to_string());
+        } else if in_command {
+            command_lines.push(trimmed.to_string());
+        } else {
+            rest_lines.push(trimmed.to_string());
+        }
+    }
+
+    let mut out = Vec::new();
+    if !command_lines.is_empty() {
+        out.extend(command_lines);
+    }
+    out.extend(rest_lines);
+    let joined = out.join("\n").trim().to_string();
+    if joined.is_empty() {
+        crate::debug::redact(&req.title)
+    } else {
+        joined
+    }
+}
+
+// ------------------------------------------------ Session Token Tracking ----
+
+/// Estimate text token count using standard ~4 chars/token BPE heuristic.
+pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
+    let chars = text.trim().chars().count() as u64;
+    if chars == 0 {
+        0
+    } else {
+        chars.div_ceil(4)
+    }
+}
+
+fn decode_b64_prefix(b64: &str, max_bytes: usize) -> Vec<u8> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = b64.bytes().filter(|b| !b.is_ascii_whitespace()).take(max_bytes.div_ceil(3) * 4).collect();
+    let mut out = Vec::with_capacity(max_bytes);
+    for chunk in clean.chunks(4) {
+        if chunk.len() < 4 || out.len() >= max_bytes {
+            break;
+        }
+        let (Some(a), Some(b)) = (val(chunk[0]), val(chunk[1])) else { break };
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' && out.len() < max_bytes {
+            let Some(c) = val(chunk[2]) else { break };
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' && out.len() < max_bytes {
+                let Some(d) = val(chunk[3]) else { break };
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    out
+}
+
+/// Estimate vision image tokens from a base64 PNG/image payload using the
+/// standard 512x512 tile formula (`85 + 170 * tiles`) when PNG IHDR dimensions
+/// are present, falling back to decoded byte size otherwise.
+pub(crate) fn estimate_image_tokens(base64_data: &str) -> u64 {
+    let trimmed = base64_data.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let header = decode_b64_prefix(trimmed, 24);
+    if header.len() >= 24 && &header[0..8] == b"\x89PNG\r\n\x1a\n" && &header[12..16] == b"IHDR" {
+        let mut w = u32::from_be_bytes([header[16], header[17], header[18], header[19]]) as f64;
+        let mut h = u32::from_be_bytes([header[20], header[21], header[22], header[23]]) as f64;
+        if w > 0.0 && h > 0.0 {
+            let max_dim = w.max(h);
+            if max_dim > 2048.0 {
+                let scale = 2048.0 / max_dim;
+                w *= scale;
+                h *= scale;
+            }
+            let min_dim = w.min(h);
+            if min_dim > 768.0 {
+                let scale = 768.0 / min_dim;
+                w *= scale;
+                h *= scale;
+            }
+            let tiles_x = (w / 512.0).ceil().max(1.0) as u64;
+            let tiles_y = (h / 512.0).ceil().max(1.0) as u64;
+            return (85 + tiles_x.saturating_mul(tiles_y).saturating_mul(170)).clamp(85, 1445);
+        }
+    }
+    let decoded_bytes = (trimmed.len() as u64) * 3 / 4;
+    (decoded_bytes / 512).clamp(85, 765)
+}
+
+fn format_with_commas(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn format_compact_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Format a crisp 1-line token usage label for the pill footer.
+pub(crate) fn format_token_label(
+    input_tokens: u64,
+    output_tokens: u64,
+    total_tokens: u64,
+    tool_calls: u64,
+    estimated: bool,
+) -> String {
+    let prefix = if estimated { "~" } else { "" };
+    let mut parts = vec![
+        format!("{} in", format_compact_count(input_tokens)),
+        format!("{} out", format_compact_count(output_tokens)),
+    ];
+    if tool_calls > 0 {
+        parts.push(if tool_calls == 1 {
+            "1 tool".to_string()
+        } else {
+            format!("{tool_calls} tools")
+        });
+    }
+    format!("{prefix}{} tokens ({})", format_with_commas(total_tokens), parts.join(" · "))
+}
+
+/// Per-session token accumulator spanning every prompt, pill directive, tool
+/// call & result, screenshot image, assistant reply, and local voice_fix run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SessionTokens {
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) image_tokens: u64,
+    pub(crate) turns: u64,
+    pub(crate) tool_calls: u64,
+    pub(crate) has_estimated: bool,
+    pub(crate) has_exact: bool,
+}
+
+impl SessionTokens {
+    pub(crate) fn record_user_prompt(&mut self, full_sent: &str) {
+        self.turns = self.turns.saturating_add(1);
+        self.input_tokens = self.input_tokens.saturating_add(estimate_text_tokens(full_sent));
+        self.has_estimated = true;
+    }
+
+    pub(crate) fn record_assistant_output(&mut self, text: &str) {
+        let tok = estimate_text_tokens(text);
+        if tok > 0 {
+            self.output_tokens = self.output_tokens.saturating_add(tok);
+            self.has_estimated = true;
+        }
+    }
+
+    pub(crate) fn record_tool_outcome(&mut self, result_text: &str, images_b64: &[&str], calls: u64) {
+        self.tool_calls = self.tool_calls.saturating_add(calls);
+        self.input_tokens = self.input_tokens.saturating_add(estimate_text_tokens(result_text));
+        for img in images_b64 {
+            let img_tok = estimate_image_tokens(img);
+            self.image_tokens = self.image_tokens.saturating_add(img_tok);
+            self.input_tokens = self.input_tokens.saturating_add(img_tok);
+        }
+        self.has_estimated = true;
+    }
+
+    pub(crate) fn record_relay_tool(&mut self, params_json: &str, result_text: &str, image_b64: Option<&str>) {
+        self.tool_calls = self.tool_calls.saturating_add(1);
+        self.output_tokens = self.output_tokens.saturating_add(estimate_text_tokens(params_json));
+        self.input_tokens = self.input_tokens.saturating_add(estimate_text_tokens(result_text));
+        if let Some(img) = image_b64 {
+            let img_tok = estimate_image_tokens(img);
+            self.image_tokens = self.image_tokens.saturating_add(img_tok);
+            self.input_tokens = self.input_tokens.saturating_add(img_tok);
+        }
+        self.has_estimated = true;
+    }
+
+    pub(crate) fn record_muse_tools(&mut self, count: u64) {
+        self.tool_calls = self.tool_calls.saturating_add(count);
+    }
+
+    pub(crate) fn record_voice_fix(
+        &mut self,
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+        fallback_in: &str,
+        fallback_out: &str,
+    ) {
+        match (prompt_tokens, completion_tokens) {
+            (Some(p), Some(c)) => {
+                self.input_tokens = self.input_tokens.saturating_add(p);
+                self.output_tokens = self.output_tokens.saturating_add(c);
+                self.has_exact = true;
+            }
+            _ => {
+                self.input_tokens = self.input_tokens.saturating_add(estimate_text_tokens(fallback_in));
+                self.output_tokens = self.output_tokens.saturating_add(estimate_text_tokens(fallback_out));
+                self.has_estimated = true;
+            }
+        }
+    }
+
+    pub(crate) fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    pub(crate) fn summary(&self) -> TokenSummary {
+        let total = self.total_tokens();
+        let estimated = self.has_estimated || !self.has_exact;
+        let label = format_token_label(
+            self.input_tokens,
+            self.output_tokens,
+            total,
+            self.tool_calls,
+            estimated,
+        );
+        TokenSummary {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            total_tokens: total,
+            image_tokens: self.image_tokens,
+            turns: self.turns,
+            tool_calls: self.tool_calls,
+            estimated,
+            label,
+        }
+    }
 }
 
 // ------------------------------------------------ Speakable Text Helper ----
@@ -696,6 +1094,18 @@ pub(crate) fn speakable(raw: &str) -> String {
         return String::new();
     }
     truncate_speakable(&joined, MAX_SPEAKABLE_CHARS)
+}
+
+/// Produce a compact, single-card display text for the top-of-screen pill
+/// (max ~180 chars, stripped of markdown walls & fenced code blocks) while the
+/// full reply remains intact in the dedicated pill chat session.
+pub(crate) fn clamp_pill_display(raw: &str) -> String {
+    let cleaned = speakable(raw);
+    if !cleaned.is_empty() {
+        return truncate_speakable(&cleaned, MAX_PILL_DISPLAY_CHARS);
+    }
+    let collapsed = collapse_spaces(raw);
+    truncate_speakable(&collapsed, MAX_PILL_DISPLAY_CHARS)
 }
 
 fn strip_tag_block(input: &str, open: &str, close: &str) -> String {
@@ -909,6 +1319,42 @@ fn truncate_speakable(text: &str, limit: usize) -> String {
 
 // --------------------------------------------------------- Runtime State ----
 
+/// Per-account wake-to-sleep pill session tracking.
+#[derive(Default)]
+struct PillSessionState {
+    /// Active dedicated pill chat session id for the current awake session
+    /// (`None` until the first utterance after wake, cleared on `session_end`).
+    active_session: Option<String>,
+    /// Most recent pill chat session id (kept after `session_end` so "Open in
+    /// Muse" still opens the pill chat right after a session sleeps).
+    last_session: Option<String>,
+    tokens: SessionTokens,
+    counted_seq: i64,
+    counted_muse_tools: HashSet<String>,
+    emitted_summary_tokens: u64,
+}
+
+impl PillSessionState {
+    fn reset_for_sleep(&mut self) -> Option<(Option<String>, TokenSummary)> {
+        let ended_session = self.active_session.take();
+        if let Some(sid) = &ended_session {
+            self.last_session = Some(sid.clone());
+        }
+        let pending_summary = if self.tokens.total_tokens() > 0
+            && self.tokens.total_tokens() != self.emitted_summary_tokens
+        {
+            Some((ended_session.clone().or_else(|| self.last_session.clone()), self.tokens.summary()))
+        } else {
+            None
+        };
+        self.tokens = SessionTokens::default();
+        self.counted_seq = 0;
+        self.counted_muse_tools.clear();
+        self.emitted_summary_tokens = 0;
+        pending_summary
+    }
+}
+
 #[derive(Default)]
 struct PillInner {
     config: PillConfig,
@@ -935,6 +1381,7 @@ struct PillInner {
     answered: Option<(String, Instant)>,
     #[cfg(target_os = "linux")]
     last_accounts_json: Option<String>,
+    sessions: HashMap<String, PillSessionState>,
     known_approvals: HashSet<u64>,
     #[cfg(target_os = "linux")]
     stderr_tail: VecDeque<String>,
@@ -956,7 +1403,7 @@ fn ensure_config_loaded(app: &AppHandle) -> (PillConfig, EnvProbe) {
     if !inner.config_loaded {
         inner.config = load_config_from(&config_path(), &env);
         inner.config_loaded = true;
-        inner.visible = inner.config.enabled;
+        inner.visible = inner.config.enabled && !inner.config.auto_hide;
     }
     (inner.config.clone(), env)
 }
@@ -1114,7 +1561,7 @@ fn stop_process(app: &AppHandle, blocking_wait: bool) {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_supervisor(app: &AppHandle) {
+fn spawn_supervisor(app: &AppHandle, force_show: bool) {
     let (config, env) = ensure_config_loaded(app);
     if !config.enabled {
         return;
@@ -1132,7 +1579,7 @@ fn spawn_supervisor(app: &AppHandle) {
         let Ok(mut inner) = state.0.lock() else { return };
         inner.generation = inner.generation.wrapping_add(1);
         inner.last_error = None;
-        inner.visible = true;
+        inner.visible = force_show || !inner.config.auto_hide;
         inner.generation
     };
     let handle = app.clone();
@@ -1256,13 +1703,16 @@ async fn supervise(app: AppHandle, generation: u64) {
                 &inner,
                 &PillCommand::Config {
                     voice_enabled: cfg.voice_enabled,
+                    auto_hide: cfg.auto_hide,
                     awake_secs: u64::from(cfg.awake_secs),
                     voice: cfg.voice.clone(),
                     pace: cfg.pace,
                     reduced_motion: cfg.reduced_motion,
                 },
             );
-            if !inner.visible {
+            if cfg.auto_hide && inner.visible {
+                send_command_locked(&inner, &PillCommand::Show { panel: false });
+            } else if !cfg.auto_hide && !inner.visible {
                 send_command_locked(&inner, &PillCommand::Hide);
             }
             cfg
@@ -1475,8 +1925,10 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
                         text: msg.clone(),
                         speak: Some(msg),
                         account: None,
+                        session: None,
                         error: true,
                         stopped: false,
+                        tokens: None,
                     },
                 );
                 send_command(
@@ -1485,6 +1937,7 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
                         state: "idle".into(),
                         label: String::new(),
                         account: None,
+                        session: None,
                     },
                 );
                 return;
@@ -1494,13 +1947,19 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
                 let Ok(mut inner) = state.0.lock() else { return };
                 inner.selected_account = Some(target.clone());
                 inner.active_account = Some(target.clone());
+                inner.visible = true;
                 inner.turn_seq = inner.turn_seq.wrapping_add(1);
+                let existing_session = inner
+                    .sessions
+                    .get(&target)
+                    .and_then(|s| s.active_session.clone());
                 send_command_locked(
                     &inner,
                     &PillCommand::Status {
                         state: "working".into(),
                         label: "Thinking...".into(),
                         account: Some(target.clone()),
+                        session: existing_session,
                     },
                 );
                 inner.turn_seq
@@ -1512,14 +1971,24 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
         }
         PillEvent::Stop { account } => {
             let target = resolve_target_account(app, account.as_deref());
-            if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+            let pill_session = {
+                let state = app.state::<Pill>();
+                let Ok(mut inner) = state.0.lock() else { return };
                 inner.turn_seq = inner.turn_seq.wrapping_add(1);
                 inner.active_account = None;
-            }
+                target
+                    .as_ref()
+                    .and_then(|id| inner.sessions.get(id))
+                    .and_then(|s| s.active_session.clone())
+            };
             if let Some(id) = target {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(e) = crate::gateway::service::stop_account(&handle, &id).await {
+                    let res = match &pill_session {
+                        Some(_) => crate::gateway::service::stop_session(&handle, &id, pill_session.clone()).await,
+                        None => crate::gateway::service::stop_account(&handle, &id).await,
+                    };
+                    if let Err(e) = res {
                         crate::debug::error(&format!("Muse pill stop: {e}"));
                     }
                     send_command(
@@ -1528,8 +1997,10 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
                             text: String::new(),
                             speak: Some(String::new()),
                             account: Some(id.clone()),
+                            session: pill_session.clone(),
                             error: false,
                             stopped: true,
+                            tokens: None,
                         },
                     );
                     send_command(
@@ -1538,6 +2009,7 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
                             state: "idle".into(),
                             label: String::new(),
                             account: Some(id),
+                            session: pill_session,
                         },
                     );
                 });
@@ -1548,6 +2020,7 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
                         state: "idle".into(),
                         label: String::new(),
                         account: None,
+                        session: None,
                     },
                 );
             }
@@ -1556,15 +2029,107 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
             let allow = decision.eq_ignore_ascii_case("allow");
             crate::approvals::answer(app, id, allow, allow && always);
         }
-        PillEvent::OpenApp { account } => {
+        PillEvent::OpenApp { account, session } => {
             let target = resolve_target_account(app, account.as_deref());
+            let target_session = session
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    target.as_ref().and_then(|id| {
+                        app.state::<Pill>().0.lock().ok().and_then(|inner| {
+                            inner.sessions.get(id).and_then(|s| {
+                                s.active_session.clone().or_else(|| s.last_session.clone())
+                            })
+                        })
+                    })
+                });
+            if let Some(id) = &target {
+                crate::gateway::service::pill_open_session(app, id, target_session.clone());
+            }
             if let Some(window) = app.get_window("main") {
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
             }
             if let Some(id) = target {
-                let _ = app.emit_to(EventTarget::webview("main"), "quick://open", id);
+                let _ = app.emit_to(
+                    EventTarget::webview("main"),
+                    OPEN_EVENT,
+                    serde_json::json!({ "account": id, "session": target_session }),
+                );
+            }
+        }
+        PillEvent::SessionEnd { account, session } => {
+            let ended_sessions: Vec<(String, Option<String>)> = {
+                let state = app.state::<Pill>();
+                let Ok(mut inner) = state.0.lock() else { return };
+                let target_accounts: Vec<String> = if let Some(acc) = account.as_deref().filter(|s| !s.trim().is_empty()) {
+                    vec![crate::sanitize_id(acc)]
+                } else if let Some(sid) = session.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let matched: Vec<String> = inner
+                        .sessions
+                        .iter()
+                        .filter(|(_, s)| s.active_session.as_deref() == Some(sid))
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    if matched.is_empty() {
+                        inner.sessions.keys().cloned().collect()
+                    } else {
+                        matched
+                    }
+                } else {
+                    inner.sessions.keys().cloned().collect()
+                };
+                let mut ended = Vec::new();
+                let mut pending_summaries = Vec::new();
+                for acc_id in target_accounts {
+                    if let Some(sess_state) = inner.sessions.get_mut(&acc_id) {
+                        let prev = sess_state.active_session.clone();
+                        if let Some((sid, summary)) = sess_state.reset_for_sleep() {
+                            pending_summaries.push((acc_id.clone(), sid, summary));
+                        }
+                        if prev.is_some() {
+                            ended.push((acc_id, prev));
+                        }
+                    }
+                }
+                for (acc_id, sid, summary) in pending_summaries {
+                    send_command_locked(
+                        &inner,
+                        &PillCommand::SessionSummary {
+                            account: Some(acc_id),
+                            session: sid,
+                            input_tokens: summary.input_tokens,
+                            output_tokens: summary.output_tokens,
+                            total_tokens: summary.total_tokens,
+                            image_tokens: summary.image_tokens,
+                            turns: summary.turns,
+                            tool_calls: summary.tool_calls,
+                            estimated: summary.estimated,
+                            label: summary.label,
+                        },
+                    );
+                }
+                ended
+            };
+            for (acc_id, prev_session) in ended_sessions {
+                crate::gateway::service::pill_clear_voice_turn(app, &acc_id, &prev_session);
+            }
+        }
+        PillEvent::Visibility { visible } => {
+            let changed = {
+                let state = app.state::<Pill>();
+                let Ok(mut inner) = state.0.lock() else { return };
+                if inner.generation == generation && inner.visible != visible {
+                    inner.visible = visible;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                emit_changed(app);
+                crate::approvals::moved(app);
             }
         }
         PillEvent::SelectAccount { account } => {
@@ -1601,31 +2166,52 @@ async fn run_pill_turn(
     generation: u64,
     turn_seq: u64,
     account: String,
-    text: String,
+    raw_text: String,
     from_voice: bool,
 ) {
     let text = if from_voice {
-        crate::voice_fix::fix_transcript(&app, Some(&account), &text, None).await.text
+        let fix = crate::voice_fix::fix_transcript(&app, Some(&account), &raw_text, None).await;
+        if fix.model.is_some() {
+            if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+                inner.sessions.entry(account.clone()).or_default().tokens.record_voice_fix(
+                    fix.prompt_tokens,
+                    fix.completion_tokens,
+                    &raw_text,
+                    &fix.text,
+                );
+            }
+        }
+        fix.text
     } else {
-        text
+        raw_text
     };
     if !is_turn_current(&app, generation, turn_seq) {
         return;
     }
-    let sent = crate::gateway::service::pill_send(&app, &account, &text, from_voice).await;
-    let (session, baseline, started_ms) = match sent {
-        Ok(triple) => triple,
+
+    let existing_session = app
+        .state::<Pill>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|inner| inner.sessions.get(&account).and_then(|s| s.active_session.clone()));
+
+    let sent = crate::gateway::service::pill_send(&app, &account, &text, existing_session.as_deref()).await;
+    let (session_id, baseline, started_ms, full_sent) = match sent {
+        Ok(quad) => quad,
         Err(err) => {
             if is_turn_current(&app, generation, turn_seq) {
                 let spoken = speakable(&err);
                 send_command(
                     &app,
                     &PillCommand::Reply {
-                        text: err,
+                        text: clamp_pill_display(&err),
                         speak: Some(spoken),
                         account: Some(account.clone()),
+                        session: existing_session.clone(),
                         error: true,
                         stopped: false,
+                        tokens: None,
                     },
                 );
                 send_command(
@@ -1634,12 +2220,37 @@ async fn run_pill_turn(
                         state: "idle".into(),
                         label: String::new(),
                         account: Some(account),
+                        session: existing_session,
                     },
                 );
             }
             return;
         }
     };
+
+    let session = Some(session_id.clone());
+    if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+        let state = inner.sessions.entry(account.clone()).or_default();
+        if state.active_session.as_deref() != Some(session_id.as_str()) {
+            state.active_session = Some(session_id.clone());
+            state.last_session = Some(session_id.clone());
+            state.counted_seq = baseline;
+            state.counted_muse_tools.clear();
+            state.emitted_summary_tokens = 0;
+        } else if state.counted_seq < baseline {
+            state.counted_seq = baseline;
+        }
+        state.tokens.record_user_prompt(&full_sent);
+        send_command_locked(
+            &inner,
+            &PillCommand::Status {
+                state: "working".into(),
+                label: "Thinking...".into(),
+                account: Some(account.clone()),
+                session: Some(session_id.clone()),
+            },
+        );
+    }
 
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut quiet_since: Option<Instant> = None;
@@ -1650,19 +2261,70 @@ async fn run_pill_turn(
         if !is_turn_current(&app, generation, turn_seq) {
             return;
         }
-        let Some(poll) = crate::gateway::service::pill_poll_turn(&app, &account, &session, baseline, started_ms) else {
+        let counted_seq = app
+            .state::<Pill>()
+            .0
+            .lock()
+            .ok()
+            .and_then(|i| i.sessions.get(&account).map(|s| s.counted_seq))
+            .unwrap_or(baseline);
+        let Some(poll) = crate::gateway::service::pill_poll_turn(
+            &app,
+            &account,
+            &session,
+            baseline,
+            started_ms,
+            counted_seq,
+        ) else {
             break;
         };
+
+        // Accumulate any newly completed assistant outputs and Muse-side tool calls.
+        if !poll.new_assistant_outputs.is_empty() || !poll.muse_tool_ids.is_empty() {
+            if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+                if let Some(state) = inner.sessions.get_mut(&account) {
+                    for (seq, combined) in &poll.new_assistant_outputs {
+                        if *seq > state.counted_seq {
+                            state.tokens.record_assistant_output(combined);
+                            state.counted_seq = *seq;
+                        }
+                    }
+                    let mut new_tools = 0u64;
+                    for id in &poll.muse_tool_ids {
+                        if state.counted_muse_tools.insert(id.clone()) {
+                            new_tools += 1;
+                        }
+                    }
+                    if new_tools > 0 {
+                        state.tokens.record_muse_tools(new_tools);
+                    }
+                }
+            }
+        }
+
         if poll.stopped {
             crate::gateway::service::pill_clear_voice_turn(&app, &account, &session);
+            let summary = app
+                .state::<Pill>()
+                .0
+                .lock()
+                .ok()
+                .and_then(|mut inner| {
+                    let s = inner.sessions.get_mut(&account)?;
+                    let sum = s.tokens.summary();
+                    s.emitted_summary_tokens = sum.total_tokens;
+                    (sum.total_tokens > 0).then_some(sum)
+                });
             send_command(
                 &app,
                 &PillCommand::Reply {
                     text: String::new(),
                     speak: Some(String::new()),
                     account: Some(account.clone()),
+                    session: Some(session_id.clone()),
                     error: false,
                     stopped: true,
+                    tokens: summary,
                 },
             );
             send_command(
@@ -1671,6 +2333,7 @@ async fn run_pill_turn(
                     state: "idle".into(),
                     label: String::new(),
                     account: Some(account),
+                    session: Some(session_id),
                 },
             );
             return;
@@ -1685,6 +2348,7 @@ async fn run_pill_turn(
                             state: "working".into(),
                             label,
                             account: Some(account.clone()),
+                            session: Some(session_id.clone()),
                         },
                     );
                 }
@@ -1694,23 +2358,47 @@ async fn run_pill_turn(
         if has_final && !poll.working && !poll.acting && !poll.has_pending_requests {
             let since = *quiet_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= Duration::from_millis(900) {
-                let display = poll.final_replies.join("\n\n");
-                let spoken = speakable(&display);
+                let raw_reply = poll.final_replies.join("\n\n");
+                let display = clamp_pill_display(&raw_reply);
+                let spoken = speakable(&raw_reply);
                 crate::gateway::service::pill_clear_voice_turn(&app, &account, &session);
-                if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+                let summary = {
+                    let state = app.state::<Pill>();
+                    let Ok(mut inner) = state.0.lock() else { return };
                     if inner.turn_seq == turn_seq {
                         inner.active_account = None;
                         inner.answered = Some((account.clone(), Instant::now()));
                     }
-                }
+                    let sess_state = inner.sessions.entry(account.clone()).or_default();
+                    let sum = sess_state.tokens.summary();
+                    sess_state.emitted_summary_tokens = sum.total_tokens;
+                    sum
+                };
                 send_command(
                     &app,
                     &PillCommand::Reply {
                         text: display,
                         speak: Some(spoken),
                         account: Some(account.clone()),
+                        session: Some(session_id.clone()),
                         error: false,
                         stopped: false,
+                        tokens: Some(summary.clone()),
+                    },
+                );
+                send_command(
+                    &app,
+                    &PillCommand::SessionSummary {
+                        account: Some(account.clone()),
+                        session: Some(session_id.clone()),
+                        input_tokens: summary.input_tokens,
+                        output_tokens: summary.output_tokens,
+                        total_tokens: summary.total_tokens,
+                        image_tokens: summary.image_tokens,
+                        turns: summary.turns,
+                        tool_calls: summary.tool_calls,
+                        estimated: summary.estimated,
+                        label: summary.label,
                     },
                 );
                 send_command(
@@ -1719,6 +2407,7 @@ async fn run_pill_turn(
                         state: "idle".into(),
                         label: String::new(),
                         account: Some(account),
+                        session: Some(session_id),
                     },
                 );
                 return;
@@ -1740,6 +2429,7 @@ async fn run_pill_turn(
                 state: "idle".into(),
                 label: String::new(),
                 account: Some(account),
+                session: Some(session_id),
             },
         );
     }
@@ -1751,7 +2441,45 @@ async fn run_pill_turn(
 pub(crate) fn start(app: &AppHandle) {
     let _ = ensure_config_loaded(app);
     #[cfg(target_os = "linux")]
-    spawn_supervisor(app);
+    spawn_supervisor(app, false);
+}
+
+/// Record tokens from an app-tool result (`[muse-app result]` + screenshots)
+/// sent back to Muse during a dedicated pill session.
+pub(crate) fn record_tool_outcome(
+    app: &AppHandle,
+    account: &str,
+    session: Option<&str>,
+    result_text: &str,
+    images_b64: &[&str],
+    calls: u64,
+) {
+    if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+        let Some(state) = inner.sessions.get_mut(account) else { return };
+        if let Some(active) = state.active_session.as_deref() {
+            if session.is_none() || session == Some(active) {
+                state.tokens.record_tool_outcome(result_text, images_b64, calls);
+            }
+        }
+    }
+}
+
+/// Record tokens from a relay tool call (`shell_run`, `computer`, `desktop`)
+/// executed while a pill turn is active for `account`.
+pub(crate) fn record_relay_tool(
+    app: &AppHandle,
+    account: &str,
+    params_json: &str,
+    result_text: &str,
+    image_b64: Option<&str>,
+) {
+    if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+        if let Some(state) = inner.sessions.get_mut(account) {
+            if state.active_session.is_some() {
+                state.tokens.record_relay_tool(params_json, result_text, image_b64);
+            }
+        }
+    }
 }
 
 /// Tear down the pill subprocess and its entire process group cleanly on exit.
@@ -1854,7 +2582,8 @@ pub(crate) fn sync_approvals(app: &AppHandle) {
         let (visible, turn) = (inner.visible, inner.active_account.clone());
         pending.retain(|r| {
             let asked_here = turn.is_some() && r.account == turn;
-            crate::notify::place(front, visible, asked_here, || false) == crate::notify::Place::Pill
+            let pill_ready = visible || asked_here;
+            crate::notify::place(front, pill_ready, asked_here, || false) == crate::notify::Place::Pill
         });
         let current_ids: HashSet<u64> = pending.iter().map(|r| r.id).collect();
         let removed: Vec<u64> = inner
@@ -1869,17 +2598,27 @@ pub(crate) fn sync_approvals(app: &AppHandle) {
         }
         for req in pending {
             if inner.known_approvals.insert(req.id) {
+                let asked_here = turn.is_some() && req.account == turn;
+                if asked_here {
+                    inner.visible = true;
+                }
+                let chat_session = req
+                    .account
+                    .as_deref()
+                    .and_then(|acc| inner.sessions.get(acc))
+                    .and_then(|s| s.active_session.clone());
                 send_command_locked(
                     &inner,
                     &PillCommand::Approval {
                         id: req.id,
                         account: req.account.clone(),
                         title: req.title.clone(),
-                        detail: req.detail.clone(),
+                        detail: format_approval_detail(&req),
                         tool: req.tool.clone(),
                         destructive: is_destructive_request(&req),
                         always: req.always,
                         session: req.session,
+                        chat_session,
                         expires_at: req.expires_at,
                     },
                 );
@@ -1890,8 +2629,9 @@ pub(crate) fn sync_approvals(app: &AppHandle) {
     let _ = app;
 }
 
-/// Push a live Muse working status line to the pill (when active for this account).
-pub(crate) fn on_live_status(app: &AppHandle, account: &str, label: &str) {
+/// Push a live Muse working status line to the pill (when active for this account
+/// and matching its dedicated pill session).
+pub(crate) fn on_live_status(app: &AppHandle, account: &str, session: Option<&str>, label: &str) {
     #[cfg(target_os = "linux")]
     {
         let clean = label.trim();
@@ -1903,22 +2643,32 @@ pub(crate) fn on_live_status(app: &AppHandle, account: &str, label: &str) {
         if !inner.running || inner.active_account.as_deref() != Some(account) {
             return;
         }
+        let pill_session = inner
+            .sessions
+            .get(account)
+            .and_then(|s| s.active_session.clone());
+        if let (Some(active_sid), Some(event_sid)) = (pill_session.as_deref(), session) {
+            if active_sid != event_sid {
+                return;
+            }
+        }
         send_command_locked(
             &inner,
             &PillCommand::Status {
                 state: "working".into(),
                 label: clean.to_string(),
                 account: Some(account.to_string()),
+                session: pill_session,
             },
         );
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (app, account, label);
+    let _ = (app, account, session, label);
 }
 
-/// Push an app-tool step name (e.g. "Screenshot", "Click", "Run command") to the pill.
+/// Push an exact redacted tool step (e.g. "Running: cargo test --lib") to the pill.
 pub(crate) fn on_tool_step(app: &AppHandle, account: &str, step: &str) {
-    on_live_status(app, account, step);
+    on_live_status(app, account, None, step);
 }
 
 /// Toggle pill visibility (used by both the tray menu and `pill_toggle` command).
@@ -1944,12 +2694,12 @@ pub(crate) fn toggle(app: &AppHandle) -> Result<PillStatus, String> {
                 inner.config = config;
                 inner.visible = true;
             }
-            spawn_supervisor(app);
+            spawn_supervisor(app, true);
         } else if !running {
             if let Ok(mut inner) = app.state::<Pill>().0.lock() {
                 inner.visible = true;
             }
-            spawn_supervisor(app);
+            spawn_supervisor(app, true);
         } else if visible {
             if let Ok(mut inner) = app.state::<Pill>().0.lock() {
                 inner.visible = false;
@@ -2003,19 +2753,24 @@ pub(crate) fn pill_config_set(app: AppHandle, config: PillConfig) -> Result<Pill
                     &inner,
                     &PillCommand::Config {
                         voice_enabled: clean.voice_enabled,
+                        auto_hide: clean.auto_hide,
                         awake_secs: u64::from(clean.awake_secs),
                         voice: clean.voice.clone(),
                         pace: clean.pace,
                         reduced_motion: clean.reduced_motion,
                     },
                 );
+                if !clean.auto_hide && !inner.visible {
+                    inner.visible = true;
+                    send_command_locked(&inner, &PillCommand::Show { panel: false });
+                }
             }
             (was_enabled, was_running)
         };
         if !clean.enabled && (was_enabled || was_running) {
             stop_process(&app, false);
         } else if clean.enabled && !was_running && env.supported() {
-            spawn_supervisor(&app);
+            spawn_supervisor(&app, false);
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -2051,7 +2806,7 @@ pub(crate) fn pill_restart(app: AppHandle) -> Result<PillStatus, String> {
     #[cfg(target_os = "linux")]
     {
         stop_process(&app, true);
-        spawn_supervisor(&app);
+        spawn_supervisor(&app, false);
         emit_changed(&app);
         Ok(build_status(&app))
     }
@@ -2088,6 +2843,7 @@ mod tests {
         let def = PillConfig::default_for_env(&supported_env);
         assert!(def.enabled);
         assert!(def.voice_enabled);
+        assert!(def.auto_hide);
         assert_eq!(def.awake_secs, 30);
         assert_eq!(def.voice, "Heart");
         assert_eq!(def.pace, 1);
@@ -2100,16 +2856,28 @@ mod tests {
         let mac_def = PillConfig::default_for_env(&unsupported_env);
         assert!(!mac_def.enabled);
         assert!(!mac_def.voice_enabled);
+        assert!(mac_def.auto_hide);
 
         let dir = temp_dir("cfg");
         let path = dir.join("pill.json");
         // Missing file falls back to env defaults.
         assert_eq!(load_config_from(&path, &supported_env), def);
 
+        // Legacy pill.json without `auto_hide` defaults to `auto_hide: true`.
+        std::fs::write(
+            &path,
+            r#"{"enabled":true,"voice_enabled":true,"awake_secs":45,"voice":"Heart","pace":1,"reduced_motion":false}"#,
+        )
+        .unwrap();
+        let legacy = load_config_from(&path, &supported_env);
+        assert!(legacy.auto_hide);
+        assert_eq!(legacy.awake_secs, 45);
+
         // Save out-of-range values and confirm clamping + private save roundtrip.
         let messy = PillConfig {
             enabled: true,
             voice_enabled: false,
+            auto_hide: false,
             awake_secs: 999,
             voice: "UnknownVoice".into(),
             pace: 9,
@@ -2122,13 +2890,15 @@ mod tests {
         assert_eq!(loaded.pace, 2);
         assert!(loaded.reduced_motion);
         assert!(!loaded.voice_enabled);
+        assert!(!loaded.auto_hide);
 
-        let michael = PillConfig { voice: "Michael".into(), awake_secs: 1, pace: 0, ..loaded };
+        let michael = PillConfig { voice: "Michael".into(), awake_secs: 1, pace: 0, auto_hide: true, ..loaded };
         save_config_to(&path, &michael).unwrap();
         let loaded2 = load_config_from(&path, &supported_env);
         assert_eq!(loaded2.voice, "Michael");
         assert_eq!(loaded2.awake_secs, 5);
         assert_eq!(loaded2.pace, 0);
+        assert!(loaded2.auto_hide);
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2157,11 +2927,16 @@ mod tests {
         let callout = "<muse-app-context>hidden</muse-app-context>\n> [!WARNING] Check disk space\n[W]";
         assert_eq!(speakable(callout), "Check disk space");
 
-        // Long prose truncates cleanly at a sentence boundary within budget.
+        // Long prose truncates cleanly at a sentence boundary within tight budget.
         let long = "First sentence is short and clear. Second sentence explains what happened on the desktop. Third sentence gives extra detail about the window layout. Fourth sentence adds even more context that should not be spoken aloud because it exceeds the spoken budget easily and would take too long to read out loud in a voice assistant.";
         let short = speakable(long);
         assert!(short.chars().count() <= MAX_SPEAKABLE_CHARS + 1, "len={}", short.chars().count());
         assert!(short.ends_with('.') || short.ends_with('…'));
+
+        // Display clamping also enforces tight single-card budget.
+        let clamped = clamp_pill_display(long);
+        assert!(clamped.chars().count() <= MAX_PILL_DISPLAY_CHARS + 1, "len={}", clamped.chars().count());
+        assert!(!clamped.contains("Fourth sentence"));
     }
 
     #[test]
@@ -2169,6 +2944,7 @@ mod tests {
         // Rust -> Pill commands
         let cfg = serde_json::to_value(&PillCommand::Config {
             voice_enabled: true,
+            auto_hide: true,
             awake_secs: 30,
             voice: "Heart".into(),
             pace: 1,
@@ -2177,21 +2953,83 @@ mod tests {
         .unwrap();
         assert_eq!(cfg["t"], "config");
         assert_eq!(cfg["voice_enabled"], true);
+        assert_eq!(cfg["auto_hide"], true);
         assert_eq!(cfg["awake_secs"], 30);
         assert_eq!(cfg["voice"], "Heart");
         assert_eq!(cfg["pace"], 1);
         assert_eq!(cfg["reduced_motion"], false);
 
-        let reply = serde_json::to_value(&PillCommand::Reply {
-            text: "Full **markdown**".into(),
-            speak: Some("Full markdown".into()),
+        let status = serde_json::to_value(&PillCommand::Status {
+            state: "working".into(),
+            label: "Running: cargo test --lib".into(),
             account: Some("main".into()),
+            session: Some("pill-123".into()),
+        })
+        .unwrap();
+        assert_eq!(status["t"], "status");
+        assert_eq!(status["label"], "Running: cargo test --lib");
+        assert_eq!(status["session"], "pill-123");
+
+        let tokens = TokenSummary {
+            input_tokens: 1420,
+            output_tokens: 420,
+            total_tokens: 1840,
+            image_tokens: 255,
+            turns: 1,
+            tool_calls: 3,
+            estimated: true,
+            label: "~1,840 tokens (1.4k in · 420 out · 3 tools)".into(),
+        };
+        let reply = serde_json::to_value(&PillCommand::Reply {
+            text: "Done. All tests passed.".into(),
+            speak: Some("Done. All tests passed.".into()),
+            account: Some("main".into()),
+            session: Some("pill-123".into()),
             error: false,
             stopped: false,
+            tokens: Some(tokens.clone()),
         })
         .unwrap();
         assert_eq!(reply["t"], "reply");
-        assert_eq!(reply["speak"], "Full markdown");
+        assert_eq!(reply["speak"], "Done. All tests passed.");
+        assert_eq!(reply["session"], "pill-123");
+        assert_eq!(reply["tokens"]["total_tokens"], 1840);
+        assert_eq!(reply["tokens"]["tool_calls"], 3);
+
+        let summary = serde_json::to_value(&PillCommand::SessionSummary {
+            account: Some("main".into()),
+            session: Some("pill-123".into()),
+            input_tokens: tokens.input_tokens,
+            output_tokens: tokens.output_tokens,
+            total_tokens: tokens.total_tokens,
+            image_tokens: tokens.image_tokens,
+            turns: tokens.turns,
+            tool_calls: tokens.tool_calls,
+            estimated: tokens.estimated,
+            label: tokens.label.clone(),
+        })
+        .unwrap();
+        assert_eq!(summary["t"], "session_summary");
+        assert_eq!(summary["session"], "pill-123");
+        assert_eq!(summary["total_tokens"], 1840);
+
+        let approval_cmd = serde_json::to_value(&PillCommand::Approval {
+            id: 9,
+            account: Some("main".into()),
+            title: "Muse wants to run a destructive command".into(),
+            detail: "$ rm -rf ./dist".into(),
+            tool: None,
+            destructive: true,
+            always: false,
+            session: false,
+            chat_session: Some("pill-123".into()),
+            expires_at: None,
+        })
+        .unwrap();
+        assert_eq!(approval_cmd["t"], "approval");
+        assert_eq!(approval_cmd["session"], false);
+        assert_eq!(approval_cmd["chat_session"], "pill-123");
+        assert_eq!(approval_cmd["detail"], "$ rm -rf ./dist");
 
         let cleared = serde_json::to_value(&PillCommand::ApprovalCleared { id: Some(42) }).unwrap();
         assert_eq!(cleared["t"], "approval_cleared");
@@ -2233,8 +3071,17 @@ mod tests {
             PillEvent::Approval { id: 7, decision: "allow".into(), always: false }
         );
 
-        let open: PillEvent = serde_json::from_str(r#"{"t":"open_app","account":null}"#).unwrap();
-        assert_eq!(open, PillEvent::OpenApp { account: None });
+        let open: PillEvent = serde_json::from_str(r#"{"t":"open_app","account":"muse-1","session":"pill-123"}"#).unwrap();
+        assert_eq!(open, PillEvent::OpenApp { account: Some("muse-1".into()), session: Some("pill-123".into()) });
+
+        let open_legacy: PillEvent = serde_json::from_str(r#"{"t":"open_app","account":null}"#).unwrap();
+        assert_eq!(open_legacy, PillEvent::OpenApp { account: None, session: None });
+
+        let session_end: PillEvent = serde_json::from_str(r#"{"t":"session_end","account":"muse-1","session":"pill-123"}"#).unwrap();
+        assert_eq!(session_end, PillEvent::SessionEnd { account: Some("muse-1".into()), session: Some("pill-123".into()) });
+
+        let vis: PillEvent = serde_json::from_str(r#"{"t":"visibility","visible":false}"#).unwrap();
+        assert_eq!(vis, PillEvent::Visibility { visible: false });
 
         let stop: PillEvent = serde_json::from_str(r#"{"t":"stop","account":"a1"}"#).unwrap();
         assert_eq!(stop, PillEvent::Stop { account: Some("a1".into()) });
@@ -2250,15 +3097,104 @@ mod tests {
     }
 
     #[test]
-    fn voice_seatbelt_caps_approve_all() {
-        // Voice turns can never stay at ApprovalMode::All.
-        assert_eq!(cap_for_voice(ApprovalMode::All, true), ApprovalMode::Routine);
+    fn voice_seatbelt_caps_approve_all_to_non_destructive() {
+        // Pill turns under full access auto-allow non-destructive actions while
+        // still prompting on destructive/breaking actions.
+        assert_eq!(cap_for_voice(ApprovalMode::All, true), ApprovalMode::NonDestructive);
         assert_eq!(cap_for_voice(ApprovalMode::Routine, true), ApprovalMode::Routine);
         assert_eq!(cap_for_voice(ApprovalMode::Ask, true), ApprovalMode::Ask);
         // Non-voice turns keep their chosen preset intact.
         assert_eq!(cap_for_voice(ApprovalMode::All, false), ApprovalMode::All);
         assert_eq!(cap_for_voice(ApprovalMode::Routine, false), ApprovalMode::Routine);
         assert_eq!(cap_for_voice(ApprovalMode::Ask, false), ApprovalMode::Ask);
+    }
+
+    #[test]
+    fn approval_detail_surfaces_exact_redacted_command_first() {
+        let req = ApprovalRequest {
+            id: 5,
+            account: Some("a".into()),
+            title: "Muse wants to run a destructive shell command".into(),
+            detail: "Shell: bash\nFolder: /home/u/repo\nLimit: 120 s\n\nLOOKS DESTRUCTIVE (rm). It can delete or change things.\n\n$ rm -rf ./dist --token=ghp_supersecret12345678901234567890\n\n(62 bytes. This is a full shell: it can do anything you can.)".into(),
+            tool: None,
+            always: false,
+            session: false,
+            gate: false,
+            at: 0,
+            expires_at: None,
+        };
+        let formatted = format_approval_detail(&req);
+        let first_line = formatted.lines().next().unwrap_or("");
+        assert!(first_line.starts_with("$ rm -rf ./dist"), "command must be first: {formatted}");
+        assert!(!formatted.contains("ghp_supersecret12345678901234567890"), "secret must be redacted");
+        assert!(!formatted.contains("This is a full shell"), "boilerplate stripped");
+    }
+
+    #[test]
+    fn session_reset_on_sleep_preserves_last_session_and_resets_tokens() {
+        let mut st = PillSessionState::default();
+        st.active_session = Some("pill-sess-1".into());
+        st.last_session = Some("pill-sess-1".into());
+        st.tokens.record_user_prompt("check git status");
+        st.tokens.record_assistant_output("Clean working tree.");
+        let pending = st.reset_for_sleep();
+        assert!(pending.is_some());
+        let (ended_sid, summary) = pending.unwrap();
+        assert_eq!(ended_sid.as_deref(), Some("pill-sess-1"));
+        assert!(summary.total_tokens > 0);
+        // Active session cleared so next wake opens a fresh chat, while last_session
+        // stays available for "Open in Muse".
+        assert_eq!(st.active_session, None);
+        assert_eq!(st.last_session.as_deref(), Some("pill-sess-1"));
+        assert_eq!(st.tokens.total_tokens(), 0);
+    }
+
+    #[test]
+    fn session_token_accumulator_tracks_prompts_tools_images_and_voice_fix() {
+        let mut acc = SessionTokens::default();
+        acc.record_user_prompt("run cargo test in muse-client\n\n<muse-app-mode>\ndirective\n</muse-app-mode>\n\n[W]");
+        acc.record_assistant_output("Running tests now.");
+        // Synthetic 1920x1080 PNG IHDR header (24 bytes -> 32 base64 chars).
+        let mut png_hdr = Vec::new();
+        png_hdr.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_hdr.extend_from_slice(&13u32.to_be_bytes());
+        png_hdr.extend_from_slice(b"IHDR");
+        png_hdr.extend_from_slice(&1920u32.to_be_bytes());
+        png_hdr.extend_from_slice(&1080u32.to_be_bytes());
+        // Base64 encode our 24-byte PNG header.
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut png_b64 = String::new();
+        for c in png_hdr.chunks(3) {
+            let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+            png_b64.push(T[(n >> 18) as usize & 63] as char);
+            png_b64.push(T[(n >> 12) as usize & 63] as char);
+            png_b64.push(T[(n >> 6) as usize & 63] as char);
+            png_b64.push(T[n as usize & 63] as char);
+        }
+        // 1920x1080 scales to 1365x768 -> 3x2 = 6 tiles -> 85 + 6*170 = 1105 tokens.
+        assert_eq!(estimate_image_tokens(&png_b64), 1105);
+
+        acc.record_tool_outcome("[muse-app result]\n1. Screenshot: done", &[png_b64.as_str()], 1);
+        acc.record_relay_tool(r#"{"command":"cargo test --lib"}"#, "test result: ok. 50 passed", None);
+        acc.record_voice_fix(Some(120), Some(15), "raw", "fixed");
+
+        let summary = acc.summary();
+        assert_eq!(summary.turns, 1);
+        assert_eq!(summary.tool_calls, 2);
+        assert_eq!(summary.image_tokens, 1105);
+        assert_eq!(summary.total_tokens, summary.input_tokens + summary.output_tokens);
+        assert!(summary.input_tokens > 1105 + 120);
+        assert!(summary.output_tokens >= 15);
+        assert!(summary.estimated);
+        assert!(summary.label.starts_with('~'));
+        assert!(summary.label.contains("2 tools"));
+
+        // Exact-only voice_fix session has no leading `~`.
+        let mut exact_only = SessionTokens::default();
+        exact_only.record_voice_fix(Some(100), Some(20), "a", "b");
+        let ex_sum = exact_only.summary();
+        assert!(!ex_sum.estimated);
+        assert_eq!(ex_sum.label, "120 tokens (100 in · 20 out)");
     }
 
     #[test]
@@ -2332,6 +3268,16 @@ mod tests {
             detail: "LOOKS DESTRUCTIVE (rm)".into(),
             ..base.clone()
         }));
+        assert!(is_destructive_request(&ApprovalRequest {
+            detail: "$ git push origin main".into(),
+            ..base.clone()
+        }));
+        assert!(is_destructive_text("Send email to team"));
+        assert!(is_destructive_text("$ /bin/rm -rf ./dist"));
+        assert!(is_destructive_text("$ mv old.txt new.txt"));
+        assert!(is_destructive_text("Request: DELETE https://api.example.com/item/1"));
+        assert!(!is_destructive_text("Run cargo test --lib"));
+        assert!(!is_destructive_text("Check skill list and confirm platform status"));
         // A workflow's stop always gets the warning.
         assert!(is_destructive_request(&ApprovalRequest { gate: true, ..base }));
     }

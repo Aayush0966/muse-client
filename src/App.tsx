@@ -202,6 +202,12 @@ export default function App() {
   useTauriEvent<string>("quick://open", (accountId) => {
     if (accounts.some((a) => a.id === accountId)) show(accountId, accountId);
   });
+  // Top pill's "Open in Muse" (pill.rs): Rust switches that account's chat to
+  // the dedicated pill session before emitting this event.
+  useTauriEvent<{ account: string; session: string | null }>("pill://open", ({ account }) => {
+    setPalette(false);
+    if (accounts.some((a) => a.id === account)) show(account, account);
+  });
   function switchTo(accountId: string) {
     setView("chat");
     setShell((prev) => ({ ...prev, activeId: accountId }));

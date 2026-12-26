@@ -261,20 +261,83 @@ pub fn mentions(mentions: &[Mention]) -> String {
     format!("{}\n{}\n{}", chat::USE_OPEN, lines.join("\n"), chat::USE_CLOSE)
 }
 
-/// Short human step label for the top-of-screen pill while a tool runs
-/// (e.g. "Screenshot", "Click", "Run command").
+/// Crisp voice/pill directive injected inside `<muse-app-mode>` alongside `[W]`
+/// on pill sessions so Muse acts directly with tools and replies in 1–2 short
+/// plain sentences instead of walls of markdown.
+pub const PILL_DIRECTIVE: &str = "Pill voice session: take action directly with tools instead of explaining. Reply in 1–2 ultra-short plain sentences (max 20 words). No paragraphs, no markdown, no bullet lists. Report only the outcome or ask if blocked.";
+
+/// One-line redacted preview for pill status labels.
+fn compact_step_detail(raw: &str, max_chars: usize) -> String {
+    let redacted = crate::debug::redact(raw);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    match collapsed.char_indices().nth(max_chars) {
+        Some((at, _)) => format!("{}…", collapsed[..at].trim_end()),
+        None => collapsed,
+    }
+}
+
+/// Format an exact, redacted command or action label for the top-of-screen pill
+/// while a tool runs (e.g. "Running: cargo test --lib", "Editing: src/pill.rs").
 pub fn pill_step(request: &Value) -> String {
     let name = request["tool"].as_str().unwrap_or_default();
+    let arg = |k: &str| request[k].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let argv_cmd = || {
+        request["argv"].as_array().map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| !s.trim().is_empty())
+    };
+    let with_detail = |prefix: &str, raw: Option<&str>, fallback: &str| -> String {
+        match raw.map(|s| compact_step_detail(s, 96)).filter(|s| !s.is_empty()) {
+            Some(d) => format!("{prefix}: {d}"),
+            None => fallback.to_string(),
+        }
+    };
     match name {
+        "run_command" | "shell_run" => {
+            let cmd = arg("command").map(String::from).or_else(argv_cmd);
+            with_detail("Running", cmd.as_deref(), "Run command")
+        }
+        "shell_poll" => with_detail("Polling job", arg("job"), "Poll shell job"),
+        "shell_kill" => with_detail("Stopping job", arg("job"), "Stop shell job"),
+        "shell_list" => "List shell jobs".into(),
+        "write_file" => with_detail("Writing", arg("path"), "Write file"),
+        "edit_file" => with_detail("Editing", arg("path"), "Edit file"),
+        "read_file" => with_detail("Reading", arg("path"), "Read file"),
+        "list_dir" => with_detail("Listing", arg("path"), "List folder"),
+        "git_status" => with_detail("Git status", arg("repo"), "Git status"),
+        "git_diff" => with_detail("Git diff", arg("repo").or_else(|| arg("path")), "Git diff"),
+        "open" | "navigate" | "open_tab" => with_detail("Opening", arg("url"), "Open site"),
         "desktop_screenshot" | "screenshot" => "Screenshot".into(),
-        "desktop_click" | "click" => "Click".into(),
-        "desktop_type" | "type" => "Type".into(),
-        "desktop_key" | "press_key" => "Press key".into(),
-        "desktop_focus" => "Focus window".into(),
+        "desktop_focus" => with_detail("Focusing", arg("match").or_else(|| arg("address")), "Focus window"),
+        "desktop_click" => {
+            if let (Some(x), Some(y)) = (request["x"].as_i64(), request["y"].as_i64()) {
+                if let Some(dir) = arg("scroll") {
+                    format!("Scroll {dir}: {x},{y}")
+                } else {
+                    format!("Click: {x},{y}")
+                }
+            } else {
+                "Click".into()
+            }
+        }
+        "click" => with_detail("Click", arg("text").or_else(|| arg("selector")), "Click"),
+        "desktop_type" | "type" => with_detail("Typing", arg("text"), "Type"),
+        "desktop_key" | "press_key" => with_detail("Key", arg("key"), "Press key"),
         "desktop_windows" => "List windows".into(),
-        "desktop_controls" => "Read controls".into(),
-        "run_command" => "Run command".into(),
-        _ => describe(None, request).0,
+        "desktop_controls" => with_detail("Reading controls", arg("match").or_else(|| arg("address")), "Read controls"),
+        "workflow_run" => with_detail("Workflow", arg("id").or_else(|| arg("workflow")), "Run workflow"),
+        _ => {
+            let (title, detail) = describe(None, request);
+            if detail.trim().is_empty() {
+                title
+            } else {
+                with_detail(&title, Some(&detail), &title)
+            }
+        }
     }
 }
 
@@ -497,6 +560,37 @@ mod tests {
         assert!(!file.contains("does x"), "skills: names in the file, the skill itself on demand");
         assert!(file.contains("```artifact") && file.contains("window.muse.sendPrompt") && file.contains("```mermaid"));
         assert!(answer(&[("Open site".into(), true, "ok".into())]).starts_with(chat::RESULT_MARK));
+    }
+
+    #[test]
+    fn pill_step_shows_exact_redacted_commands_and_actions() {
+        assert_eq!(
+            pill_step(&json!({"tool": "run_command", "command": "cargo test --lib"})),
+            "Running: cargo test --lib"
+        );
+        assert_eq!(
+            pill_step(&json!({"tool": "run_command", "argv": ["git", "push", "origin", "main"]})),
+            "Running: git push origin main"
+        );
+        assert_eq!(
+            pill_step(&json!({"tool": "shell_run", "command": "rm -rf ./dist"})),
+            "Running: rm -rf ./dist"
+        );
+        assert_eq!(
+            pill_step(&json!({"tool": "edit_file", "path": "src/pill.rs"})),
+            "Editing: src/pill.rs"
+        );
+        assert_eq!(
+            pill_step(&json!({"tool": "desktop_key", "key": "ctrl+c"})),
+            "Key: ctrl+c"
+        );
+        // Secrets in commands are redacted before reaching the pill.
+        let secret_step = pill_step(&json!({
+            "tool": "shell_run",
+            "command": "curl -H 'Authorization: Bearer secret_token_123456' https://example.com"
+        }));
+        assert!(secret_step.starts_with("Running: "));
+        assert!(!secret_step.contains("secret_token_123456"));
     }
 
     #[test]

@@ -110,11 +110,50 @@ class ProtocolTests(unittest.TestCase):
         buf = io.StringIO()
         w = protocol.Writer(buf)
         self.assertTrue(w.send(protocol.stop_event("alice")))
-        self.assertTrue(w.send(protocol.open_app_event(None)))
+        self.assertTrue(w.send(protocol.open_app_event(None, "pill-9")))
+        self.assertTrue(w.send(protocol.session_end_event("alice", "pill-9")))
+        self.assertTrue(w.send(protocol.visibility_event(False)))
         lines = buf.getvalue().splitlines()
-        self.assertEqual(len(lines), 2)
+        self.assertEqual(len(lines), 4)
         self.assertEqual(json.loads(lines[0]), {"t": "stop", "account": "alice"})
-        self.assertEqual(json.loads(lines[1]), {"t": "open_app", "account": None})
+        self.assertEqual(json.loads(lines[1]), {"t": "open_app", "account": None, "session": "pill-9"})
+        self.assertEqual(json.loads(lines[2]), {"t": "session_end", "account": "alice", "session": "pill-9"})
+        self.assertEqual(json.loads(lines[3]), {"t": "visibility", "visible": False})
+
+    def test_token_summary_formatting_and_auto_hide_config(self):
+        cfg = protocol.normalize_config({})
+        self.assertTrue(cfg["auto_hide"])
+        cfg2 = protocol.normalize_config({"auto_hide": False}, base=cfg)
+        self.assertFalse(cfg2["auto_hide"])
+
+        # Explicit label takes precedence
+        self.assertEqual(
+            protocol.format_token_summary({"total_tokens": 1840, "label": "~1,840 tokens (1.4k in · 420 out)"}),
+            "~1,840 tokens (1.4k in · 420 out)",
+        )
+        # Fallback formatting from counts
+        self.assertEqual(
+            protocol.format_token_summary({
+                "input_tokens": 1400,
+                "output_tokens": 420,
+                "total_tokens": 1820,
+                "image_tokens": 0,
+                "tool_calls": 3,
+                "estimated": True,
+            }),
+            "~1.8k tokens · 1.4k in · 420 out · 3 tools",
+        )
+        # Exact counts omit tilde
+        self.assertEqual(
+            protocol.format_token_summary({
+                "input_tokens": 500,
+                "output_tokens": 120,
+                "total_tokens": 620,
+                "estimated": False,
+            }),
+            "620 tokens · 500 in · 120 out",
+        )
+        self.assertEqual(protocol.format_token_summary({"total_tokens": 0}), "")
 
 
 class DialogBase(unittest.TestCase):
@@ -168,7 +207,7 @@ class WakeWordAndBargeInTests(DialogBase):
         self.assertTrue(self.d.busy)
         self.d.heard("go to sleep")
         self.assertFalse(self.d.attentive())
-        self.assertEqual(self.emitted()[-1]["t"], "stop")
+        self.assertEqual([m["t"] for m in self.emitted()[-2:]], ["stop", "session_end"])
 
     def test_typed_input_uses_text_via_and_selected_account(self):
         self.d.handle_backend({
@@ -669,6 +708,214 @@ class GracefulDegradationAndDiscoveryTests(unittest.TestCase):
                 w_stream.close()
         except OSError:
             pass
+
+
+class AutoHideCompactAndTokensTests(unittest.TestCase):
+    def _make_runtime(self):
+        class MissingVoice:
+            @staticmethod
+            def status():
+                return "missing"
+
+            @staticmethod
+            def model_path():
+                return ""
+
+            @staticmethod
+            def command():
+                raise RuntimeError("missing")
+
+        class MissingSpeech:
+            @staticmethod
+            def status():
+                return "missing"
+
+            @staticmethod
+            def voice_path():
+                return ""
+
+            @staticmethod
+            def command():
+                raise RuntimeError("missing")
+
+        class NoEcho:
+            def start(self):
+                return False
+
+            def stop(self):
+                pass
+
+        self.t = 100.0
+        self.buf = io.StringIO()
+        self.loop = FakeLoop()
+        self.vis_log = []
+        rt = pill.Runtime(
+            loop=self.loop,
+            writer=protocol.Writer(self.buf),
+            clock=lambda: self.t,
+            voice_backend=MissingVoice,
+            speech_backend=MissingSpeech,
+            echo_cls=NoEcho,
+        )
+        rt.on_visibility = lambda v: self.vis_log.append(v)
+        return rt
+
+    def _events(self):
+        return [json.loads(line) for line in self.buf.getvalue().splitlines()]
+
+    def test_auto_hide_idle_wake_sleep_session_end_and_rehide(self):
+        rt = self._make_runtime()
+        rt.start(watch_stdin=False)
+        # Starts hidden when auto_hide=True (default)
+        self.assertEqual(self.vis_log, [False])
+        self.assertFalse(rt.visible)
+
+        # Simulate wake word arriving from mic while hidden
+        rt.dialog.awake = 30
+        fake_mic = Mock()
+        fake_mic.poll.return_value = None
+        fake_mic.stdin = io.StringIO()
+        rt.mic = fake_mic
+        rt._from_mic(rt.mic, ["partial", "Hey Nova"])
+        self.assertEqual(self.vis_log[-1], True)
+        self.assertTrue(rt.visible)
+
+        rt._from_mic(rt.mic, ["final", "Hey Nova check git status"])
+        self.assertTrue(rt.dialog.busy)
+
+        # Rust reports working status with exact command & dedicated pill session id
+        rt.handle_stdin({
+            "t": "status",
+            "state": "working",
+            "label": "Running: git status -sb",
+            "account": "work@example.com",
+            "session": "pill-42",
+        })
+        self.assertEqual(rt.dialog.step, "Running: git status -sb")
+        self.assertEqual(rt.dialog.current_session, "pill-42")
+
+        # Rust sends concise reply with token summary
+        rt.handle_stdin({
+            "t": "reply",
+            "text": "Clean working tree on fix/pill-ux.",
+            "account": "work@example.com",
+            "session": "pill-42",
+            "tokens": {
+                "input_tokens": 1200,
+                "output_tokens": 240,
+                "total_tokens": 1440,
+                "tool_calls": 1,
+                "estimated": True,
+                "label": "~1,440 tokens (1.2k in · 240 out · 1 tool)",
+            },
+        })
+        self.loop.run_timeouts()
+        self.assertEqual(rt.dialog.card[5], "~1,440 tokens (1.2k in · 240 out · 1 tool)")
+
+        # Open in Muse passes exact pill session id
+        rt.open_app("work@example.com")
+        open_events = [e for e in self._events() if e["t"] == "open_app"]
+        self.assertEqual(open_events[-1], {"t": "open_app", "account": "work@example.com", "session": "pill-42"})
+
+        # Advance past card expiry + awake_secs quiet timeout -> emits session_end and auto-hides!
+        self.t += 35.0
+        rt.tick()
+        self.assertFalse(rt.visible)
+        self.assertEqual(self.vis_log[-1], False)
+        session_ends = [e for e in self._events() if e["t"] == "session_end"]
+        self.assertEqual(len(session_ends), 1)
+        self.assertEqual(session_ends[0]["session"], "pill-42")
+        rt.close()
+
+    def test_dismiss_idle_hides_immediately_and_emits_session_end(self):
+        rt = self._make_runtime()
+        rt.start(watch_stdin=False)
+        self.assertFalse(rt.visible)
+
+        rt.handle_stdin({"t": "show", "panel": True})
+        self.assertTrue(rt.visible)
+        rt.handle_stdin({"t": "status", "state": "working", "label": "Running: ls", "session": "pill-7"})
+        rt.handle_stdin({"t": "reply", "text": "Done.", "session": "pill-7"})
+        self.loop.run_timeouts()
+
+        rt.dismiss_idle()
+        self.assertFalse(rt.visible)
+        session_ends = [e for e in self._events() if e["t"] == "session_end"]
+        self.assertEqual(len(session_ends), 1)
+        self.assertEqual(session_ends[0]["session"], "pill-7")
+        rt.close()
+
+    def test_auto_hide_false_stays_visible_when_idle(self):
+        rt = self._make_runtime()
+        rt.start(watch_stdin=False)
+        self.assertFalse(rt.visible)
+        rt.handle_stdin({"t": "config", "auto_hide": False, "voice_enabled": False})
+        self.assertTrue(rt.visible)
+        self.t += 60.0
+        rt.tick()
+        self.assertTrue(rt.visible)
+        rt.close()
+
+    def test_reply_text_clamped_to_compact_pill_size(self):
+        huge = "\n".join([
+            "# Heading with details",
+            "- First very long bullet point explaining many unnecessary details about what happened across the entire codebase",
+            "- Second very long bullet point with more paragraphs and markdown **bold** and [links](https://example.com/a/b)",
+            "```python\nprint('huge code block')\n```",
+            "Fourth line that should never appear in the pill",
+        ])
+        clamped = dialog.clamp_pill_text(huge)
+        self.assertLessEqual(len(clamped), dialog.PILL_TEXT_MAX_CHARS)
+        self.assertLessEqual(len(clamped.splitlines()), dialog.PILL_TEXT_MAX_LINES)
+        self.assertTrue(clamped.endswith("…"))
+        self.assertNotIn("```", clamped)
+        self.assertNotIn("https://", clamped)
+
+    def test_exact_command_preserved_on_approval_and_session_summary_toast(self):
+        rt = self._make_runtime()
+        rt.start(watch_stdin=False)
+        self.assertFalse(rt.visible)
+
+        # Approval arriving while hidden auto-shows and preserves exact command in detail
+        rt.handle_stdin({
+            "t": "approval",
+            "id": 99,
+            "account": "work@example.com",
+            "chat_session": "pill-88",
+            "title": "Run shell command",
+            "detail": "rm -rf ./dist && git clean -fdx",
+            "tool": "shell",
+            "destructive": True,
+            "always": False,
+            "session": False,
+        })
+        self.assertTrue(rt.visible)
+        self.assertIsNotNone(rt.dialog.current_approval)
+        self.assertEqual(rt.dialog.current_approval.detail, "rm -rf ./dist && git clean -fdx")
+        self.assertTrue(rt.dialog.current_approval.destructive)
+        rt.dialog.verdict(False)
+        self.loop.run_timeouts()
+
+        # Standalone session_summary displays briefly and auto-hides after timer
+        rt.handle_stdin({
+            "t": "session_summary",
+            "account": "work@example.com",
+            "session": "pill-88",
+            "input_tokens": 900,
+            "output_tokens": 300,
+            "total_tokens": 1200,
+            "image_tokens": 0,
+            "turns": 1,
+            "tool_calls": 2,
+            "estimated": True,
+            "label": "~1.2k tokens · 900 in · 300 out · 2 tools",
+        })
+        self.assertTrue(rt.visible)
+        self.assertIn("1.2k tokens", rt.dialog.card[1])
+        self.t += 6.0
+        rt.tick()
+        self.assertFalse(rt.visible)
+        rt.close()
 
 
 if __name__ == "__main__":

@@ -576,9 +576,13 @@ export function PillSettings() {
         ? "Visible at the top of your screen · Microphone muted."
         : "Visible at the top of your screen."
       : status.running
-        ? status.muted
-          ? "Running in the background, currently hidden · Microphone muted."
-          : "Running in the background, currently hidden."
+        ? config.auto_hide && config.voice_enabled
+          ? status.muted
+            ? 'Hidden — waiting silently in the background · Microphone muted.'
+            : 'Hidden — listening silently in the background for "Hey Nova".'
+          : status.muted
+            ? "Running in the background, currently hidden · Microphone muted."
+            : "Running in the background, currently hidden."
         : !status.supported
           ? "Waiting for Wayland and GTK4 Layer Shell."
           : config.enabled
@@ -707,10 +711,26 @@ export function PillSettings() {
 
               <article className="item">
                 <div className="item-text">
+                  <strong>Hide pill until wake word (&ldquo;Hey Nova&rdquo;)</strong>
+                  <span>
+                    Stays hidden while listening silently in the background for &ldquo;Hey Nova&rdquo;, appears when
+                    woken or needed, and hides again when a session goes to sleep.
+                  </span>
+                </div>
+                <Switch
+                  on={config.auto_hide}
+                  onChange={(auto_hide) => void save({ auto_hide })}
+                  label='Hide pill until wake word ("Hey Nova")'
+                />
+              </article>
+
+              <article className="item">
+                <div className="item-text">
                   <strong>Hands-free voice (&ldquo;Hey Nova&rdquo;)</strong>
                   <span>
-                    Say &ldquo;Hey Nova&rdquo; to speak to your Muse without touching the keyboard. Risky and desktop
-                    actions triggered by voice always ask on the pill first.
+                    Say &ldquo;Hey Nova&rdquo; to speak in a dedicated pill chat without touching the keyboard. Under
+                    full access, non-destructive actions run automatically while showing the exact command on the pill;
+                    destructive or breaking actions always ask first.
                   </span>
                   {!status.ears_ready && status.ears_reason && <em>{status.ears_reason}</em>}
                 </div>

@@ -713,19 +713,32 @@ fn take_call(app: &AppHandle, id: &str, shared: &Arc<Shared>, pairing: &Pairing,
             // still holds its place until the tool really stops.
             let permit = running.acquire_owned().await.map_err(|_| Refusal::Failed("the app is shutting down".into()))?;
             let (app, account) = (app.clone(), account.clone());
+            let params_for_tokens = params.to_string();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                if crate::shell::is_tool(request["tool"].as_str().unwrap_or_default()) {
+                crate::pill::on_tool_step(&app, &account, &crate::gateway::apptools::pill_step(&request));
+                let outcome = if crate::shell::is_tool(request["tool"].as_str().unwrap_or_default()) {
                     // The shell is never reached through apptools::run.
-                    return match crate::shell::run_app(&app, &account, &request, started) {
+                    match crate::shell::run_app(&app, &account, &request, started) {
                         Ok(text) => crate::gateway::apptools::Outcome { ok: true, text, image: None },
                         Err(text) => crate::gateway::apptools::Outcome { ok: false, text, image: None },
-                    };
+                    }
+                } else {
+                    // The open chat's approval mode, not always Ask: "Approve all
+                    // in chat" covers relay calls too.
+                    let mode = crate::gateway::service::approval_mode_now(&app, &account);
+                    crate::gateway::apptools::run(&app, &account, &request, mode, true)
+                };
+                if crate::pill::in_turn(&app, &account) {
+                    crate::pill::record_relay_tool(
+                        &app,
+                        &account,
+                        &params_for_tokens,
+                        &outcome.text,
+                        outcome.image.as_deref(),
+                    );
                 }
-                // The open chat's approval mode, not always Ask: "Approve all
-                // in chat" covers relay calls too.
-                let mode = crate::gateway::service::approval_mode_now(&app, &account);
-                crate::gateway::apptools::run(&app, &account, &request, mode, true)
+                outcome
             })
             .await
             .map_err(|_| Refusal::Failed("the tool stopped unexpectedly".into()))

@@ -2,16 +2,16 @@
 
 Pure standard library (no audio, no GTK, no desktop calls) so all of it is unit-testable.
 `io` provides:
-  emit(event_dict)  — send a JSON-protocol event to muse-client's Rust backend
-  speak(text)       — speak a reply via Kokoro TTS (or no-op if unavailable)
-  hush()            — immediately cut active TTS playback
-  open_app(account) — bring muse-client main window to the front
+  emit(event_dict)            — send a JSON-protocol event to muse-client's Rust backend
+  speak(text)                 — speak a reply via Kokoro TTS (or no-op if unavailable)
+  hush()                      — immediately cut active TTS playback
+  open_app(account, session)  — bring muse-client main window to the front on that session
 """
 import re
 import time
 from collections import deque
 
-from protocol import approval_event, open_app_event, say_event, stop_event
+from protocol import approval_event, format_token_summary, say_event, session_end_event, stop_event
 
 NAME = r"(?:nova|novah|nover|nova's|no va|ha?nova)"
 CALL = r"(?:hey|hay|he|hi|hello|okay|ok)[,!. ]+"
@@ -82,6 +82,9 @@ DESTRUCTIVE_HINT = re.compile(
     re.I,
 )
 
+PILL_TEXT_MAX_CHARS = 165
+PILL_TEXT_MAX_LINES = 3
+
 
 def clean(s):
     return " ".join((s or "").split()).strip(' .!?,:;“”"')
@@ -127,6 +130,37 @@ def spoken(s):
     return re.sub(r"\s+,", ",", " ".join(re.sub(r"[*_`#|<>~]", " ", s).split()))
 
 
+def clamp_pill_text(text, max_chars=PILL_TEXT_MAX_CHARS, max_lines=PILL_TEXT_MAX_LINES):
+    """Clamp pill display text to at most 2-3 compact lines so the pill never becomes a text wall."""
+    if not text:
+        return ""
+    s = str(text).strip()
+    s = re.sub(r"```[\s\S]*?```", " [code] ", s)
+    s = re.sub(r"`([^`]+)`", r"\1", s)
+    s = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", s)
+    raw_lines = []
+    for raw_line in s.splitlines():
+        line = re.sub(r"^\s*(?:[#>*+-]|\d+\.)\s+", "", raw_line)
+        line = re.sub(r"[*_~]", "", line)
+        line = " ".join(line.split())
+        if line:
+            raw_lines.append(line)
+    if not raw_lines:
+        return ""
+    truncated = len(raw_lines) > max_lines
+    joined = "\n".join(raw_lines[:max_lines])
+    if len(joined) > max_chars:
+        cut = joined[: max(1, max_chars - 1)]
+        if " " in cut and len(cut) > 24:
+            space_cut = cut.rsplit(" ", 1)[0]
+            if len(space_cut) >= max_chars // 2:
+                cut = space_cut
+        joined = cut.rstrip(" ,;:-") + "…"
+    elif truncated:
+        joined = joined.rstrip(" ,;:-") + "…"
+    return joined
+
+
 def echo(heard, said):
     """True if `heard` is likely our own TTS voice coming back through speakers."""
     h, s = clean(heard).casefold(), clean(said).casefold()
@@ -141,9 +175,7 @@ def echo(heard, said):
 def looks_destructive(title, detail, tool=None):
     """Conservative fallback when the backend omits an explicit `destructive` flag."""
     blob = f"{title or ''} {detail or ''}"
-    if DESTRUCTIVE_HINT.search(blob):
-        return True
-    return False
+    return bool(DESTRUCTIVE_HINT.search(blob))
 
 
 class Approval:
@@ -152,6 +184,7 @@ class Approval:
     def __init__(self, data):
         self.id = int(data["id"])
         self.account = data.get("account") or None
+        self.chat_session = data.get("chat_session") or None
         self.title = str(data.get("title") or "Approve action")
         self.detail = str(data.get("detail") or "")
         self.tool = data.get("tool") or None
@@ -184,7 +217,7 @@ class Dialog:
         self.held_at = 0.0
         self.nudged = False
         self.quiet_from = 0.0
-        self.card = None        # (title, text, error_bool, account)
+        self.card = None        # (title, text, error_bool, account, session, token_label)
         self.card_until = 0.0
         self.lines = deque(maxlen=40)   # (who, text): "you", "muse", "error"
         self.reply = ""
@@ -192,6 +225,12 @@ class Dialog:
         self.approvals = []     # list[Approval], FIFO
         self.accounts = []      # list[dict]: {id, label, busy}
         self.active_account = None
+        self.current_session = None
+        self.last_session = None
+        self.session_active = False
+        self.token_summary = None
+        self.token_label = ""
+        self._shown_summary_key = None
 
     @property
     def current_approval(self):
@@ -220,18 +259,50 @@ class Dialog:
     def stay(self):
         self.open = self.now() + (self.awake or 9)
 
+    def end_session(self):
+        """Notify Rust that the current pill session has ended so the next wake starts a fresh chat."""
+        if self.session_active or self.current_session:
+            session_id = self.current_session
+            if session_id:
+                self.last_session = session_id
+            self.session_active = False
+            self.current_session = None
+            self.io.emit(session_end_event(account=self.active_account, session=session_id))
+
     def sleep(self):
         self.open = 0.0
         self.held = ""
         self.partial = ""
+        self.glow = 0.0
+        self.end_session()
+
+    def is_engaged(self):
+        """True whenever the pill has live UI/voice activity and should be visible under auto_hide."""
+        return bool(
+            self.approvals
+            or self.busy
+            or self.talking
+            or self.partial
+            or self.held
+            or self.attentive()
+            or self.card is not None
+        )
 
     def tick(self):
-        if self.card and self.card_until and self.now() > self.card_until:
-            self.card = None
+        card_expired = False
+        if self.card and self.card_until:
+            if self.talking or self.busy:
+                # Keep the reply/summary card readable while TTS is still speaking.
+                self.card_until = max(self.card_until, self.now() + 5.0)
+            elif self.now() > self.card_until:
+                self.card = None
+                card_expired = True
         if self.open and (self.busy or self.talking or self.approvals):
             self.stay()
         elif self.open and not self.attentive():
             self.sleep()
+        elif card_expired and not self.busy and not self.talking and not self.approvals and not self.attentive():
+            self.end_session()
         if self.held and not self.talking and self.now() - self.held_at > 4.0:
             if unfinished(self.held) < 2:
                 text, self.held = self.held, ""
@@ -240,8 +311,9 @@ class Dialog:
                 self.nudged = True
                 self.say("Go on, I'm listening.", remember=False)
 
-    def display(self, title, text, seconds=14, error=False, account=None):
-        self.card = (title, text, error, account)
+    def display(self, title, text, seconds=10, error=False, account=None, session=None, token_label=""):
+        compact = clamp_pill_text(text)
+        self.card = (title, compact, error, account, session, token_label or "")
         self.card_until = self.now() + seconds if seconds else 0.0
 
     # Talking
@@ -295,7 +367,7 @@ class Dialog:
         if partial:
             active = wake or self.attentive() or self.busy or bool(self.approvals)
             self.partial = text if active and line else ""
-            if self.partial:
+            if wake or self.partial:
                 self.held_at = self.now()
                 self.stay()
             return
@@ -343,7 +415,7 @@ class Dialog:
             self.card = None
             return
         if key in OPEN_APP:
-            self.io.open_app(self.active_account)
+            self._open_current_app()
             return
         if self.approvals:
             self.decide(text, key, via=via)
@@ -365,12 +437,20 @@ class Dialog:
             return
         self.request(text, via=via)
 
+    def _open_current_app(self):
+        session = self.current_session or self.last_session
+        try:
+            self.io.open_app(self.active_account, session)
+        except TypeError:
+            self.io.open_app(self.active_account)
+
     def request(self, text, via="voice"):
         self.card = None
         self.busy = True
+        self.session_active = True
         self.problem = False
         self.step = "Thinking"
-        self.lines.append(("you", text))
+        self.lines.append(("you", clamp_pill_text(text, max_chars=180, max_lines=3)))
         self.io.emit(say_event(text, account=self.active_account, via=via))
 
     def steer(self, text, key, was_called, via="voice"):
@@ -379,7 +459,8 @@ class Dialog:
         if via == "voice" and key in FILLER | THANKS:
             return
         if via == "text" or was_called or (self.awake and len(key.split()) > 1):
-            self.lines.append(("you", text))
+            self.session_active = True
+            self.lines.append(("you", clamp_pill_text(text, max_chars=180, max_lines=3)))
             self.io.emit(say_event(text, account=self.active_account, via=via))
 
     def decide(self, text, key, via="voice"):
@@ -391,7 +472,7 @@ class Dialog:
         elif len(key.split()) > 1 and CORRECTION.match(key):
             # Explicit spoken correction ("no, make it five o'clock"): deny pending action and steer.
             self.verdict(False, always=False, quiet=True)
-            self.lines.append(("you", text))
+            self.lines.append(("you", clamp_pill_text(text, max_chars=180, max_lines=3)))
             self.io.emit(say_event(text, account=self.active_account, via=via))
         # Any other loose sentence (e.g. "okay", "yes but later", "I said yes to him yesterday")
         # MUST NOT approve.
@@ -427,6 +508,13 @@ class Dialog:
 
     # Inbound events from muse-client Rust backend
 
+    def _track_session(self, session_val):
+        if isinstance(session_val, str) and session_val.strip():
+            sid = session_val.strip()
+            self.current_session = sid
+            self.last_session = sid
+            self.session_active = True
+
     def _announce_approval(self, item):
         aloud = f"Warning, destructive action. {item.title}. Should I allow it?" if item.destructive else f"{item.title}. Should I allow it?"
         self.say(aloud, remember=False)
@@ -453,10 +541,13 @@ class Dialog:
             elif not self.accounts:
                 self.active_account = None
         elif kind == "status":
+            if msg.get("session"):
+                self._track_session(msg.get("session"))
             state = msg.get("state") or "idle"
             label = str(msg.get("label") or "")
             if state == "working":
                 self.busy = True
+                self.session_active = True
                 self.problem = False
                 self.step = label or "Thinking"
             elif state == "error":
@@ -465,41 +556,109 @@ class Dialog:
                 self.problem = True
                 self.glow = self.now() + 2.0
                 if label:
-                    self.lines.append(("error", label))
-                    self.display("Something went wrong", label, seconds=14, error=True, account=msg.get("account"))
+                    compact_err = clamp_pill_text(label)
+                    self.lines.append(("error", compact_err))
+                    self.display(
+                        "Something went wrong",
+                        compact_err,
+                        seconds=10,
+                        error=True,
+                        account=msg.get("account"),
+                        session=self.current_session or self.last_session,
+                    )
             else:
                 self.busy = False
                 self.step = ""
         elif kind == "reply":
+            if msg.get("session"):
+                self._track_session(msg.get("session"))
             self.busy = False
             self.step = ""
             stopped = bool(msg.get("stopped", False))
             is_error = bool(msg.get("error", False))
             text = str(msg.get("text") or "").strip()
             account = msg.get("account") or self.active_account
+            session = msg.get("session") or self.current_session or self.last_session
+            tokens = msg.get("tokens")
+            tok_label = ""
+            if isinstance(tokens, dict):
+                tok_label = format_token_summary(tokens)
+                if tok_label:
+                    self.token_summary = tokens
+                    self.token_label = tok_label
+                    self._shown_summary_key = (session, int(tokens.get("total_tokens") or 0))
             self.problem = is_error
             if stopped:
                 self.glow = 0.0
                 return
             self.glow = self.now() + 1.8
             if text:
-                self.lines.append(("error" if is_error else "muse", text))
+                compact = clamp_pill_text(text)
+                self.lines.append(("error" if is_error else "muse", compact))
                 title = "That did not work" if is_error else self._account_label(account)
-                self.display(title, text, seconds=16 if len(text) <= 280 else 22, error=is_error, account=account)
+                self.display(
+                    title,
+                    compact,
+                    seconds=10 if len(compact) <= 120 else 13,
+                    error=is_error,
+                    account=account,
+                    session=session,
+                    token_label=tok_label,
+                )
+            elif tok_label:
+                self.display(
+                    self._account_label(account),
+                    "Done.",
+                    seconds=6,
+                    error=is_error,
+                    account=account,
+                    session=session,
+                    token_label=tok_label,
+                )
             if "speak" in msg and msg["speak"] is not None:
                 to_speak = str(msg["speak"]).strip()
             else:
                 to_speak = spoken(text)
             if to_speak:
-                if len(to_speak) > 420:
+                if len(to_speak) > 320:
                     first = re.split(r"(?<=[.!?])\s+", to_speak)[0]
-                    self.say(first + " The rest is on your screen.")
+                    self.say(first)
                 else:
                     self.say(to_speak)
+        elif kind == "session_summary":
+            session = msg.get("session") or self.current_session or self.last_session
+            if session:
+                self.last_session = str(session)
+            tok_label = format_token_summary(msg)
+            if not tok_label:
+                return
+            self.token_summary = dict(msg)
+            self.token_label = tok_label
+            total = int(msg.get("total_tokens") or 0)
+            summary_key = (session, total)
+            if self.card is not None:
+                # Attach updated token summary to the currently visible card without re-popping.
+                title, text, err, acc, card_sess, _ = self.card
+                self.card = (title, text, err, acc, card_sess or session, tok_label)
+                self._shown_summary_key = summary_key
+            elif summary_key != self._shown_summary_key and total > 0:
+                self._shown_summary_key = summary_key
+                account = msg.get("account") or self.active_account
+                self.display(
+                    "Session complete",
+                    tok_label,
+                    seconds=4.5,
+                    error=False,
+                    account=account,
+                    session=session,
+                    token_label="",
+                )
         elif kind == "approval":
             if "id" not in msg:
                 return
             item = Approval(msg)
+            if item.chat_session:
+                self._track_session(item.chat_session)
             # Deduplicate by exact id.
             for idx, existing in enumerate(self.approvals):
                 if existing.id == item.id:

@@ -327,7 +327,7 @@ fn run_bounded_ms(program: &str, args: &[String], timeout_ms: u64) -> Result<Str
 }
 
 fn confirm(app: &AppHandle, account: &str, tool: &str, title: &str, detail: &str, mode: ApprovalMode) -> Result<(), String> {
-    let preset = mode == ApprovalMode::All || crate::agents::always_allowed(app, account, tool);
+    let preset = mode.auto_approves(false) || crate::agents::always_allowed(app, account, tool);
     match crate::approvals::ask(app, Some(account), title, detail, Some(tool), preset) {
         Ok(true) => Ok(()),
         Ok(false) => Err("the user said no, or did not answer within two minutes".into()),

@@ -83,6 +83,10 @@ pub(crate) trait Host {
     fn cwd(&self, raw: Option<&str>) -> Result<PathBuf, String>;
     /// The chat is set to Approve all.
     fn approves_all(&self) -> bool;
+    /// Auto-approve non-destructive commands (Approve all or pill full access).
+    fn approves_safe(&self) -> bool {
+        self.approves_all()
+    }
     /// Blocks until the user answers (no answer counts as no).
     fn ask(&self, title: &str, detail: &str, session: bool) -> Answer;
 }
@@ -127,7 +131,11 @@ impl Host for AppHost<'_> {
     }
 
     fn approves_all(&self) -> bool {
-        crate::gateway::service::approval_mode_now(self.app, self.account) == crate::approvals::ApprovalMode::All
+        crate::gateway::service::approval_mode_now(self.app, self.account).auto_approves_destructive()
+    }
+
+    fn approves_safe(&self) -> bool {
+        crate::gateway::service::approval_mode_now(self.app, self.account).auto_approves(false)
     }
 
     fn ask(&self, title: &str, detail: &str, session: bool) -> Answer {
@@ -645,8 +653,11 @@ fn start(host: &dyn Host, request: &Value, started: Instant) -> Result<String, S
     let key = format!("{}\0{shell_name}\0{}\0{env_text}\0{command}", host.label(), cwd.display());
     let remembered = danger.is_none() && SESSION.lock().is_ok_and(|s| s.contains(&key));
     let all = host.approves_all();
+    let safe_auto = danger.is_none() && host.approves_safe();
     if all {
         crate::debug::action(&format!("shell {}: approved by the chat's Approve all: {}", host.label(), redact(command)));
+    } else if safe_auto {
+        crate::debug::action(&format!("shell {}: auto-approved non-destructive command: {}", host.label(), redact(command)));
     } else if remembered {
         crate::debug::action(&format!("shell {}: approved for this session: {}", host.label(), redact(command)));
     } else {
@@ -859,6 +870,36 @@ mod tests {
         for fine in ["ls -la", "git status", "git log -5", "echo hi >> log", "make 2>&1", "make > /dev/null", "cargo build 2>/dev/null", "grep -r x . | sort | head", "printf 'b\\na' | sort"] {
             assert_eq!(destructive(fine), None, "{fine}");
         }
+    }
+
+    #[test]
+    fn non_destructive_mode_auto_runs_safe_shell_and_prompts_destructive() {
+        struct SafeHost(Test);
+        impl Host for SafeHost {
+            fn allowed(&self) -> Result<(), String> { self.0.allowed() }
+            fn dir(&self) -> PathBuf { self.0.dir() }
+            fn label(&self) -> String { self.0.label() }
+            fn cwd(&self, raw: Option<&str>) -> Result<PathBuf, String> { self.0.cwd(raw) }
+            fn approves_all(&self) -> bool { false }
+            fn approves_safe(&self) -> bool { true }
+            fn ask(&self, title: &str, detail: &str, session: bool) -> Answer { self.0.ask(title, detail, session) }
+        }
+        let host = SafeHost(Test::new("safe-pill"));
+        // Safe commands auto-run without asking.
+        let out = run(&host, &serde_json::json!({"tool": "shell_run", "command": "echo safe_ok"}), Instant::now()).unwrap();
+        assert!(out.contains("safe_ok"));
+        assert!(host.0.asked.borrow().is_empty(), "safe command must not prompt under pill full access");
+        // Destructive commands STILL prompt with exact command.
+        let err = run(&host, &serde_json::json!({"tool": "shell_run", "command": "rm -rf ./dist"}), Instant::now()).unwrap_err();
+        assert!(err.contains("said no"));
+        let asked = host.0.asked.borrow();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("destructive") && asked[0].contains("$ rm -rf ./dist"));
+        drop(asked);
+        // sudo is still refused outright without prompting.
+        let err = run(&host, &serde_json::json!({"tool": "shell_run", "command": "sudo ls"}), Instant::now()).unwrap_err();
+        assert!(err.contains("never run"));
+        assert_eq!(host.0.asked.borrow().len(), 1);
     }
 
     #[test]

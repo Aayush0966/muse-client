@@ -83,6 +83,9 @@ window.nova, window.nova > * {{ background: none; box-shadow: none; border: none
   border-radius: 12px; padding: 8px 12px; color: {EMBER}; font-size: 12.5px; font-weight: 600; }}
 .detail-box {{ background: alpha(black, .34); border: 1px solid alpha({IVORY}, .08); border-radius: 12px; padding: 10px 13px; }}
 .mono {{ font-family: "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", monospace; font-size: 12.5px; line-height: 1.28; color: {IVORY}; }}
+.token-pill {{ font-family: "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", monospace; font-size: 11.5px;
+  color: {MUTED}; background: alpha({IVORY}, .055); border: 1px solid alpha({IVORY}, .08);
+  border-radius: 99px; padding: 3px 10px; }}
 .chips {{ padding: 2px 0; }}
 """
 

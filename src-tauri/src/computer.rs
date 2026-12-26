@@ -472,9 +472,16 @@ fn confirm(app: &AppHandle, account: &str, title: &str, detail: &str, preset: bo
     }
 }
 
-/// "Approve all in chat" skips the question for everything except `Class::Never` (sudo etc.).
+/// "Approve all in chat" skips the question for everything except `Class::Never`
+/// (sudo etc.). Under `ApprovalMode::NonDestructive` (pill full access), all
+/// non-destructive commands/writes run automatically while `Class::Destructive`
+/// still prompts with the exact command and `Class::Never` stays refused.
 fn preset_approves(mode: ApprovalMode, class: Class) -> bool {
-    mode == ApprovalMode::All && class != Class::Never
+    match mode {
+        ApprovalMode::All => class != Class::Never,
+        ApprovalMode::NonDestructive => matches!(class, Class::Auto | Class::Ask),
+        ApprovalMode::Routine | ApprovalMode::Ask => false,
+    }
 }
 
 pub(crate) fn short(text: &str, most: usize) -> String {
@@ -710,7 +717,12 @@ mod tests {
             assert!(!preset_approves(ApprovalMode::Routine, class));
             assert!(!preset_approves(ApprovalMode::Ask, class));
         }
-        for mode in [ApprovalMode::All, ApprovalMode::Routine, ApprovalMode::Ask] {
+        // Pill full-access mode auto-approves safe/ask actions, prompts on destructive,
+        // and still refuses Class::Never (sudo).
+        assert!(preset_approves(ApprovalMode::NonDestructive, Class::Auto));
+        assert!(preset_approves(ApprovalMode::NonDestructive, Class::Ask));
+        assert!(!preset_approves(ApprovalMode::NonDestructive, Class::Destructive));
+        for mode in [ApprovalMode::All, ApprovalMode::NonDestructive, ApprovalMode::Routine, ApprovalMode::Ask] {
             assert!(!preset_approves(mode, Class::Never));
         }
     }
