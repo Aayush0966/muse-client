@@ -182,6 +182,8 @@ pub trait Host: Sync {
 enum Halt {
     Stopped,
     Failed(String),
+    /// The user said no. That ends the run whatever the step says about errors.
+    No,
     /// The user chose to go on without this step.
     Passed,
 }
@@ -303,6 +305,7 @@ impl<'a, H: Host> Runner<'a, H> {
                 Err(halt) => {
                     let (status, why) = match halt {
                         Halt::Failed(why) => (Status::Failed, sentence(&why)),
+                        Halt::No => (Status::Stopped, "You said no".into()),
                         _ => (Status::Stopped, "Stopped by you".into()),
                     };
                     let why = self.hide(&why);
@@ -735,7 +738,7 @@ impl<'a, H: Host> Runner<'a, H> {
     /// Yes, or the run ends.
     fn yes(&mut self, kind: &str, title: &str, detail: &str) -> Result<(), Halt> {
         let (title, detail) = (self.hide(title), self.hide(detail));
-        if self.asked(Waiting { kind: kind.into(), title, detail, ..Waiting::default() })? { Ok(()) } else { Err(Halt::Failed("You said no".into())) }
+        if self.asked(Waiting { kind: kind.into(), title, detail, ..Waiting::default() })? { Ok(()) } else { Err(Halt::No) }
     }
 
     /// The gate lists every command that follows it directly, so one yes
@@ -856,7 +859,7 @@ fn gist(output: &str) -> String {
     match serde_json::from_str::<Value>(text) {
         Ok(Value::Object(all)) => {
             // Its name says most; otherwise the first few values it has.
-            if let Some(name) = ["title", "name", "message"].iter().map(|k| all.get(*k).map(one).unwrap_or_default()).find(|t| !t.is_empty()) {
+            if let Some(name) = ["said", "title", "name", "message"].iter().map(|k| all.get(*k).map(one).unwrap_or_default()).find(|t| !t.is_empty()) {
                 return short(&name, 100);
             }
             let said: Vec<String> = all

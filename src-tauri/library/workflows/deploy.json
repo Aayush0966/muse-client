@@ -51,7 +51,7 @@
         "api",
         "repos/{{repo}}/commits/{{commit.sha}}/check-runs?per_page=100",
         "--jq",
-        "[.check_runs[] | select(.conclusion == \"failure\" or .conclusion == \"timed_out\") | .name] | unique | if length > 0 then \"Checks that failed on it: \" + join(\", \") else \"No check failed on it\" end"
+        "([.check_runs[] | select((.conclusion == \"failure\" or .conclusion == \"timed_out\" or .conclusion == \"cancelled\" or .conclusion == \"action_required\")) | .name] | unique) as $bad | ([.check_runs[] | select(.status != \"completed\") | .name] | unique) as $left | (if .total_count == 0 then \"No checks ran on it\" elif ($bad | length) > 0 then \"Checks that failed on it: \" + ($bad | join(\", \")) elif ($left | length) > 0 then \"Checks still running on it: \" + ($left | join(\", \")) elif .total_count > 100 then \"None of the first 100 of its \\(.total_count) checks failed\" elif .total_count == 1 then \"Its one check did not fail\" else \"None of its \\(.total_count) checks failed\" end) as $said | $said"
       ],
       "save": "checks"
     },

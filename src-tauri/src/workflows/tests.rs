@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::engine::{Control, Host, Run, Runner, Status, Vetted};
-use super::model::{Target, Vars, Workflow, problems, take_inputs};
+use super::model::{OnError, Target, Vars, Workflow, problems, take_inputs};
 
 #[derive(Default)]
 struct Fake {
@@ -142,7 +142,7 @@ fn path(run: &Run) -> Vec<&str> {
 }
 
 const PR: &str = r#"{"title":"Fix it","state":"open","draft":false,"merged":false,"author":"sam","base":"main","head":"fix","sha":"abc","additions":3,"deletions":1,"changed_files":1,"body":"","url":"u"}"#;
-const GREEN: &str = r#"{"total":1,"failed":"","waiting":""}"#;
+const GREEN: &str = r#"{"said":"Its one check did not fail","failed":"","waiting":""}"#;
 
 #[test]
 fn a_good_pull_request_is_ready_and_nothing_is_asked() {
@@ -162,7 +162,7 @@ fn a_good_pull_request_is_ready_and_nothing_is_asked() {
 #[test]
 fn failing_checks_end_it_without_muse_and_without_muse_the_user_decides() {
     let failing = Fake::default()
-        .prints("mergeable_state", &[r#"{"state":"clean"}"#]).prints("check-runs", &[r#"{"total":1,"failed":"build","waiting":""}"#]).prints("/files", &["x"]).prints("pulls/3", &[PR]);
+        .prints("mergeable_state", &[r#"{"state":"clean"}"#]).prints("check-runs", &[r#"{"said":"Checks that failed on it: build","failed":"build","waiting":""}"#]).prints("/files", &["x"]).prints("pulls/3", &[PR]);
     let run = play(&failing, bundled("check-pr"), &[("repo", "a/b"), ("pr", "3")]);
     assert_eq!(run.message, "Not ready: checks failed on Fix it: build");
 
@@ -197,7 +197,21 @@ fn a_no_changes_nothing() {
     let fake = merging();
     fake.yes.lock().unwrap().push_back(false);
     let run = play(&fake, bundled("merge-release"), &[("repo", "a/b"), ("pr", "3")]);
-    assert_eq!((run.status, run.message.as_str()), (Status::Failed, "You said no"));
+    assert_eq!((run.status, run.message.as_str()), (Status::Stopped, "You said no"));
+    assert!(fake.asked.lock().unwrap()[0].1.contains("Its one check did not fail"));
+    assert!(!fake.did().iter().any(|d| d.contains("-X PUT")));
+}
+
+#[test]
+fn a_no_is_never_skipped_over() {
+    let fake = merging();
+    fake.yes.lock().unwrap().push_back(false);
+    let mut flow = bundled("merge-release");
+    for step in &mut flow.steps {
+        step.on_error = OnError::Skip;
+    }
+    let run = play(&fake, flow, &[("repo", "a/b"), ("pr", "3")]);
+    assert_eq!((run.status, run.message.as_str()), (Status::Stopped, "You said no"));
     assert!(!fake.did().iter().any(|d| d.contains("-X PUT")));
 }
 
