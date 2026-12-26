@@ -85,7 +85,7 @@
         "api",
         "repos/{{repo}}/commits/{{info.sha}}/check-runs?per_page=100",
         "--jq",
-        "{total: .total_count, failed: ([.check_runs[] | select(.conclusion == \"failure\" or .conclusion == \"timed_out\" or .conclusion == \"cancelled\" or .conclusion == \"action_required\") | .name] | unique | join(\", \")), waiting: ([.check_runs[] | select(.status != \"completed\") | .name] | unique | join(\", \"))}"
+        "([.check_runs[] | select((.conclusion == \"failure\" or .conclusion == \"timed_out\" or .conclusion == \"cancelled\" or .conclusion == \"action_required\")) | .name] | unique) as $bad | ([.check_runs[] | select(.status != \"completed\") | .name] | unique) as $left | (if .total_count == 0 then \"No checks ran on it\" elif ($bad | length) > 0 then \"Checks that failed on it: \" + ($bad | join(\", \")) elif ($left | length) > 0 then \"Checks still running on it: \" + ($left | join(\", \")) elif .total_count > 100 then \"None of the first 100 of its \\(.total_count) checks failed\" elif .total_count == 1 then \"Its one check did not fail\" else \"None of its \\(.total_count) checks failed\" end) as $said | {said: $said, failed: ($bad | join(\", \")), waiting: ($left | join(\", \"))}"
       ],
       "save": "checks",
       "until": {
@@ -113,7 +113,7 @@
       "kind": "approve",
       "title": "Merge it?",
       "message": "Merge “{{info.title}}”?",
-      "detail": "{{repo}}, pull request {{pr}} by {{info.author}}\n{{info.head}} into {{info.base}}, {{info.changed_files}} files, +{{info.additions}} -{{info.deletions}}"
+      "detail": "{{repo}}, pull request {{pr}} by {{info.author}}\n{{info.head}} into {{info.base}}, {{info.changed_files}} files, +{{info.additions}} -{{info.deletions}}\n{{checks.said}}"
     },
     {
       "id": "merge",
