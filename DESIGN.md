@@ -23,9 +23,11 @@ yellow, orange or brown anywhere, including in artwork.
 | Now is the first screen | It answers the first question: what needs me, what is running, what is done. |
 | A request for permission shows in its chat, and on Now with all the others | You can answer where you are, or answer everything in one place. |
 | Every permission card has the same order: allow once, don't allow, then anything wider, quieter | The safe habit works everywhere. Only the one-time answers have keys, and a key does nothing until the card has been up for a moment, so typing never approves. |
+| A workflow is a winding path, and the Muse's gem travels it | You see where it is, where it has been and what is left without reading a log. The path is drawn from the steps themselves, and folds so that all of it is on screen. |
+| A workflow's question opens at the step that asks it | The step before and the step after say what the yes is for. |
 | Text size zooms the whole interface; Compact only takes away space | Text that grows inside fixed boxes breaks layouts. Websites keep their own size. |
 | Blur behind glass on the Now screen only | It is costly to draw while a chat scrolls. |
-| Motion: 160 ms answers to an action, plus a line that sweeps briefly when a Muse starts working and stays lit until it stops | Motion answers an action or reports a real state. |
+| Motion: 160 ms answers to an action, a line that sweeps briefly when a Muse starts working and stays lit until it stops, and the gem moving on when a workflow does. With reduced motion it steps instead | Motion answers an action or reports a real state. |
 
 ## Tokens
 

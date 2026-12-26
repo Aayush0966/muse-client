@@ -189,7 +189,7 @@ impl Host for AppHost {
 
     fn muse(&self, account: &str, prompt: &str, control: &Control, draft: &mut (dyn FnMut(&str) + Send)) -> Result<String, String> {
         if !crate::gateway::service::signed_in(account) {
-            return Err("this Muse is not signed in".into());
+            return Err("This Muse is not signed in. Sign in, then try again from there.".into());
         }
         let known = self.session.lock().ok().and_then(|s| s.clone());
         tauri::async_runtime::block_on(unless_stopped(control, async {
@@ -400,8 +400,12 @@ fn ready(app: &AppHandle, flow: &Workflow, account: &str) -> Vec<String> {
     if needs_folder && crate::agents::settings(app).allowed_folders.is_empty() {
         out.push("Its commands need a folder. Add one in Settings under Computer access.".into());
     }
-    if flow.steps.iter().any(|s| matches!(s.act, Act::Decide { .. } | Act::Write { .. })) && !crate::gateway::service::signed_in(account) {
-        out.push("This Muse is not signed in, so you will be asked what it would decide.".into());
+    if !crate::gateway::service::signed_in(account) {
+        if flow.steps.iter().any(|s| matches!(s.act, Act::Write { .. }) && s.on_error == model::OnError::Stop) {
+            out.push("Sign in to this Muse first: it has something to write here, and the run stops without it.".into());
+        } else if flow.steps.iter().any(|s| matches!(s.act, Act::Decide { .. })) {
+            out.push("This Muse is not signed in, so you will be asked what it would decide.".into());
+        }
     }
     out
 }

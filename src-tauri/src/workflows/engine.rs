@@ -231,6 +231,7 @@ pub fn title(step: &Step) -> String {
         Act::Key { key } => format!("Press {key}"),
         Act::Wait { text, url, gone, .. } => format!("Wait until {} {}", short(if text.is_empty() { url } else { text }, 32), if *gone { "is gone" } else { "shows" }),
         Act::Read { target } if target.is_empty() => "Read the page".into(),
+        Act::Read { target } if target.text.is_empty() => "Read part of the page".into(),
         Act::Read { target } => format!("Read {}", on(target)),
         Act::Command { argv, .. } => format!("Run {}", short(&argv.join(" "), 40)),
         Act::Check { .. } => "Check".into(),
@@ -278,7 +279,9 @@ impl<'a, H: Host> Runner<'a, H> {
         let mut at = Some(from);
         let ended = loop {
             let Some(step) = at.and_then(|i| self.run.flow.steps.get(i)).cloned() else {
-                break (Status::Done, "Every step is done".to_string());
+                // Without a last word of its own, it ends with what it read.
+                let found = self.run.trail.iter().rev().find(|v| matches!(v.kind.as_str(), "read" | "write" | "command") && v.status == Status::Done && !v.output.trim().is_empty());
+                break (Status::Done, found.map_or("Every step is done".to_string(), |v| short(v.output.trim(), 600)));
             };
             let here = at.unwrap_or_default();
             if self.control.stopped() {
@@ -299,7 +302,7 @@ impl<'a, H: Host> Runner<'a, H> {
                 Err(Halt::Failed(why)) if step.on_error == OnError::Skip => (Status::Skipped, note(why)),
                 Err(halt) => {
                     let (status, why) = match halt {
-                        Halt::Failed(why) => (Status::Failed, why),
+                        Halt::Failed(why) => (Status::Failed, sentence(&why)),
                         _ => (Status::Stopped, "Stopped by you".into()),
                     };
                     let why = self.hide(&why);
@@ -402,10 +405,10 @@ impl<'a, H: Host> Runner<'a, H> {
                 for (i, branch) in branches.iter().enumerate() {
                     if branch.test.holds(&self.vars)? {
                         let label = if branch.label.is_empty() { format!("Way {}", i + 1) } else { branch.label.clone() };
-                        return Ok(Did { note: format!("{label}: {}", branch.test.say(&self.vars)), output: label, next: Some(branch.next.clone()), ..Did::default() });
+                        return Ok(Did { note: label.clone(), output: format!("{label}: {}", branch.test.say(&self.vars)), next: Some(branch.next.clone()), ..Did::default() });
                     }
                 }
-                Ok(Did { note: "None of the conditions held".into(), output: "otherwise".into(), ..Did::default() })
+                Ok(Did { note: "Nothing in the way".into(), output: branches.iter().map(|b| format!("Not so: {}", b.test.say(&self.vars))).collect::<Vec<_>>().join("\n"), ..Did::default() })
             }
             Act::Decide { question, about, options } => {
                 let question = fill(question, &self.vars)?;
@@ -419,7 +422,7 @@ impl<'a, H: Host> Runner<'a, H> {
                     Err(halt) => {
                         let why = if let Halt::Failed(why) = halt { why } else { String::new() };
                         let labels: Vec<String> = options.iter().map(|o| o.label.clone()).collect();
-                        let pick = self.choose("choose", &question, &format!("Muse left this to you: {why}.\n\n{}", short(&about, 1_500)), labels)?;
+                        let pick = self.choose("choose", &question, &format!("Muse left this to you: {}.\n\n{}", why.trim_end_matches('.'), short(&about, 1_500)), labels)?;
                         (pick, format!("You chose “{}”", options[pick].label))
                     }
                 };
@@ -679,9 +682,9 @@ impl<'a, H: Host> Runner<'a, H> {
                 Err(e) => e,
             };
             if Instant::now() >= end {
-                return Err(Halt::Failed(format!("it did not get there in time; last seen: {}", short(last.trim(), 200))));
+                return Err(Halt::Failed(format!("It did not get there in time. Last seen: {}", short(last.trim(), 200))));
             }
-            let words = self.hide(&format!("Checked {round} {}, last: {}", if round == 1 { "time" } else { "times" }, short(last.trim(), 80)));
+            let words = self.hide(&format!("{}, looked {round} {}", gist(&last), if round == 1 { "time" } else { "times" }));
             self.visit().note = words;
             self.publish();
             let next = Instant::now() + Duration::from_secs(u64::from(until.every.max(1)));
@@ -836,10 +839,55 @@ impl<'a, H: Host> Runner<'a, H> {
     }
 }
 
+/// What went wrong, as it is shown: from a capital letter on.
+fn sentence(text: &str) -> String {
+    let mut all = text.chars();
+    all.next().map_or(String::new(), |c| c.to_uppercase().chain(all).collect())
+}
+
+/// A command's output in a few words; the whole of it is kept beside this.
+fn gist(output: &str) -> String {
+    let text = output.trim();
+    let one = |v: &Value| match v {
+        Value::String(s) => s.lines().next().unwrap_or("").trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    };
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(all)) => {
+            // Its name says most; otherwise the first few values it has.
+            if let Some(name) = ["title", "name", "message"].iter().map(|k| all.get(*k).map(one).unwrap_or_default()).find(|t| !t.is_empty()) {
+                return short(&name, 100);
+            }
+            let said: Vec<String> = all
+                .iter()
+                // A number to find it by says nothing to a person.
+                .filter(|(k, _)| k.as_str() != "id")
+                .filter_map(|(k, v)| match v {
+                    Value::Bool(yes) => Some(format!("{}{}", if *yes { "" } else { "not " }, k.replace('_', " "))),
+                    Value::Number(n) => Some(format!("{n} {}", k.replace('_', " "))),
+                    Value::String(s) if s.starts_with("http") => None,
+                    // A commit is known by its first letters.
+                    Value::String(s) if s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) => Some(s[..7].to_string()),
+                    v => Some(one(v)).filter(|t| !t.is_empty()),
+                })
+                .take(3)
+                .collect();
+            if said.is_empty() { "Done".into() } else { short(&said.join(", "), 100) }
+        }
+        Ok(Value::Array(all)) => match all.len() {
+            0 => "None".into(),
+            1 => "1 found".into(),
+            n => format!("{n} found"),
+        },
+        _ if text.is_empty() => "Done".into(),
+        _ => short(text.lines().next().unwrap_or(""), 100),
+    }
+}
+
 fn ran(output: String, rounds: u32) -> Did {
-    let first = output.trim().lines().next().unwrap_or("").to_string();
-    let said = if first.is_empty() { "It ran, with nothing to say".to_string() } else { short(&first, 100) };
-    Did { note: if rounds > 1 { format!("{said} (after {rounds} checks)") } else { said }, output: output.trim_end().to_string(), ..Did::default() }
+    let said = gist(&output);
+    Did { note: if rounds > 1 { format!("{said} (looked {rounds} times)") } else { said }, output: output.trim_end().to_string(), ..Did::default() }
 }
 
 /// An element in words.

@@ -5,6 +5,8 @@ import "./App.css";
 import { Avatars, Favicon, Mark } from "./components/bits";
 import { Icon } from "./components/icons";
 import { Palette, type Command } from "./components/Palette";
+import { RecordBar } from "./components/RecordBar";
+import { useLiveRuns } from "./components/RunBits";
 import { PageBar } from "./components/PageBar";
 import { TopBar } from "./components/TopBar";
 import { useCommand, useTauriEvent } from "./hooks";
@@ -26,6 +28,8 @@ import { SettingsView } from "./views/SettingsView";
 import { initTheme } from "./theme";
 import { SkillsView } from "./views/SkillsView";
 import { UsageView } from "./views/UsageView";
+import { WorkflowsView, type Desk } from "./views/WorkflowsView";
+import type { Taping } from "./workflow";
 import { DebugView } from "./views/DebugView";
 
 type ShellState = { accounts: Account[]; activeId: string };
@@ -91,6 +95,12 @@ export default function App() {
   const [view, setView] = useState<View>("now");
   const [palette, setPalette] = useState(false);
   const finished = useFinished();
+  const [desk, setDesk] = useState<Desk>({});
+  const runs = useLiveRuns();
+  const [taping] = useCommand<Taping>("workflow_record_state");
+  const [changedTaping, setTaping] = useState<Taping>();
+  useTauriEvent<Taping>("workflow://recording", setTaping);
+  const tape = changedTaping ?? taping;
 
   // One Muse on screen at a time: the active account.
   const visibleIds = [activeId];
@@ -203,9 +213,34 @@ export default function App() {
     setView("chat");
     void invoke("open_tab", { accountId: activeId, url, show: true }).catch(console.error);
   }
+  function openDesk(next: Desk) {
+    setPalette(false);
+    setDesk(next);
+    setView("workflows");
+  }
+  // From a notification, or one Muse started while you were looking.
+  useTauriEvent<string>("workflow://open", (id) => {
+    const run = runs.find((r) => r.id === id);
+    if (run) return openDesk({ flow: run.workflow, run: id });
+    void invoke<{ workflow: string }>("workflow_run_get", { run: id }).then((r) => openDesk({ flow: r.workflow, run: id })).catch(console.error);
+  });
+  // You went to a run's page to do something for it: once that is done, back
+  // to the run.
+  const helping = useRef<string | null>(null);
+  function help(run: { id: string; tab: string | null; account: string }) {
+    if (!run.tab) return;
+    show(run.tab, run.account);
+    helping.current = run.id;
+  }
+  useTauriEvent<{ id: string; workflow: string; waiting: unknown }>("workflow://run", (run) => {
+    if (run.id !== helping.current || run.waiting) return;
+    helping.current = null;
+    if (view === "chat") openDesk({ flow: run.workflow, run: run.id });
+  });
   /** "Chat" goes to the chat itself, also from one of the Muse's pages. */
   function openView(next: View) {
     if (next === "chat" && view === "chat") show(activeId, activeId);
+    else if (next === "workflows" && view === "workflows") setDesk({});
     else setView(next);
   }
 
@@ -252,8 +287,12 @@ export default function App() {
   // The chat on screen shows its own requests; the rest wait on Now.
   const chatInView = shown?.kind === "chat" || window.innerWidth >= BESIDE_PX;
   const seen = view === "chat" && chatInView && chatOf(activeId)?.signed_in ? activeId : null;
+  // A run open on the Workflows screen asks its own questions there.
+  const atHand = view === "workflows" ? desk.run : null;
+  const asked = runs.find((r) => r.id === atHand)?.waiting?.approval;
+  const choosing = runs.filter((r) => r.waiting && r.waiting.approval === null && r.id !== atHand).length;
   const waiting =
-    pending.filter((r) => !r.account || r.account !== seen).length + tabs.filter((t) => t.attention && !(view === "chat" && t === shown)).length;
+    choosing + pending.filter((r) => (!r.account || r.account !== seen) && r.id !== asked).length + tabs.filter((t) => t.attention && !(view === "chat" && t === shown)).length;
 
   const paused = tabs.some((t) => t.takeover);
   const commands: Command[] = [
@@ -295,7 +334,7 @@ export default function App() {
       icon: <Icon name={paused ? "play" : "pause"} />,
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
-    ...(["now", "meetings", "skills", "usage", "settings", "debug"] as View[]).map((v) => ({
+    ...(["now", "meetings", "workflows", "skills", "usage", "settings", "debug"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
@@ -308,21 +347,30 @@ export default function App() {
   return (
     <Avatars.Provider value={avatars}>
     <div className="app">
-      <TopBar
+      {tape?.on ? (
+        <RecordBar
+          taping={tape}
+          onPage={() => show(tape.tab, tape.account)}
+          onDone={(draft) => (draft ? openDesk({ draft, edit: true }) : openDesk({}))}
+        />
+      ) : <TopBar
         accounts={accounts}
         activeId={activeId}
         tabs={tabs}
         approvals={pending}
         waiting={waiting}
         meeting={inMeeting(meeting)}
+        runs={runs}
         view={view}
         onShow={show}
         onView={openView}
+        onRun={(run) => openDesk({ flow: run.workflow, run: run.id })}
         onPalette={() => setPalette(true)}
-      />
+      />}
 
       <main className="content">
-        {view === "now" && <NowView accounts={accounts} tabs={tabs} approvals={pending} finished={finished} onShow={show} />}
+        {view === "now" && <NowView accounts={accounts} tabs={tabs} approvals={pending} finished={finished} runs={runs} onShow={show} onDesk={openDesk} />}
+        {view === "workflows" && <WorkflowsView accounts={accounts} tabs={tabs} activeId={activeId} desk={desk} onDesk={setDesk} onShow={show} onHelp={help} onUrl={openUrl} />}
         {view === "meetings" && <MeetingView accounts={accounts} tabs={tabs} meeting={meeting} />}
         {view === "skills" && <SkillsView accounts={accounts} activeId={activeId} museNameOf={museNameOf} />}
         {view === "usage" && (

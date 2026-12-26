@@ -88,7 +88,7 @@ Settings has the same choices, and **Sign out**.
   minutes, or when the chat leaves the screen. Escape cancels it.
 - **Avatar:** your Muse's picture, where the website has one.
 
-Other screens: **Skills** (one list; each Muse's picture shows whether it has the
+Other screens: **Workflows** (saved tasks; see [docs/workflows.md](docs/workflows.md)), **Skills** (one list; each Muse's picture shows whether it has the
 skill) and **Usage** (plan, how much is used, and when the limit resets).
 
 ## How Muse uses the app
