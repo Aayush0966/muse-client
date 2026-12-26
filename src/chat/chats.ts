@@ -1,5 +1,5 @@
-// Conversations: the list in the header, starting, naming and deleting side
-// chats, and searching what was said.
+// Conversations: categorized list in the header with instant filter, direct
+// rename/delete without switching chats, tab strip for open chats, and search.
 import { invoke } from "@tauri-apps/api/core";
 import { el } from "./markdown";
 import { createPicker } from "./picker";
@@ -12,6 +12,27 @@ type Session = {
   open?: boolean;
   has_unread?: boolean;
   temporary?: boolean;
+};
+
+type ChatCategory = "chats" | "pill" | "meetings" | "asked" | "workflows";
+type CategoryFilter = "all" | ChatCategory;
+
+const CATEGORY_ORDER: readonly ChatCategory[] = ["chats", "pill", "meetings", "asked", "workflows"];
+const CATEGORY_LABELS: Record<CategoryFilter, string> = {
+  all: "All",
+  chats: "Chats",
+  pill: "Pill",
+  meetings: "Meetings",
+  asked: "Asked",
+  workflows: "Workflows",
+};
+const EMPTY_LABELS: Record<CategoryFilter, string> = {
+  all: "No conversations yet",
+  chats: "No side chats",
+  pill: "No pill chats",
+  meetings: "No meeting chats",
+  asked: "No asked chats",
+  workflows: "No workflow chats",
 };
 
 /** One open chat, as the backend's tab strip describes it. */
@@ -34,6 +55,44 @@ type Hit = {
 };
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+
+function classifySession(s: Session): ChatCategory {
+  const title = (s.title ?? "").trim();
+  if (/^pill(?:\s*·|\s|$)/i.test(title)) return "pill";
+  if (/^meeting(?:\s*·|\s|:|$)/i.test(title)) return "meetings";
+  if (/^asked\s+by\b/i.test(title)) return "asked";
+  if (/^workflow(?:\s*·|\s|:|$)/i.test(title)) return "workflows";
+  return "chats";
+}
+
+function svgIcon(paths: string[], cls = ""): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  if (cls) svg.setAttribute("class", cls);
+  for (const d of paths) {
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", d);
+    svg.append(p);
+  }
+  return svg;
+}
+
+const ICONS = {
+  main: ["M12 3l2.2 6.3L20.5 12l-6.3 2.7L12 21l-2.2-6.3L3.5 12l6.3-2.7z"],
+  chats: ["M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 4v-4a2 2 0 0 1-2-2z"],
+  temp: ["M7 11V8a5 5 0 0 1 10 0v3M5.5 11h13v9h-13z"],
+  pill: ["M4 12h2M9 7v10M12 4v16M15 7v10M18 12h2"],
+  meetings: ["M3 8a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM15 11l6-3v8l-6-3"],
+  asked: ["M7 8h12M15 4l4 4-4 4M17 16H5M9 12l-4 4 4 4"],
+  workflows: ["M6 6h4v4H6zM14 6h4v4h-4zM14 14h4v4h-4zM10 8h4M8 10v6h6"],
+  plus: ["M12 5v14M5 12h14"],
+  rename: ["M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4"],
+  trash: ["M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13M10 11v5M14 11v5"],
+  close: ["M6 6l12 12M18 6L6 18"],
+  search: ["M11 5a6 6 0 1 0 0 12 6 6 0 0 0 0-12zM20 20l-4.5-4.5"],
+};
 
 /** A question over the page, since the webview has no prompt of its own. */
 function ask(title: string, about: string, action: string, value: string | null): Promise<string | null> {
@@ -64,11 +123,108 @@ export function createChats(
   const button = $<HTMLButtonElement>("chats-button");
   const label = $<HTMLSpanElement>("chats-label");
   const menu = $<HTMLDivElement>("chats-menu");
-  const chatPicker = createPicker(picker, button, menu);
   const rename = $<HTMLButtonElement>("chat-rename");
   const remove = $<HTMLButtonElement>("chat-delete");
   let sessions: Session[] = [];
   let openTabs: ChatTab[] = [];
+  let activeCategory: CategoryFilter = "all";
+  let filterText = "";
+  let confirmDeleteId: string | null = null;
+  const deletingIds = new Set<string>();
+
+  // Persistent popover chrome so typing in the filter input never loses focus on re-renders.
+  const head = el("div", "chats-head");
+  const filterWrap = el("label", "chats-filter-wrap");
+  filterWrap.append(svgIcon(ICONS.search, "chats-filter-icon"));
+  const filterInput = document.createElement("input");
+  filterInput.type = "search";
+  filterInput.className = "chats-filter";
+  filterInput.placeholder = "Filter chats…";
+  filterInput.setAttribute("aria-label", "Filter conversations");
+  filterWrap.append(filterInput);
+
+  const headActions = el("div", "chats-head-actions");
+  const newChatBtn = el("button", "chats-head-btn");
+  newChatBtn.type = "button";
+  newChatBtn.title = "New chat";
+  newChatBtn.setAttribute("aria-label", "New chat");
+  newChatBtn.append(svgIcon(ICONS.plus), el("span", "", "New"));
+
+  const tempChatBtn = el("button", "chats-head-btn quiet");
+  tempChatBtn.type = "button";
+  tempChatBtn.title = "New temporary chat: nothing is saved, deleted when closed";
+  tempChatBtn.setAttribute("aria-label", "New temporary chat");
+  tempChatBtn.append(svgIcon(ICONS.temp));
+
+  headActions.append(newChatBtn, tempChatBtn);
+  head.append(filterWrap, headActions);
+
+  const catsBar = el("div", "chats-cats");
+  catsBar.setAttribute("role", "tablist");
+  catsBar.setAttribute("aria-label", "Conversation categories");
+
+  const body = el("div", "chats-body");
+  menu.replaceChildren(head, catsBar, body);
+
+  function positionMenu() {
+    if (window.innerWidth <= 460) {
+      const rect = button.getBoundingClientRect();
+      menu.style.top = `${Math.round(rect.bottom + 6)}px`;
+    } else {
+      menu.style.top = "";
+    }
+  }
+
+  const chatPicker = createPicker(picker, button, menu, (isOpen) => {
+    if (isOpen) {
+      positionMenu();
+      confirmDeleteId = null;
+      void load().catch(problem);
+      requestAnimationFrame(() => filterInput.focus());
+    } else {
+      confirmDeleteId = null;
+      if (filterText) {
+        filterText = "";
+        filterInput.value = "";
+        renderMenu();
+      }
+    }
+  });
+
+  window.addEventListener("resize", () => {
+    if (chatPicker.isOpen()) positionMenu();
+  });
+
+  // Escape inside the popover cancels an active inline delete confirmation first,
+  // before letting createPicker close the popover on the next Escape press.
+  menu.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && confirmDeleteId !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      confirmDeleteId = null;
+      renderMenu();
+    }
+  });
+
+  filterInput.addEventListener("click", (event) => event.stopPropagation());
+  filterInput.addEventListener("input", () => {
+    filterText = filterInput.value;
+    confirmDeleteId = null;
+    renderMenu();
+  });
+
+  newChatBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (!event.isTrusted) return;
+    chatPicker.setOpen(false);
+    invoke("chat_new").then(() => void load().catch(() => {}), problem);
+  });
+  tempChatBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (!event.isTrusted) return;
+    chatPicker.setOpen(false);
+    invoke("chat_new_temporary").then(() => void load().catch(() => {}), problem);
+  });
 
   // The tab strip: every chat open in this account, so a chat left working
   // in the background stays visible and one tap away. Built here because the
@@ -130,51 +286,268 @@ export function createChats(
     );
   }
 
-  /** Rename and delete are for side chats only. */
+  async function renameSession(sessionId: string) {
+    const old = sessions.find((s) => s.id === sessionId)?.title ?? "";
+    const title = await ask("Rename chat", "Give this chat a name you will recognise.", "Rename", old);
+    if (title) {
+      invoke("chat_rename", { session: sessionId, title }).then(() => load(), problem);
+    }
+  }
+
+  function deleteSessionDirect(sessionId: string) {
+    if (!sessionId || deletingIds.has(sessionId)) return;
+    deletingIds.add(sessionId);
+    confirmDeleteId = null;
+    renderMenu();
+    invoke("chat_delete", { session: sessionId })
+      .then(() => {
+        sessions = sessions.filter((s) => s.id !== sessionId);
+        deletingIds.delete(sessionId);
+        show();
+        return load();
+      })
+      .catch((e) => {
+        deletingIds.delete(sessionId);
+        renderMenu();
+        problem(e);
+      });
+  }
+
+  function makeRow(item: {
+    id: string;
+    title: string;
+    category: ChatCategory | "main";
+    working: boolean;
+    unread: boolean;
+    open: boolean;
+    temporary: boolean;
+    active: boolean;
+  }): HTMLDivElement {
+    const isMain = item.id === "";
+    const isConfirming = !isMain && confirmDeleteId === item.id;
+    const isDeleting = !isMain && deletingIds.has(item.id);
+    const row = el(
+      "div",
+      `chat-row${item.active ? " active" : ""}${isMain ? " is-main" : ""}${isConfirming ? " confirming" : ""}${isDeleting ? " deleting" : ""}`,
+    );
+    row.dataset.session = item.id;
+
+    const mainBtn = el("button", "chat-row-main");
+    mainBtn.type = "button";
+    mainBtn.setAttribute("aria-current", item.active ? "true" : "false");
+    mainBtn.disabled = isDeleting;
+
+    const iconPaths =
+      isMain ? ICONS.main
+      : item.temporary ? ICONS.temp
+      : ICONS[item.category];
+    mainBtn.append(svgIcon(iconPaths, "chat-row-icon"));
+
+    const mark = dot({
+      session: item.id,
+      title: item.title,
+      working: item.working,
+      unread: item.unread,
+      active: item.active,
+    });
+    if (mark) {
+      mainBtn.append(mark);
+    } else if (!isMain && item.open && !item.active) {
+      const openDot = el("span", "chat-open-dot");
+      openDot.title = "Open in tabs";
+      mainBtn.append(openDot);
+    }
+
+    const titleEl = el("span", "chat-row-title", item.title);
+    mainBtn.append(titleEl);
+    if (isMain) {
+      mainBtn.append(el("span", "chat-row-tag", "Pinned"));
+    } else if (item.temporary) {
+      mainBtn.append(el("span", "chat-row-tag", "Temp"));
+    }
+
+    mainBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (!event.isTrusted || isDeleting) return;
+      if (confirmDeleteId === item.id) {
+        confirmDeleteId = null;
+        renderMenu();
+        return;
+      }
+      chatPicker.setOpen(false);
+      void go(item.id || null);
+    });
+
+    row.append(mainBtn);
+
+    if (!isMain) {
+      const actions = el("div", "chat-row-actions");
+      if (isConfirming) {
+        const confirmBtn = el("button", "chat-act confirm", "Delete?");
+        confirmBtn.type = "button";
+        confirmBtn.title = `Delete "${item.title}" permanently`;
+        confirmBtn.setAttribute("aria-label", `Confirm delete ${item.title}`);
+        confirmBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          if (!event.isTrusted) return;
+          deleteSessionDirect(item.id);
+        });
+        const cancelBtn = el("button", "chat-act cancel");
+        cancelBtn.type = "button";
+        cancelBtn.title = "Cancel delete";
+        cancelBtn.setAttribute("aria-label", "Cancel delete");
+        cancelBtn.append(svgIcon(ICONS.close));
+        cancelBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          confirmDeleteId = null;
+          renderMenu();
+        });
+        actions.append(confirmBtn, cancelBtn);
+      } else {
+        if (!item.temporary) {
+          const renBtn = el("button", "chat-act");
+          renBtn.type = "button";
+          renBtn.title = "Rename chat";
+          renBtn.setAttribute("aria-label", `Rename ${item.title}`);
+          renBtn.disabled = isDeleting;
+          renBtn.append(svgIcon(ICONS.rename));
+          renBtn.addEventListener("click", (event) => {
+            event.stopPropagation();
+            if (!event.isTrusted) return;
+            chatPicker.setOpen(false);
+            void renameSession(item.id);
+          });
+          actions.append(renBtn);
+        }
+        const delBtn = el("button", "chat-act danger");
+        delBtn.type = "button";
+        delBtn.title = "Delete chat";
+        delBtn.setAttribute("aria-label", `Delete ${item.title}`);
+        delBtn.disabled = isDeleting;
+        delBtn.append(svgIcon(ICONS.trash));
+        delBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          if (!event.isTrusted) return;
+          confirmDeleteId = item.id;
+          renderMenu();
+          menu.querySelector<HTMLButtonElement>(`.chat-row[data-session="${CSS.escape(item.id)}"] .chat-act.confirm`)?.focus();
+        });
+        actions.append(delBtn);
+      }
+      row.append(actions);
+    }
+
+    return row;
+  }
+
+  function renderMenu() {
+    const activeId = current() ?? "";
+    const sideItems = sessions.map((s) => ({
+      id: s.id,
+      title: s.title || "New chat",
+      category: classifySession(s),
+      working: !!s.working,
+      unread: !!s.has_unread,
+      open: !!s.open,
+      temporary: !!s.temporary,
+      active: s.id === activeId,
+    }));
+
+    // Counts per category across all side chats.
+    const counts: Record<ChatCategory, number> = { chats: 0, pill: 0, meetings: 0, asked: 0, workflows: 0 };
+    for (const item of sideItems) counts[item.category]++;
+    const nonEmptyCategories = CATEGORY_ORDER.filter((cat) => counts[cat] > 0);
+    if (activeCategory !== "all" && counts[activeCategory] === 0) {
+      activeCategory = "all";
+    }
+
+    // Category filter bar: hidden when there are no side chats at all.
+    catsBar.hidden = sideItems.length === 0;
+    if (!catsBar.hidden) {
+      const tabsToShow: CategoryFilter[] = ["all", ...nonEmptyCategories];
+      catsBar.replaceChildren(
+        ...tabsToShow.map((cat) => {
+          const pill = el("button", `chats-cat${activeCategory === cat ? " on" : ""}`);
+          pill.type = "button";
+          pill.setAttribute("role", "tab");
+          pill.setAttribute("aria-selected", String(activeCategory === cat));
+          const count = cat === "all" ? sideItems.length + 1 : counts[cat];
+          pill.append(document.createTextNode(CATEGORY_LABELS[cat]), el("span", "chats-cat-count", String(count)));
+          pill.addEventListener("click", (event) => {
+            event.stopPropagation();
+            activeCategory = cat;
+            confirmDeleteId = null;
+            renderMenu();
+          });
+          return pill;
+        }),
+      );
+    }
+
+    const q = filterText.trim().toLowerCase();
+    const matchesQuery = (title: string, catLabel: string) =>
+      !q || title.toLowerCase().includes(q) || catLabel.toLowerCase().includes(q);
+
+    const nodes: HTMLElement[] = [];
+
+    // Pinned Main chat at top when on All (and matches query).
+    if (activeCategory === "all" && matchesQuery("Main chat", "main")) {
+      const mainTab = openTabs.find((t) => !t.session);
+      nodes.push(
+        makeRow({
+          id: "",
+          title: "Main chat",
+          category: "main",
+          working: !!mainTab?.working,
+          unread: !!mainTab?.unread,
+          open: true,
+          temporary: false,
+          active: activeId === "",
+        }),
+      );
+    }
+
+    const filtered = sideItems.filter(
+      (item) =>
+        (activeCategory === "all" || item.category === activeCategory) &&
+        matchesQuery(item.title, CATEGORY_LABELS[item.category]),
+    );
+
+    if (activeCategory === "all") {
+      // Show subtle section headers when multiple categories exist or non-general categories are present.
+      const presentCats = CATEGORY_ORDER.filter((cat) => filtered.some((i) => i.category === cat));
+      const showHeaders = presentCats.length > 1 || presentCats.some((cat) => cat !== "chats");
+      for (const cat of presentCats) {
+        const group = filtered.filter((i) => i.category === cat);
+        if (showHeaders) {
+          const heading = el("div", "chats-section");
+          heading.append(el("span", "", CATEGORY_LABELS[cat]), el("small", "", String(group.length)));
+          nodes.push(heading);
+        }
+        for (const item of group) nodes.push(makeRow(item));
+      }
+    } else {
+      for (const item of filtered) nodes.push(makeRow(item));
+    }
+
+    if (!nodes.length) {
+      nodes.push(el("p", "chats-empty", q ? "No matching chats" : EMPTY_LABELS[activeCategory]));
+    }
+
+    body.replaceChildren(...nodes);
+  }
+
+  /** Keep header controls and popover in sync with the active conversation. */
   function show() {
     const session = current() ?? "";
     if (session && !sessions.some((s) => s.id === session)) {
       sessions.push({ id: session, title: null, unread: null });
     }
-    const items = [
-      { id: "", title: "Main chat", working: false, unread: false, temporary: false },
-      ...sessions.map((s) => ({
-        id: s.id,
-        title: s.title || "New chat",
-        working: !!s.working,
-        unread: !!s.has_unread,
-        temporary: !!s.temporary,
-      })),
-    ];
-    const key = JSON.stringify(items.map((i) => [i.id, i.title, i.working, i.unread, i.temporary]));
-    if (menu.dataset.key !== key) {
-      menu.dataset.key = key;
-      menu.replaceChildren(
-        ...items.map((item) => {
-          const row = document.createElement("button");
-          row.type = "button";
-          row.role = "menuitemradio";
-          row.dataset.session = item.id;
-          const name = document.createElement("b");
-          name.textContent = item.temporary ? `🔒 ${item.title}` : item.title;
-          const mark = dot({ session: item.id, title: item.title, working: item.working, unread: item.unread, active: false });
-          if (mark) row.append(mark);
-          row.append(name);
-          row.addEventListener("click", (event) => {
-            if (!event.isTrusted) return;
-            chatPicker.setOpen(false);
-            void go(item.id || null);
-          });
-          return row;
-        }),
-      );
-    }
-    for (const row of menu.querySelectorAll<HTMLButtonElement>("button")) {
-      row.setAttribute("aria-checked", String(row.dataset.session === session));
-    }
-    label.textContent = items.find((i) => i.id === session)?.title ?? "Main chat";
-    rename.hidden = !session || !!items.find((i) => i.id === session)?.temporary;
+    const active = sessions.find((s) => s.id === session);
+    label.textContent = session ? active?.title || "New chat" : "Main chat";
+    rename.hidden = !session || !!active?.temporary;
     remove.hidden = !session;
+    renderMenu();
   }
 
   async function load() {
@@ -192,12 +565,9 @@ export function createChats(
   $("chat-new").addEventListener("click", () => {
     invoke("chat_new").then(() => void load().catch(() => {}), problem);
   });
-  rename.addEventListener("click", async () => {
+  rename.addEventListener("click", () => {
     const session = current();
-    if (!session) return;
-    const old = sessions.find((s) => s.id === session)?.title ?? "";
-    const title = await ask("Rename chat", "Give this chat a name you will recognise.", "Rename", old);
-    if (title) invoke("chat_rename", { session, title }).then(() => load(), problem);
+    if (session) void renameSession(session);
   });
   remove.addEventListener("click", async (event) => {
     const session = current();

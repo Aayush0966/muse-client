@@ -13,7 +13,6 @@
     "allow-quick-open",
     "allow-quick-hide",
     "allow-copy-text",
-    "allow-fix-dictation",
     "opener:default",
     "core:window:allow-start-dragging"
   ]

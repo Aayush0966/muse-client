@@ -2604,28 +2604,70 @@ pub(crate) async fn chat_rename(
     ops::rename_session(&gateway, &session, &title).await.map_err(text)
 }
 
+/// Remove a deleted side chat cleanly from `Track`.
+/// - Leaves `track.view.session` untouched when deleting a non-active chat.
+/// - Switches cleanly to `main` (`None`) without re-stashing the deleted chat
+///   when deleting the currently open chat.
+/// Returns `true` if the active view switched away from the deleted chat.
+fn remove_deleted_session(track: &mut Track, session: &str) -> bool {
+    let target = Some(session.to_string());
+    let key = apptools::key(Some(session));
+    let was_active = track.view.session.as_deref() == Some(session);
+
+    track.open.retain(|s| s.as_deref() != Some(session));
+    track.chats.remove(&target);
+    track.titles.remove(&target);
+    track.approval_modes.remove(&target);
+    track.memory.approvals.remove(session);
+    track.memory.marks.remove(session);
+    track.memory.modes.remove(session);
+    track.log.retain(|a| a.session.as_deref() != Some(session));
+    track.log_dirty = true;
+    track.statuses.remove(&key);
+    track.drafts.retain(|d| d.session.as_deref() != Some(session));
+    track.stopped.remove(&key);
+    track.working_since.remove(&key);
+    track.voice_turns.remove(&target);
+    track.temp.remove(session);
+
+    if was_active {
+        // Use a temporary sentinel so `switch` never stashes the deleted chat
+        // back into `open` or `chats`.
+        track.view.session = Some("\u{0}deleted".into());
+        switch(track, None);
+        track.open.retain(|s| s.as_deref() != Some("\u{0}deleted"));
+        track.chats.remove(&Some("\u{0}deleted".to_string()));
+    }
+    was_active
+}
+
 #[tauri::command]
 pub(crate) async fn chat_delete(app: AppHandle, webview: tauri::Webview, session: String) -> std::result::Result<(), String> {
+    let session = session.trim().to_string();
+    if session.is_empty() || session.eq_ignore_ascii_case("main") {
+        return Err("the main chat cannot be deleted".into());
+    }
     let account = account(&app, &own(&webview)?).map_err(text)?;
+    let is_main = account
+        .change(|t| t.main_session_id.as_deref() == Some(session.as_str()))
+        .unwrap_or(false);
+    if is_main {
+        return Err("the main chat cannot be deleted".into());
+    }
     ops::delete_session(&account.gateway(&app).await.map_err(text)?, &session).await.map_err(text)?;
-    account.change(|t| {
-        t.open.retain(|s| s.as_deref() != Some(session.as_str()));
-        t.chats.remove(&Some(session.clone()));
-        t.titles.remove(&Some(session.clone()));
-        t.approval_modes.remove(&Some(session.clone()));
-        t.memory.approvals.remove(&session);
-        t.memory.marks.remove(&session);
-        t.log.retain(|a| a.session.as_deref() != Some(session.as_str()));
-        t.log_dirty = true;
-        t.statuses.remove(&apptools::key(Some(&session)));
-        t.temp.remove(&session);
-    });
-    let list: Vec<String> = account.change(|t| t.temp.iter().cloned().collect()).unwrap_or_default();
-    keep(&account.id, "temp.json", &list);
+    let (switched, temp_list) = account
+        .change(|t| {
+            let switched = remove_deleted_session(t, &session);
+            let list: Vec<String> = t.temp.iter().cloned().collect();
+            (switched, list)
+        })
+        .unwrap_or((false, Vec::new()));
+    keep(&account.id, "temp.json", &temp_list);
     crate::widgets::forget_chat(&account.id, &session);
     account.persist();
-    if account.view().session.as_deref() == Some(session.as_str()) {
-        go_to(&app, &account, None);
+    account.publish(&app);
+    if switched {
+        account.wake.notify_one();
     }
     Ok(())
 }
@@ -3621,33 +3663,6 @@ pub(crate) fn pill_open_session(app: &AppHandle, id: &str, session: Option<Strin
     }
 }
 
-/// Up to `max_messages` recent finished non-empty `(role, text)` messages from
-/// `id`'s active chat, for local voice-transcript context cleanup. Skips
-/// temporary chats so private chats never leave their session.
-pub(crate) fn recent_context(app: &AppHandle, id: &str, max_messages: usize) -> Vec<(String, String)> {
-    let Some(account) = existing(app, id) else {
-        return Vec::new();
-    };
-    account
-        .change(|t| {
-            if t.view.session.as_ref().is_some_and(|s| t.temp.contains(s)) {
-                return Vec::new();
-            }
-            let mut picked: Vec<(String, String)> = t
-                .view
-                .messages
-                .iter()
-                .rev()
-                .filter(|m| m.done && m.tool_result.is_none() && !m.text.trim().is_empty())
-                .take(max_messages)
-                .map(|m| (m.role.to_string(), m.text.clone()))
-                .collect();
-            picked.reverse();
-            picked
-        })
-        .unwrap_or_default()
-}
-
 /// Clear the voice-turn flag once the pill turn has settled or stopped.
 pub(crate) fn pill_clear_voice_turn(app: &AppHandle, id: &str, session: &Option<String>) {
     if let Some(account) = existing(app, id) {
@@ -3979,6 +3994,39 @@ mod tests {
             active_tool_pill_label(&track.log, &Some("pill-sess-1".into())).as_deref(),
             Some("Running: cargo test --lib")
         );
+    }
+
+    #[test]
+    fn delete_session_preserves_active_view_for_background_and_switches_to_main_for_active() {
+        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
+        track.open = vec![None, Some("bg-chat".into()), Some("active-chat".into())];
+        track.view.session = Some("active-chat".into());
+        track.chats.insert(Some("bg-chat".into()), ChatState::fresh());
+        track.titles.insert(Some("bg-chat".into()), "Pill · quick check".into());
+        track.titles.insert(Some("active-chat".into()), "Work chat".into());
+        track.memory.modes.insert("bg-chat".into(), "work".into());
+        track.memory.marks.insert("bg-chat".into(), 5);
+        track.memory.approvals.insert("bg-chat".into(), ApprovalMode::All);
+        track.approval_modes.insert(Some("bg-chat".into()), ApprovalMode::All);
+        track.voice_turns.insert(Some("bg-chat".into()));
+
+        // Deleting a non-active background chat does NOT change track.view.session.
+        assert!(!remove_deleted_session(&mut track, "bg-chat"));
+        assert_eq!(track.view.session.as_deref(), Some("active-chat"));
+        assert!(!track.open.contains(&Some("bg-chat".into())));
+        assert!(!track.chats.contains_key(&Some("bg-chat".into())));
+        assert!(!track.titles.contains_key(&Some("bg-chat".into())));
+        assert!(!track.memory.modes.contains_key("bg-chat"));
+        assert!(!track.memory.marks.contains_key("bg-chat"));
+        assert!(!track.memory.approvals.contains_key("bg-chat"));
+        assert!(!track.voice_turns.contains(&Some("bg-chat".into())));
+
+        // Deleting the currently open chat switches cleanly to main without re-stashing it.
+        assert!(remove_deleted_session(&mut track, "active-chat"));
+        assert_eq!(track.view.session, None);
+        assert!(!track.open.contains(&Some("active-chat".into())));
+        assert!(!track.chats.contains_key(&Some("active-chat".into())));
+        assert!(track.open.contains(&None));
     }
 
     #[test]

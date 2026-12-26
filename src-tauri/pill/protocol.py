@@ -134,7 +134,17 @@ def format_message(event):
     return json.dumps(event, ensure_ascii=False, separators=(",", ":"))
 
 
-def ready_event(ears=False, ears_reason="", ears_path="", voice=False, voice_reason="", voice_path="", echo_cancel=False):
+def ready_event(
+    ears=False,
+    ears_reason="",
+    ears_path="",
+    voice=False,
+    voice_reason="",
+    voice_path="",
+    echo_cancel=False,
+    kws=False,
+    kws_path="",
+):
     return {
         "t": "ready",
         "version": PROTOCOL_VERSION,
@@ -145,6 +155,8 @@ def ready_event(ears=False, ears_reason="", ears_path="", voice=False, voice_rea
         "voice_reason": str(voice_reason or ""),
         "voice_path": str(voice_path or ""),
         "echo_cancel": bool(echo_cancel),
+        "kws": bool(kws),
+        "kws_path": str(kws_path or ""),
     }
 
 

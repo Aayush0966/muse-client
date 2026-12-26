@@ -24,6 +24,11 @@ const CONFIG_FILE: &str = "pill.json";
 const BUNDLE_HASH_FILE: &str = ".bundle.sha256";
 const MAX_SPEAKABLE_CHARS: usize = 180;
 const MAX_PILL_DISPLAY_CHARS: usize = 180;
+pub(crate) const KWS_MODEL_NAME: &str = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01";
+#[cfg(target_os = "linux")]
+const KWS_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2";
+#[cfg(target_os = "linux")]
+const KWS_MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
 const BACKOFF_SECS: &[u64] = &[1, 2, 4, 8, 15, 30];
@@ -114,7 +119,14 @@ impl PillConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct KwsDownload {
+    pub(crate) status: String,
+    pub(crate) progress: Option<f32>,
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct PillStatus {
     pub(crate) supported: bool,
     pub(crate) platform: String,
@@ -127,6 +139,9 @@ pub(crate) struct PillStatus {
     pub(crate) ears_reason: Option<String>,
     pub(crate) voice_ready: bool,
     pub(crate) voice_reason: Option<String>,
+    pub(crate) kws_ready: bool,
+    pub(crate) kws_path: Option<String>,
+    pub(crate) kws_downloading: Option<KwsDownload>,
     pub(crate) echo_cancel_ready: bool,
     pub(crate) running: bool,
     pub(crate) visible: bool,
@@ -145,6 +160,7 @@ pub(crate) struct EnvProbe {
     pub(crate) layer_shell: Option<String>,
     pub(crate) ears_path: Option<String>,
     pub(crate) voice_path: Option<String>,
+    pub(crate) kws_path: Option<String>,
 }
 
 impl EnvProbe {
@@ -326,6 +342,83 @@ fn find_voice_path() -> Option<String> {
     None
 }
 
+/// Check whether `dir` contains a complete sherpa-onnx KWS transducer model
+/// (`tokens.txt` plus `*encoder*.onnx`, `*decoder*.onnx`, `*joiner*.onnx`).
+pub(crate) fn dir_has_kws_model(dir: &Path) -> bool {
+    if !dir.is_dir() || !dir.join("tokens.txt").is_file() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let (mut enc, mut dec, mut joi) = (false, false, false);
+    for entry in entries.flatten() {
+        if !entry.path().is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.ends_with(".onnx") {
+            continue;
+        }
+        if name.contains("encoder") {
+            enc = true;
+        } else if name.contains("decoder") {
+            dec = true;
+        } else if name.contains("joiner") {
+            joi = true;
+        }
+    }
+    enc && dec && joi
+}
+
+/// Resolve a valid KWS model folder inside `base` (either `base` itself or a
+/// `sherpa-onnx-kws-*` child directory).
+pub(crate) fn resolve_kws_in_dir(base: &Path) -> Option<PathBuf> {
+    if dir_has_kws_model(base) {
+        return Some(base.to_path_buf());
+    }
+    let entries = std::fs::read_dir(base).ok()?;
+    let mut subdirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let path = e.path();
+            (name.starts_with("sherpa-onnx-kws-") && path.is_dir()).then_some(path)
+        })
+        .collect();
+    subdirs.sort();
+    subdirs.into_iter().find(|p| dir_has_kws_model(p))
+}
+
+#[cfg(target_os = "linux")]
+fn kws_install_root() -> PathBuf {
+    xdg_data_home().join("com.muse-client.app").join("kws")
+}
+
+#[cfg(target_os = "linux")]
+fn find_kws_path() -> Option<String> {
+    if let Ok(val) = std::env::var("MUSE_PILL_KWS_DIR") {
+        let val = val.trim();
+        if !val.is_empty() {
+            if let Some(found) = resolve_kws_in_dir(Path::new(val)) {
+                return Some(found.display().to_string());
+            }
+        }
+    }
+    let data = xdg_data_home();
+    let home = home_dir();
+    for dir in [
+        data.join("com.muse-client.app").join("kws"),
+        data.join("nova").join("kws"),
+        home.join("work").join("tools").join("scribe").join("models"),
+    ] {
+        if let Some(found) = resolve_kws_in_dir(&dir) {
+            return Some(found.display().to_string());
+        }
+    }
+    None
+}
+
 pub(crate) fn probe_env() -> EnvProbe {
     let platform = std::env::consts::OS.to_string();
     #[cfg(target_os = "linux")]
@@ -337,6 +430,7 @@ pub(crate) fn probe_env() -> EnvProbe {
             layer_shell: find_layer_shell().map(|p| p.display().to_string()),
             ears_path: find_ears_path(),
             voice_path: find_voice_path(),
+            kws_path: find_kws_path(),
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -348,6 +442,7 @@ pub(crate) fn probe_env() -> EnvProbe {
             layer_shell: None,
             ears_path: None,
             voice_path: None,
+            kws_path: None,
         }
     }
 }
@@ -455,8 +550,7 @@ pub(crate) struct PillAccount {
 }
 
 /// Token usage summary accumulated across an entire pill session (prompts,
-/// pill directive, tool calls & results, screenshots, assistant replies, and
-/// local Ollama voice_fix if used).
+/// pill directive, tool calls & results, screenshots, and assistant replies).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TokenSummary {
     pub(crate) input_tokens: u64,
@@ -504,6 +598,7 @@ pub(crate) enum PillCommand {
         #[serde(skip_serializing_if = "Option::is_none")]
         tokens: Option<TokenSummary>,
     },
+    #[allow(dead_code)]
     SessionSummary {
         account: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -561,6 +656,10 @@ pub(crate) enum PillEvent {
         voice_path: String,
         #[serde(default)]
         echo_cancel: bool,
+        #[serde(default)]
+        kws: bool,
+        #[serde(default)]
+        kws_path: String,
     },
     Say {
         text: String,
@@ -876,7 +975,7 @@ pub(crate) fn format_token_label(
 }
 
 /// Per-session token accumulator spanning every prompt, pill directive, tool
-/// call & result, screenshot image, assistant reply, and local voice_fix run.
+/// call & result, screenshot image, and assistant reply.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SessionTokens {
     pub(crate) input_tokens: u64,
@@ -884,22 +983,18 @@ pub(crate) struct SessionTokens {
     pub(crate) image_tokens: u64,
     pub(crate) turns: u64,
     pub(crate) tool_calls: u64,
-    pub(crate) has_estimated: bool,
-    pub(crate) has_exact: bool,
 }
 
 impl SessionTokens {
     pub(crate) fn record_user_prompt(&mut self, full_sent: &str) {
         self.turns = self.turns.saturating_add(1);
         self.input_tokens = self.input_tokens.saturating_add(estimate_text_tokens(full_sent));
-        self.has_estimated = true;
     }
 
     pub(crate) fn record_assistant_output(&mut self, text: &str) {
         let tok = estimate_text_tokens(text);
         if tok > 0 {
             self.output_tokens = self.output_tokens.saturating_add(tok);
-            self.has_estimated = true;
         }
     }
 
@@ -911,7 +1006,6 @@ impl SessionTokens {
             self.image_tokens = self.image_tokens.saturating_add(img_tok);
             self.input_tokens = self.input_tokens.saturating_add(img_tok);
         }
-        self.has_estimated = true;
     }
 
     pub(crate) fn record_relay_tool(&mut self, params_json: &str, result_text: &str, image_b64: Option<&str>) {
@@ -923,32 +1017,10 @@ impl SessionTokens {
             self.image_tokens = self.image_tokens.saturating_add(img_tok);
             self.input_tokens = self.input_tokens.saturating_add(img_tok);
         }
-        self.has_estimated = true;
     }
 
     pub(crate) fn record_muse_tools(&mut self, count: u64) {
         self.tool_calls = self.tool_calls.saturating_add(count);
-    }
-
-    pub(crate) fn record_voice_fix(
-        &mut self,
-        prompt_tokens: Option<u64>,
-        completion_tokens: Option<u64>,
-        fallback_in: &str,
-        fallback_out: &str,
-    ) {
-        match (prompt_tokens, completion_tokens) {
-            (Some(p), Some(c)) => {
-                self.input_tokens = self.input_tokens.saturating_add(p);
-                self.output_tokens = self.output_tokens.saturating_add(c);
-                self.has_exact = true;
-            }
-            _ => {
-                self.input_tokens = self.input_tokens.saturating_add(estimate_text_tokens(fallback_in));
-                self.output_tokens = self.output_tokens.saturating_add(estimate_text_tokens(fallback_out));
-                self.has_estimated = true;
-            }
-        }
     }
 
     pub(crate) fn total_tokens(&self) -> u64 {
@@ -957,7 +1029,7 @@ impl SessionTokens {
 
     pub(crate) fn summary(&self) -> TokenSummary {
         let total = self.total_tokens();
-        let estimated = self.has_estimated || !self.has_exact;
+        let estimated = true;
         let label = format_token_label(
             self.input_tokens,
             self.output_tokens,
@@ -1371,6 +1443,10 @@ struct PillInner {
     last_error: Option<String>,
     live_ears: Option<(bool, String, String)>,
     live_voice: Option<(bool, String, String)>,
+    live_kws: Option<(bool, String)>,
+    kws_downloading: Option<KwsDownload>,
+    #[cfg(target_os = "linux")]
+    kws_download_active: bool,
     echo_cancel_ready: bool,
     #[cfg(target_os = "linux")]
     turn_seq: u64,
@@ -1424,6 +1500,9 @@ fn build_status(app: &AppHandle) -> PillStatus {
             ears_reason: None,
             voice_ready: env.voice_path.is_some(),
             voice_reason: None,
+            kws_ready: env.kws_path.is_some(),
+            kws_path: env.kws_path,
+            kws_downloading: None,
             echo_cancel_ready: false,
             running: false,
             visible: false,
@@ -1456,6 +1535,13 @@ fn build_status(app: &AppHandle) -> PillStatus {
             env.voice_path.clone(),
         ),
     };
+    let (kws_ready, kws_path) = match &inner.live_kws {
+        Some((ready, path)) => (
+            *ready,
+            (!path.is_empty()).then(|| path.clone()).or_else(|| env.kws_path.clone()),
+        ),
+        None => (env.kws_path.is_some(), env.kws_path.clone()),
+    };
     PillStatus {
         supported: env.supported(),
         platform: env.platform,
@@ -1468,6 +1554,9 @@ fn build_status(app: &AppHandle) -> PillStatus {
         ears_reason,
         voice_ready,
         voice_reason,
+        kws_ready,
+        kws_path,
+        kws_downloading: inner.kws_downloading.clone(),
         echo_cancel_ready: inner.echo_cancel_ready,
         running: inner.running,
         visible: inner.running && inner.visible,
@@ -1523,6 +1612,7 @@ fn stop_process(app: &AppHandle, blocking_wait: bool) {
         inner.last_accounts_json = None;
         inner.live_ears = None;
         inner.live_voice = None;
+        inner.live_kws = None;
         inner.echo_cancel_ready = false;
         inner.active_account = None;
         inner.turn_seq = inner.turn_seq.wrapping_add(1);
@@ -1898,12 +1988,15 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
             voice_reason,
             voice_path,
             echo_cancel,
+            kws,
+            kws_path,
             ..
         } => {
             if let Ok(mut inner) = app.state::<Pill>().0.lock() {
                 if inner.generation == generation {
                     inner.live_ears = Some((ears, ears_reason, ears_path));
                     inner.live_voice = Some((voice, voice_reason, voice_path));
+                    inner.live_kws = Some((kws, kws_path));
                     inner.echo_cancel_ready = echo_cancel;
                 }
             }
@@ -1911,12 +2004,11 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
             sync_accounts(app);
             sync_approvals(app);
         }
-        PillEvent::Say { text, account, via } => {
+        PillEvent::Say { text, account, .. } => {
             let trimmed = text.trim().to_string();
             if trimmed.is_empty() {
                 return;
             }
-            let from_voice = via.eq_ignore_ascii_case("voice");
             let Some(target) = resolve_target_account(app, account.as_deref()) else {
                 let msg = "Sign in to a Muse in the app first.".to_string();
                 send_command(
@@ -1966,7 +2058,7 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
             };
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
-                run_pill_turn(handle, generation, turn_seq, target, trimmed, from_voice).await;
+                run_pill_turn(handle, generation, turn_seq, target, trimmed).await;
             });
         }
         PillEvent::Stop { account } => {
@@ -2094,21 +2186,12 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
                     }
                 }
                 for (acc_id, sid, summary) in pending_summaries {
-                    send_command_locked(
-                        &inner,
-                        &PillCommand::SessionSummary {
-                            account: Some(acc_id),
-                            session: sid,
-                            input_tokens: summary.input_tokens,
-                            output_tokens: summary.output_tokens,
-                            total_tokens: summary.total_tokens,
-                            image_tokens: summary.image_tokens,
-                            turns: summary.turns,
-                            tool_calls: summary.tool_calls,
-                            estimated: summary.estimated,
-                            label: summary.label,
-                        },
-                    );
+                    crate::debug::action(&format!(
+                        "pill session {} ended ({}): {}",
+                        acc_id,
+                        sid.as_deref().unwrap_or("none"),
+                        summary.label
+                    ));
                 }
                 ended
             };
@@ -2166,25 +2249,8 @@ async fn run_pill_turn(
     generation: u64,
     turn_seq: u64,
     account: String,
-    raw_text: String,
-    from_voice: bool,
+    text: String,
 ) {
-    let text = if from_voice {
-        let fix = crate::voice_fix::fix_transcript(&app, Some(&account), &raw_text, None).await;
-        if fix.model.is_some() {
-            if let Ok(mut inner) = app.state::<Pill>().0.lock() {
-                inner.sessions.entry(account.clone()).or_default().tokens.record_voice_fix(
-                    fix.prompt_tokens,
-                    fix.completion_tokens,
-                    &raw_text,
-                    &fix.text,
-                );
-            }
-        }
-        fix.text
-    } else {
-        raw_text
-    };
     if !is_turn_current(&app, generation, turn_seq) {
         return;
     }
@@ -2304,17 +2370,18 @@ async fn run_pill_turn(
 
         if poll.stopped {
             crate::gateway::service::pill_clear_voice_turn(&app, &account, &session);
-            let summary = app
-                .state::<Pill>()
-                .0
-                .lock()
-                .ok()
-                .and_then(|mut inner| {
-                    let s = inner.sessions.get_mut(&account)?;
+            if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+                if let Some(s) = inner.sessions.get_mut(&account) {
                     let sum = s.tokens.summary();
                     s.emitted_summary_tokens = sum.total_tokens;
-                    (sum.total_tokens > 0).then_some(sum)
-                });
+                    if sum.total_tokens > 0 {
+                        crate::debug::action(&format!(
+                            "pill turn {} stopped ({}): {}",
+                            account, session_id, sum.label
+                        ));
+                    }
+                }
+            }
             send_command(
                 &app,
                 &PillCommand::Reply {
@@ -2324,7 +2391,7 @@ async fn run_pill_turn(
                     session: Some(session_id.clone()),
                     error: false,
                     stopped: true,
-                    tokens: summary,
+                    tokens: None,
                 },
             );
             send_command(
@@ -2374,6 +2441,10 @@ async fn run_pill_turn(
                     sess_state.emitted_summary_tokens = sum.total_tokens;
                     sum
                 };
+                crate::debug::action(&format!(
+                    "pill turn {} ({}): {}",
+                    account, session_id, summary.label
+                ));
                 send_command(
                     &app,
                     &PillCommand::Reply {
@@ -2383,22 +2454,7 @@ async fn run_pill_turn(
                         session: Some(session_id.clone()),
                         error: false,
                         stopped: false,
-                        tokens: Some(summary.clone()),
-                    },
-                );
-                send_command(
-                    &app,
-                    &PillCommand::SessionSummary {
-                        account: Some(account.clone()),
-                        session: Some(session_id.clone()),
-                        input_tokens: summary.input_tokens,
-                        output_tokens: summary.output_tokens,
-                        total_tokens: summary.total_tokens,
-                        image_tokens: summary.image_tokens,
-                        turns: summary.turns,
-                        tool_calls: summary.tool_calls,
-                        estimated: summary.estimated,
-                        label: summary.label,
+                        tokens: None,
                     },
                 );
                 send_command(
@@ -2814,6 +2870,244 @@ pub(crate) fn pill_restart(app: AppHandle) -> Result<PillStatus, String> {
     Err("Top pill is only supported on Linux Wayland".into())
 }
 
+// -------------------------------------------------- Tiny KWS Model Download ----
+
+/// Validate verbose `tar -tvjf` output before extraction: rejects absolute
+/// paths, `..` traversal (tar-slip), symlinks/hardlinks, and device nodes.
+pub(crate) fn validate_tar_listing(listing: &str) -> Result<(), String> {
+    let mut count = 0usize;
+    for raw_line in listing.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        count += 1;
+        let kind = line.chars().next().unwrap_or('?');
+        if !matches!(kind, '-' | 'd') {
+            return Err(format!("refused unsafe tar entry type '{kind}'"));
+        }
+        // GNU/BSD tar -tv format: perms owner/group size date time path
+        let entry_path = line
+            .split_whitespace()
+            .skip(5)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if entry_path.is_empty() {
+            return Err("unparseable tar entry".into());
+        }
+        if entry_path.starts_with('/') || entry_path.contains(" -> ") {
+            return Err(format!("refused unsafe tar path: {entry_path}"));
+        }
+        for comp in Path::new(&entry_path).components() {
+            match comp {
+                std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+                _ => return Err(format!("refused unsafe tar path traversal: {entry_path}")),
+            }
+        }
+    }
+    if count == 0 {
+        return Err("downloaded archive is empty".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn set_kws_download_state(app: &AppHandle, next: Option<KwsDownload>, active: bool) {
+    if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+        inner.kws_downloading = next;
+        inner.kws_download_active = active;
+    }
+    emit_changed(app);
+}
+
+#[cfg(target_os = "linux")]
+async fn download_and_extract_kws(app: &AppHandle) -> Result<PathBuf, String> {
+    let root = kws_install_root();
+    std::fs::create_dir_all(&root).map_err(|e| format!("create {}: {e}", root.display()))?;
+    let pid = std::process::id();
+    let archive_path = root.join(format!(".kws-download-{pid}.tar.bz2"));
+    let extract_dir = root.join(format!(".kws-extract-{pid}"));
+    let _ = std::fs::remove_file(&archive_path);
+    let _ = std::fs::remove_dir_all(&extract_dir);
+
+    let cleanup = |archive: &Path, extract: &Path| {
+        let _ = std::fs::remove_file(archive);
+        let _ = std::fs::remove_dir_all(extract);
+    };
+
+    set_kws_download_state(
+        app,
+        Some(KwsDownload {
+            status: "Downloading tiny wake model (~15 MB)…".into(),
+            progress: None,
+            error: None,
+        }),
+        true,
+    );
+
+    let client = wreq::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let resp = client
+        .get(KWS_MODEL_URL)
+        .send()
+        .await
+        .map_err(|e| format!("Download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Download failed: HTTP {}", resp.status().as_u16()));
+    }
+    if resp.content_length().is_some_and(|n| n > KWS_MAX_ARCHIVE_BYTES) {
+        return Err("Remote archive exceeded 64 MB safety limit".into());
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Download interrupted: {e}"))?;
+    if bytes.len() as u64 > KWS_MAX_ARCHIVE_BYTES {
+        return Err("Downloaded archive exceeded 64 MB safety limit".into());
+    }
+    std::fs::write(&archive_path, &bytes)
+        .map_err(|e| format!("write {}: {e}", archive_path.display()))?;
+
+    set_kws_download_state(
+        app,
+        Some(KwsDownload {
+            status: "Verifying & extracting wake model…".into(),
+            progress: Some(0.9),
+            error: None,
+        }),
+        true,
+    );
+
+    let archive_for_tar = archive_path.clone();
+    let extract_for_tar = extract_dir.clone();
+    let root_for_tar = root.clone();
+    let installed = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let list_out = std::process::Command::new("tar")
+            .args(["-tvjf"])
+            .arg(&archive_for_tar)
+            .output()
+            .map_err(|e| format!("tar check failed: {e}"))?;
+        if !list_out.status.success() {
+            let err = String::from_utf8_lossy(&list_out.stderr).trim().to_string();
+            return Err(format!("Invalid archive: {err}"));
+        }
+        validate_tar_listing(&String::from_utf8_lossy(&list_out.stdout))?;
+
+        std::fs::create_dir_all(&extract_for_tar)
+            .map_err(|e| format!("mkdir {}: {e}", extract_for_tar.display()))?;
+        let ext_out = std::process::Command::new("tar")
+            .args(["-xjf"])
+            .arg(&archive_for_tar)
+            .arg("-C")
+            .arg(&extract_for_tar)
+            .args(["--no-same-owner", "--no-same-permissions"])
+            .output()
+            .map_err(|e| format!("tar extract failed: {e}"))?;
+        if !ext_out.status.success() {
+            let err = String::from_utf8_lossy(&ext_out.stderr).trim().to_string();
+            return Err(format!("Extract failed: {err}"));
+        }
+
+        let extracted_model = resolve_kws_in_dir(&extract_for_tar)
+            .ok_or_else(|| "Extracted archive missing KWS ONNX/tokens files".to_string())?;
+        let final_dir = root_for_tar.join(KWS_MODEL_NAME);
+        let backup_dir = root_for_tar.join(format!(".kws-old-{pid}"));
+        let _ = std::fs::remove_dir_all(&backup_dir);
+        if final_dir.exists() {
+            std::fs::rename(&final_dir, &backup_dir)
+                .map_err(|e| format!("move old model: {e}"))?;
+        }
+        if let Err(e) = std::fs::rename(&extracted_model, &final_dir) {
+            if backup_dir.exists() {
+                let _ = std::fs::rename(&backup_dir, &final_dir);
+            }
+            return Err(format!("install model: {e}"));
+        }
+        let _ = std::fs::remove_dir_all(&backup_dir);
+        Ok(final_dir)
+    })
+    .await
+    .map_err(|e| format!("Extract task failed: {e}"))?;
+
+    cleanup(&archive_path, &extract_dir);
+    installed
+}
+
+#[tauri::command]
+pub(crate) fn pill_download_kws(app: AppHandle) -> Result<PillStatus, String> {
+    let (_, env) = ensure_config_loaded(&app);
+    if !env.supported() {
+        #[cfg(target_os = "linux")]
+        return Err(missing_support_reason(&env));
+        #[cfg(not(target_os = "linux"))]
+        return Err("Top pill is only supported on Linux Wayland".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        {
+            let state = app.state::<Pill>();
+            let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+            if inner.kws_download_active {
+                return Ok(build_status(&app));
+            }
+            inner.kws_download_active = true;
+            inner.kws_downloading = Some(KwsDownload {
+                status: "Downloading tiny wake model…".into(),
+                progress: Some(0.0),
+                error: None,
+            });
+        }
+        emit_changed(&app);
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            match download_and_extract_kws(&handle).await {
+                Ok(installed) => {
+                    crate::debug::action(&format!(
+                        "pill KWS wake model installed at {}",
+                        installed.display()
+                    ));
+                    let should_restart = {
+                        let state = handle.state::<Pill>();
+                        if let Ok(mut inner) = state.0.lock() {
+                            inner.kws_download_active = false;
+                            inner.kws_downloading = None;
+                            inner.live_kws = None;
+                            inner.config.enabled && inner.running
+                        } else {
+                            false
+                        }
+                    };
+                    if should_restart {
+                        stop_process(&handle, true);
+                        spawn_supervisor(&handle, false);
+                    }
+                    emit_changed(&handle);
+                }
+                Err(err) => {
+                    crate::debug::error(&format!("pill KWS download: {err}"));
+                    set_kws_download_state(
+                        &handle,
+                        Some(KwsDownload {
+                            status: "Download failed".into(),
+                            progress: None,
+                            error: Some(err),
+                        }),
+                        false,
+                    );
+                }
+            }
+        });
+        Ok(build_status(&app))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("Top pill is only supported on Linux Wayland".into())
+}
+
 // ------------------------------------------------------------ Unit Tests ----
 
 #[cfg(test)]
@@ -2839,6 +3133,7 @@ mod tests {
             layer_shell: Some("/usr/lib/libgtk4-layer-shell.so".into()),
             ears_path: Some("/home/u/.local/share/nova/ears".into()),
             voice_path: None,
+            kws_path: None,
         };
         let def = PillConfig::default_for_env(&supported_env);
         assert!(def.enabled);
@@ -3044,10 +3339,19 @@ mod tests {
 
         // Pill -> Rust events
         let ready: PillEvent = serde_json::from_str(
-            r#"{"t":"ready","version":1,"ears":true,"ears_reason":"","ears_path":"/ears","voice":true,"voice_reason":"","voice_path":"/voices","echo_cancel":true}"#,
+            r#"{"t":"ready","version":1,"ears":true,"ears_reason":"","ears_path":"/ears","voice":true,"voice_reason":"","voice_path":"/voices","echo_cancel":true,"kws":true,"kws_path":"/kws/model"}"#,
         )
         .unwrap();
-        assert!(matches!(ready, PillEvent::Ready { version: 1, ears: true, voice: true, echo_cancel: true, .. }));
+        assert!(matches!(
+            ready,
+            PillEvent::Ready { version: 1, ears: true, voice: true, echo_cancel: true, kws: true, .. }
+        ));
+        // Backwards-compatible Ready without kws fields defaults to kws=false.
+        let ready_legacy: PillEvent = serde_json::from_str(
+            r#"{"t":"ready","version":1,"ears":true,"voice":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(ready_legacy, PillEvent::Ready { kws: false, .. }));
 
         let say: PillEvent = serde_json::from_str(
             r#"{"t":"say","text":"open firefox","account":"muse-1","via":"voice"}"#,
@@ -3150,7 +3454,7 @@ mod tests {
     }
 
     #[test]
-    fn session_token_accumulator_tracks_prompts_tools_images_and_voice_fix() {
+    fn session_token_accumulator_tracks_prompts_tools_and_images() {
         let mut acc = SessionTokens::default();
         acc.record_user_prompt("run cargo test in muse-client\n\n<muse-app-mode>\ndirective\n</muse-app-mode>\n\n[W]");
         acc.record_assistant_output("Running tests now.");
@@ -3176,25 +3480,67 @@ mod tests {
 
         acc.record_tool_outcome("[muse-app result]\n1. Screenshot: done", &[png_b64.as_str()], 1);
         acc.record_relay_tool(r#"{"command":"cargo test --lib"}"#, "test result: ok. 50 passed", None);
-        acc.record_voice_fix(Some(120), Some(15), "raw", "fixed");
 
         let summary = acc.summary();
         assert_eq!(summary.turns, 1);
         assert_eq!(summary.tool_calls, 2);
         assert_eq!(summary.image_tokens, 1105);
         assert_eq!(summary.total_tokens, summary.input_tokens + summary.output_tokens);
-        assert!(summary.input_tokens > 1105 + 120);
-        assert!(summary.output_tokens >= 15);
+        assert!(summary.input_tokens > 1105);
+        assert!(summary.output_tokens > 0);
         assert!(summary.estimated);
         assert!(summary.label.starts_with('~'));
         assert!(summary.label.contains("2 tools"));
+    }
 
-        // Exact-only voice_fix session has no leading `~`.
-        let mut exact_only = SessionTokens::default();
-        exact_only.record_voice_fix(Some(100), Some(20), "a", "b");
-        let ex_sum = exact_only.summary();
-        assert!(!ex_sum.estimated);
-        assert_eq!(ex_sum.label, "120 tokens (100 in · 20 out)");
+    #[test]
+    fn kws_model_discovery_and_tar_slip_validation() {
+        let dir = temp_dir("kws");
+        assert_eq!(resolve_kws_in_dir(&dir), None);
+        let model_dir = dir.join(KWS_MODEL_NAME);
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("tokens.txt"), "▁H 1\n").unwrap();
+        std::fs::write(model_dir.join("encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"), b"e").unwrap();
+        std::fs::write(model_dir.join("decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"), b"d").unwrap();
+        // Missing joiner -> not ready yet.
+        assert_eq!(resolve_kws_in_dir(&dir), None);
+        std::fs::write(model_dir.join("joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"), b"j").unwrap();
+        assert_eq!(resolve_kws_in_dir(&dir).as_deref(), Some(model_dir.as_path()));
+        assert_eq!(resolve_kws_in_dir(&model_dir).as_deref(), Some(model_dir.as_path()));
+        let _ = std::fs::remove_dir_all(dir);
+
+        let good_tar = "\
+drwxr-xr-x user/user 0 2024-01-01 00:00 sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/
+-rw-r--r-- user/user 123 2024-01-01 00:00 sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/tokens.txt
+-rw-r--r-- user/user 456 2024-01-01 00:00 sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/encoder.int8.onnx";
+        assert!(validate_tar_listing(good_tar).is_ok());
+
+        for bad in [
+            "",
+            "-rw-r--r-- u/u 1 2024-01-01 00:00 ../escape.txt",
+            "-rw-r--r-- u/u 1 2024-01-01 00:00 /etc/passwd",
+            "lrwxrwxrwx u/u 0 2024-01-01 00:00 model/link -> /etc/passwd",
+            "hrw-r--r-- u/u 0 2024-01-01 00:00 model/hard link to /etc/passwd",
+            "crw-r--r-- u/u 0 2024-01-01 00:00 dev/null",
+        ] {
+            assert!(validate_tar_listing(bad).is_err(), "should reject: {bad}");
+        }
+    }
+
+    #[test]
+    fn pill_download_kws_capability_is_main_only() {
+        let caps = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        let default_json = std::fs::read_to_string(caps.join("default.json")).unwrap();
+        let chat_json = std::fs::read_to_string(caps.join("light-chat.json")).unwrap();
+        let quick_json = std::fs::read_to_string(caps.join("quick.json")).unwrap();
+        assert!(default_json.contains("allow-pill-download-kws"));
+        assert!(!chat_json.contains("allow-pill-download-kws"));
+        assert!(!quick_json.contains("allow-pill-download-kws"));
+        // Voice fix commands must be completely gone from every capability file.
+        for text in [&default_json, &chat_json, &quick_json] {
+            assert!(!text.contains("allow-voice-fix"));
+            assert!(!text.contains("allow-fix-dictation"));
+        }
     }
 
     #[test]

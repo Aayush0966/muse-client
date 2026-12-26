@@ -2,6 +2,8 @@
 
 Controlled by muse-client's Rust backend over newline-delimited JSON on stdin/stdout.
 Zero local LLM/agent logic lives here: Muse is the sole brain.
+Minimal text-only UI: replies stay hidden until clicked; Kokoro TTS lazy-loads on wake/speak
+and unloads cleanly on sleep so idle RAM stays near zero.
 """
 import ctypes
 import json
@@ -31,11 +33,11 @@ from protocol import (  # noqa: E402
     visibility_event,
 )
 
-W, H = 680, 560
+W, H = 680, 520
 
 
 def end_child(child, sync=False):
-    """Terminate a child process cleanly. Runs synchronously when `sync=True` (e.g. shutdown)."""
+    """Terminate a child process cleanly. Runs synchronously when `sync=True` (e.g. shutdown/sleep)."""
     if child is None or child.poll() is not None:
         return
 
@@ -93,7 +95,7 @@ def bindings():
 
 
 class Runtime:
-    """Bridges Dialog, stdin/stdout JSON protocol, Nemotron ASR, Kokoro TTS, and PipeWire echo-cancel."""
+    """Bridges Dialog, stdin/stdout JSON protocol, Nemotron ASR, lazy Kokoro TTS, and PipeWire echo-cancel."""
 
     def __init__(
         self,
@@ -127,6 +129,7 @@ class Runtime:
         self.ears_active = False
         self.voice_active = False
         self.echo_active = False
+        self.kws_active = False
         self.waiting = []
         self.playing = False
         self.turn = 0
@@ -134,6 +137,7 @@ class Runtime:
         self._config_received = False
         self._voice_boot_pending = False
         self._voice_started = False
+        self._echo_ready = False
 
         # Visibility state shared between Runtime (headless/testable) and GTK Surface.
         self.visible = None
@@ -144,7 +148,6 @@ class Runtime:
         self.on_show = lambda panel: None
         self.on_hide = lambda: None
         self.on_visibility = lambda visible: None
-        self.on_accounts = lambda: None
 
     # Protocol emission (Dialog `io` interface)
 
@@ -159,6 +162,21 @@ class Runtime:
     def select_account(self, account_id):
         self.dialog.select_account(account_id)
         self.emit(select_account_event(account_id))
+
+    def on_wake(self):
+        """Lazily wake on-demand ASR (if in KWS mode) and Kokoro TTS."""
+        if self.closed or not self.cfg["voice_enabled"]:
+            return
+        if self.kws_active:
+            self._send_mic_ctrl("W")
+        if not self.speech_mod.status() and (self._echo_ready or self.voice_mod.status()):
+            self._start_tts()
+
+    def on_sleep(self):
+        """Unload BOTH on-demand Nemotron ASR (702 MB) and Kokoro TTS (259 MB) on sleep."""
+        if self.kws_active:
+            self._send_mic_ctrl("S")
+        self._stop_tts(sync=True)
 
     def should_be_visible(self):
         if self.panel_open or self.dialog.is_engaged():
@@ -179,13 +197,30 @@ class Runtime:
     def tick(self):
         was_open = bool(self.dialog.open)
         self.dialog.tick()
-        # Once a wake session finishes and goes to sleep, clear any earlier manual_show pin.
         if was_open and not self.dialog.open and not self.panel_open and self.cfg["auto_hide"]:
             self.manual_show = False
         self.sync_visibility()
 
+    def on_click(self):
+        """User clicked the pill: toggle minimal reply text (if any), else toggle minimal input."""
+        if self.dialog.approvals:
+            return
+        if self.dialog.card is not None:
+            self.dialog.card = None
+            if self.cfg["auto_hide"] and not self.dialog.busy and not self.dialog.talking:
+                self.manual_show = False
+        elif self.panel_open:
+            self.panel_open = False
+            if self.cfg["auto_hide"] and not self.dialog.busy and not self.dialog.talking:
+                self.manual_show = False
+        elif self.dialog.last_reply is not None:
+            self.dialog.reveal_reply()
+        else:
+            self.panel_open = True
+        self.sync_visibility()
+
     def dismiss_idle(self):
-        """Close panel/card and, when auto_hide is on and idle, hide without stopping Nemotron."""
+        """Close expanded view and, when auto_hide is on and idle, hide without stopping Nemotron."""
         self.panel_open = False
         self.dialog.card = None
         if self.cfg["auto_hide"]:
@@ -206,8 +241,11 @@ class Runtime:
         voice_reason = "" if voice_ok else (
             "Voice disabled in settings" if not self.cfg["voice_enabled"] else (self.voice_reason or speech_status)
         )
+        kws_dir = self.voice_mod.kws_path() if hasattr(self.voice_mod, "kws_path") else ""
+        kws_ok = bool(ears_ok and kws_dir)
         self.ears_active = ears_ok
         self.voice_active = voice_ok
+        self.kws_active = kws_ok
         self.emit(
             ready_event(
                 ears=ears_ok,
@@ -217,6 +255,8 @@ class Runtime:
                 voice_reason=voice_reason,
                 voice_path=self.speech_mod.voice_path(),
                 echo_cancel=self.echo_active,
+                kws=kws_ok,
+                kws_path=kws_dir,
             )
         )
 
@@ -297,8 +337,6 @@ class Runtime:
             self.sync_visibility()
         else:
             self.dialog.handle_backend(msg)
-            if kind == "accounts":
-                self.on_accounts()
             if self.dialog.is_engaged():
                 self.manual_hide = False
             self.sync_visibility()
@@ -336,16 +374,22 @@ class Runtime:
                 self.emit_ready()
         self.sync_visibility()
 
-    # Voice stack (echo-cancel + Nemotron ASR + Kokoro TTS)
+    # Voice stack: Nemotron ears + echo-cancel at startup; Kokoro TTS lazy-loaded on wake/speak only!
 
     def _start_voice_stack(self):
         self._voice_started = True
+        self._echo_ready = False
         self.voice_gen += 1
         gen = self.voice_gen
 
+        if not self.speech_mod.status():
+            self.voice_reason = ""
+        else:
+            self.voice_reason = self.speech_mod.status()
+
         if not self.voice_mod.status():
-            # Start echo-cancel first so both voice.py (MUSE_PILL_SOURCE) and speech.py (MUSE_PILL_SINK)
-            # inherit the virtual PipeWire echo-cancel devices.
+            # Start echo-cancel before voice.py (and before any later lazy speech.py spawn)
+            # so both inherit MUSE_PILL_SOURCE and MUSE_PILL_SINK.
             def boot_ears():
                 clean_mic = self.echo.start()
                 self.loop.idle_add(self._listen, gen, clean_mic)
@@ -354,16 +398,39 @@ class Runtime:
         else:
             self.deaf = self.voice_mod.status()
             self.dialog.awake = 0
-            if not self.speech_mod.status():
-                self.voice_reason = ""
-                self._start_tts()
-            else:
-                self.voice_reason = self.speech_mod.status()
+            self._echo_ready = True
             self.emit_ready()
+
+    def _stop_tts(self, sync=True):
+        """Unload Kokoro TTS cleanly (frees ~259 MB RSS while idle)."""
+        self.hush()
+        tts = self.tts
+        self.tts = None
+        self.playing = False
+        self.waiting.clear()
+        if tts is not None and tts.poll() is None:
+            if sync:
+                try:
+                    tts.terminate()
+                except OSError:
+                    pass
+                try:
+                    tts.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        tts.kill()
+                        tts.wait(timeout=1.0)
+                    except (ProcessLookupError, subprocess.TimeoutExpired, OSError):
+                        pass
+                except (ProcessLookupError, OSError):
+                    pass
+            else:
+                end_child(tts, sync=False)
 
     def _stop_voice_stack(self, sync=False):
         self.voice_gen += 1
         self._voice_started = False
+        self._echo_ready = False
         self.hush()
         mic, tts = self.mic, self.tts
         self.mic = None
@@ -400,13 +467,10 @@ class Runtime:
         if self.closed or gen != self.voice_gen or not self.cfg["voice_enabled"]:
             self.echo.stop()
             return False
+        self._echo_ready = True
         self.echo_active = bool(clean_mic)
         self.dialog.clean_mic = bool(clean_mic)
-        if not self.speech_mod.status():
-            self.voice_reason = ""
-            self._start_tts()
-        else:
-            self.voice_reason = self.speech_mod.status()
+        # Do NOT spawn speech.py (Kokoro) here while asleep — it lazy-loads on wake/speak.
         try:
             cmd = self.voice_mod.command()
             self.mic = subprocess.Popen(
@@ -462,8 +526,15 @@ class Runtime:
             self.level = float(value)
         elif topic == "ready":
             self.deaf = ""
+            self.kws_active = value == "kws"
             self.dialog.awake = self.cfg["awake_secs"]
+            if self.kws_active and (self.dialog.attentive() or self.dialog.approvals):
+                self._send_mic_ctrl("W")
             self.emit_ready()
+        elif topic == "wake":
+            self.dialog.wake()
+            self.manual_hide = False
+            self.sync_visibility()
         elif topic in ("partial", "final"):
             was_engaged = self.dialog.is_engaged()
             self.dialog.heard(str(value), partial=(topic == "partial"))
@@ -577,14 +648,17 @@ class Runtime:
         self.auto_muted = bool(on)
         self._apply_mic_mute()
 
-    def _apply_mic_mute(self):
+    def _send_mic_ctrl(self, byte_str):
         if self.mic and self.mic.poll() is None:
-            muted = self.user_muted or self.auto_muted
             try:
-                self.mic.stdin.write("0" if muted else "1")
+                self.mic.stdin.write(byte_str)
                 self.mic.stdin.flush()
             except (OSError, ValueError):
                 pass
+
+    def _apply_mic_mute(self):
+        muted = self.user_muted or self.auto_muted
+        self._send_mic_ctrl("0" if muted else "1")
 
 
 def run():
@@ -599,13 +673,13 @@ def run():
 
     import kit
     from island import HEAD, Face
-    from kit import Glyph, Island, Rows, Scroll, box, button, label, tool
+    from kit import Island, Rows, Scroll, box, button, label
 
     class Surface(Gtk.ApplicationWindow):
         def __init__(self, app, runtime):
             screen = app.screen()
             self.wide = min(W, screen[0])
-            self.tall = max(400, min(H, screen[1] - 30))
+            self.tall = max(360, min(H, screen[1] - 30))
             super().__init__(
                 application=app,
                 title="Muse",
@@ -630,15 +704,14 @@ def run():
             self.keyboard = False
             self.grab = False
             self.told = ()
-            self.accounts_sig = None
             self.region = None
             self.last = time.monotonic()
 
             self.island = Island(self.face, self.wide, self.tall)
             for name, view, width in (
-                ("ask", self.build_ask(), 450),
-                ("card", self.build_card(), 420),
-                ("panel", self.build_panel(), 460),
+                ("ask", self.build_ask(), 440),
+                ("card", self.build_card(), 400),
+                ("panel", self.build_panel(), 420),
             ):
                 self.island.add(name, view, width)
 
@@ -659,8 +732,7 @@ def run():
             runtime.on_show = self.handle_show
             runtime.on_hide = self.handle_hide
             runtime.on_visibility = self.apply_visibility
-            runtime.on_accounts = self.rebuild_accounts
-            # Background timer keeps auto-hide sleep/card timers running even while hidden/unmapped.
+            # Background timer keeps auto-hide sleep timers running even while hidden/unmapped.
             GLib.timeout_add(250, self._bg_tick)
 
         @staticmethod
@@ -669,87 +741,38 @@ def run():
             return box(True, 0, head, box(True, gap, *children), css=["sheet"])
 
         def build_ask(self):
+            """Destructive approval card: exact command text + minimal Allow / Deny only."""
             self.ask_badge = label("", "badge", wrap=False)
             self.ask_badge.set_visible(False)
-            self.danger_banner = label("Destructive action — verify carefully before allowing", "danger-banner", width=44)
-            self.danger_banner.set_visible(False)
             self.ask_title = label("", "serif", "question", width=34)
-            self.ask_meta = label("", "hint", wrap=False, lines=1)
             self.ask_detail = label("", "mono", width=48, select=True)
             self.ask_detail_wrap = box(True, 0, self.ask_detail, css=["detail-box"])
             self.ask_detail_scroll = Scroll(self.ask_detail_wrap, 130)
             self.btn_allow = button("Allow", lambda: self.d.verdict(True, always=False), "primary")
             self.btn_deny = button("Deny", lambda: self.d.verdict(False, always=False), "quiet")
-            self.btn_always = button("Always", lambda: self.d.verdict(True, always=True), "quiet")
-            self.btn_always.set_visible(False)
-            self.ask_buttons = box(False, 10, self.btn_allow, self.btn_deny, self.btn_always)
-            self.ask_hint = label("", "hint", width=48)
+            self.ask_buttons = box(False, 10, self.btn_allow, self.btn_deny)
             return self.view(
-                self.danger_banner,
                 self.ask_title,
-                self.ask_meta,
                 self.ask_detail_scroll,
                 self.ask_buttons,
-                self.ask_hint,
                 gap=10,
                 tools=(self.ask_badge,),
             )
 
         def build_card(self):
+            """Click-revealed reply view: ONLY the clean clamped reply text, zero buttons/chrome."""
             self.card_text = label("", "words", width=44, lines=3, select=True)
-            self.card_tokens = label("", "token-pill", wrap=False, lines=1)
-            self.card_tokens.set_halign(Gtk.Align.START)
-            self.card_tokens.set_visible(False)
-            self.card_open = button("Open in Muse", self.open_card_in_muse, "open-muse")
-            self.card_reply = button("Reply", self.open_panel_from_card, "quiet")
-            footer = box(False, 8, self.card_open, self.card_reply)
-            return self.view(
-                self.card_text,
-                self.card_tokens,
-                footer,
-                gap=10,
-                tools=(tool("close", self.dismiss_card, "Dismiss"),),
-            )
+            return self.view(self.card_text, gap=0)
 
         def build_panel(self):
-            self.chips = box(False, 6, css=["chips"])
-            self.chips_scroll = Gtk.ScrolledWindow(
-                hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
-                vscrollbar_policy=Gtk.PolicyType.NEVER,
-                propagate_natural_height=True,
-                child=self.chips,
-            )
-            self.chips_scroll.set_visible(False)
-            self.talk = Rows(10)
+            """Minimal text-only input view (opened explicitly): conversation text + bare input."""
+            self.talk = Rows(8)
             self.talk.set_valign(Gtk.Align.END)
-            self.scroll = Scroll(self.talk, 210, 48)
+            self.scroll = Scroll(self.talk, 180, 36)
             self.scroll.get_vadjustment().connect("changed", self.newest)
-
             self.entry = Gtk.Entry(placeholder_text="Ask Muse…", hexpand=True)
             self.entry.connect("activate", lambda *_: self.submit())
-            self.go = tool("up", self.submit, "Send", "primary", "icon")
-            self.halt = button("Stop", self.d.stop, "quiet")
-            self.halt.set_visible(False)
-            self.where = label("", "hint", wrap=False, lines=1)
-
-            self.mute_glyph = Glyph("mic")
-            self.mute_btn = button("", self.r.toggle_mute, "icon", tip="Mute microphone", child=self.mute_glyph)
-            self.open_btn = tool("external", lambda: self.r.open_app(self.d.active_account), "Open in Muse")
-            return self.view(
-                self.chips_scroll,
-                self.scroll,
-                box(False, 8, self.entry, self.halt, self.go),
-                self.where,
-                gap=10,
-                tools=(self.mute_btn, self.open_btn, tool("close", self.close_panel, "Close")),
-            )
-
-        def open_card_in_muse(self):
-            if self.d.card:
-                _, _, _, acc, sess, _ = self.d.card
-                self.r.open_app(acc or self.d.active_account, sess)
-            else:
-                self.r.open_app(self.d.active_account)
+            return self.view(self.scroll, self.entry, gap=10)
 
         def line_widget(self, who, text):
             if who == "you":
@@ -761,50 +784,28 @@ def run():
                 w.set_halign(Gtk.Align.START)
             return w
 
-        def rebuild_accounts(self):
-            sig = (
-                self.d.active_account,
-                tuple((a["id"], a["label"], a.get("busy", False)) for a in self.d.accounts),
-            )
-            if sig == self.accounts_sig:
-                return
-            self.accounts_sig = sig
-            while (child := self.chips.get_first_child()) is not None:
-                self.chips.remove(child)
-            if not self.d.accounts:
-                self.chips_scroll.set_visible(False)
-                return
-            for acc in self.d.accounts:
-                acc_id = acc["id"]
-                text = acc["label"] + (" ·" if acc.get("busy") else "")
-                cls = ["chip", "active"] if acc_id == self.d.active_account else ["chip"]
-                self.chips.append(button(text, lambda aid=acc_id: self.r.select_account(aid), *cls))
-            self.chips_scroll.set_visible(True)
-
         def still(self):
             return self.r.cfg["reduced_motion"] or not self.gtk.get_property("gtk-enable-animations")
 
         def want(self):
             if self.d.approvals:
                 return "ask"
+            if self.d.card is not None:
+                return "card"
             if self.r.panel_open:
                 return "panel"
-            return "card" if self.d.card else None
+            return None
 
         def head(self, view, mode):
             if view == "ask":
                 item = self.d.current_approval
                 return ("Destructive action" if (item and item.destructive) else "May I?"), True
-            if view == "card" and self.d.card:
-                return self.d.card[0] or "Muse", True
+            if view == "card":
+                return "", False
             if mode == "working":
                 return self.d.step or "Thinking", False
-            if view == "panel":
-                if mode == "listening":
-                    return "Listening", False
-                if mode == "speaking":
-                    return "Talking", False
-                return self.d._account_label(self.d.active_account), True
+            if mode == "listening" and self.d.partial:
+                return self.d.partial, False
             return "", False
 
         def refresh(self):
@@ -812,15 +813,7 @@ def run():
             item = d.current_approval
             self.island.danger = bool(item and item.destructive)
             if view == "ask" and item:
-                self.danger_banner.set_visible(item.destructive)
                 self.ask_title.set_label(item.title)
-                meta_parts = []
-                if item.account:
-                    meta_parts.append(d._account_label(item.account))
-                if item.tool:
-                    meta_parts.append(item.tool)
-                self.ask_meta.set_label(" · ".join(meta_parts))
-                self.ask_meta.set_visible(bool(meta_parts))
                 self.ask_detail.set_label(item.detail)
                 self.ask_detail_scroll.set_visible(bool(item.detail))
                 if item.destructive:
@@ -829,56 +822,19 @@ def run():
                 else:
                     self.btn_allow.remove_css_class("danger")
                     self.btn_allow.add_css_class("primary")
-                show_always = (item.session or item.always) and not item.destructive
-                self.btn_always.set_visible(show_always)
-                if show_always:
-                    self.btn_always.set_child(Gtk.Label(label="This session" if item.session else "Always"))
                 if len(d.approvals) > 1:
                     self.ask_badge.set_label(f"1 of {len(d.approvals)}")
                     self.ask_badge.set_visible(True)
                 else:
                     self.ask_badge.set_visible(False)
-                if self.r.ears_active and not self.r.user_muted:
-                    self.ask_hint.set_label("Say “yes” or “no”, or click Allow / Deny.")
-                else:
-                    self.ask_hint.set_label("Click Allow or Deny.")
-            elif view == "card" and d.card:
-                _, text, is_err, _, _, tok_label = d.card
+            elif view == "card" and d.card is not None:
+                text, is_err = d.card
                 self.card_text.set_label(text)
                 if is_err:
                     self.card_text.add_css_class("went-wrong")
                 else:
                     self.card_text.remove_css_class("went-wrong")
-                if tok_label:
-                    self.card_tokens.set_label(tok_label)
-                    self.card_tokens.set_visible(True)
-                else:
-                    self.card_tokens.set_visible(False)
             elif view == "panel":
-                self.rebuild_accounts()
-                self.halt.set_visible(d.busy)
-                self.go.set_visible(not d.busy)
-                self.mute_btn.set_visible(self.r.ears_active)
-                self.mute_glyph.set_kind("mic-off" if self.r.user_muted else "mic")
-                if self.r.user_muted:
-                    self.mute_btn.add_css_class("muted-on")
-                    self.mute_btn.set_tooltip_text("Unmute microphone")
-                else:
-                    self.mute_btn.remove_css_class("muted-on")
-                    self.mute_btn.set_tooltip_text("Mute microphone")
-                if d.busy and d.step:
-                    status_line = d.step
-                elif d.token_label:
-                    status_line = d.token_label
-                elif not self.r.cfg["voice_enabled"]:
-                    status_line = "Voice off · Typing only"
-                elif not self.r.ears_active:
-                    status_line = f"{self.r.deaf or 'Voice unavailable'} · Typing only"
-                elif self.r.user_muted:
-                    status_line = "Microphone muted · Typing only"
-                else:
-                    status_line = "Hands-free ready · Say “Hey Nova” or type"
-                self.where.set_label(status_line)
                 self.draw_lines()
 
             if self.island.show(view) and view == "panel":
@@ -906,12 +862,7 @@ def run():
             return False
 
         def draw_lines(self):
-            default_line = (
-                ("muse", "Say “Hey Nova”, or type to Muse.")
-                if (self.r.ears_active and not self.r.user_muted)
-                else ("muse", "Type to Muse, or click Open in Muse.")
-            )
-            now = tuple(self.d.lines)[-14:] or (default_line,)
+            now = tuple(self.d.lines)[-10:]
             if now != self.told:
                 same = next((k for k in range(min(len(now), len(self.told)), 0, -1) if self.told[-k:] == now[:k]), 0)
                 for _ in range(len(self.told) - same):
@@ -921,14 +872,16 @@ def run():
                 fresh = [self.line_widget(who, text) for who, text in now[same:]]
                 for w in fresh:
                     self.talk.append(w)
-                if self.told:
+                if self.told and fresh:
                     self.talk.arrive(*fresh)
                 self.told = now
+            self.scroll.set_visible(bool(now))
 
         def submit(self):
             text = self.entry.get_text().strip()
             if text:
                 self.entry.set_text("")
+                self.r.panel_open = False
                 self.d.typed(text)
                 self.r.sync_visibility()
 
@@ -941,23 +894,9 @@ def run():
             self.island.set_cursor_from_name("pointer" if on else None)
 
         def toggle(self):
-            self.d.card = None
-            self.r.panel_open = self.grab = not self.r.panel_open
-            if not self.r.panel_open and self.r.cfg["auto_hide"]:
-                self.r.dismiss_idle()
-            else:
-                self.r.sync_visibility()
-
-        def close_panel(self):
-            self.r.dismiss_idle()
-
-        def open_panel_from_card(self):
-            self.d.card = None
-            self.r.panel_open = self.grab = True
-            self.r.sync_visibility()
-
-        def dismiss_card(self):
-            self.r.dismiss_idle()
+            self.r.on_click()
+            if self.r.panel_open:
+                self.grab = True
 
         def handle_show(self, open_panel):
             if open_panel:

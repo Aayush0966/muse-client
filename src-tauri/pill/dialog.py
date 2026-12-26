@@ -6,12 +6,15 @@ Pure standard library (no audio, no GTK, no desktop calls) so all of it is unit-
   speak(text)                 — speak a reply via Kokoro TTS (or no-op if unavailable)
   hush()                      — immediately cut active TTS playback
   open_app(account, session)  — bring muse-client main window to the front on that session
+Optional lifecycle hooks on `io`:
+  on_wake()                   — called when a voice session wakes / sends a request (e.g. lazy TTS)
+  on_sleep()                  — called when the session sleeps (e.g. unload Kokoro TTS to free RAM)
 """
 import re
 import time
 from collections import deque
 
-from protocol import approval_event, format_token_summary, say_event, session_end_event, stop_event
+from protocol import approval_event, say_event, session_end_event, stop_event
 
 NAME = r"(?:nova|novah|nover|nova's|no va|ha?nova)"
 CALL = r"(?:hey|hay|he|hi|hello|okay|ok)[,!. ]+"
@@ -217,8 +220,9 @@ class Dialog:
         self.held_at = 0.0
         self.nudged = False
         self.quiet_from = 0.0
-        self.card = None        # (title, text, error_bool, account, session, token_label)
-        self.card_until = 0.0
+        # Reply text is NEVER auto-shown; stored in `last_reply` and shown in `card` ONLY on user click.
+        self.last_reply = None  # (text, error_bool)
+        self.card = None        # (text, error_bool) — set ONLY when user explicitly clicks pill
         self.lines = deque(maxlen=40)   # (who, text): "you", "muse", "error"
         self.reply = ""
         self.problem = False
@@ -228,9 +232,6 @@ class Dialog:
         self.current_session = None
         self.last_session = None
         self.session_active = False
-        self.token_summary = None
-        self.token_label = ""
-        self._shown_summary_key = None
 
     @property
     def current_approval(self):
@@ -257,7 +258,19 @@ class Dialog:
         return self.now() < self.open
 
     def stay(self):
+        was_awake = self.attentive()
         self.open = self.now() + (self.awake or 9)
+        if not was_awake:
+            hook = getattr(self.io, "on_wake", None)
+            if callable(hook):
+                hook()
+
+    def wake(self):
+        """Instant wake triggered by tiny KWS spotter ('Hey Nova')."""
+        if self.state != "idle":
+            return
+        self.hush()
+        self.stay()
 
     def end_session(self):
         """Notify Rust that the current pill session has ended so the next wake starts a fresh chat."""
@@ -274,7 +287,22 @@ class Dialog:
         self.held = ""
         self.partial = ""
         self.glow = 0.0
+        self.card = None
+        self.last_reply = None
         self.end_session()
+        hook = getattr(self.io, "on_sleep", None)
+        if callable(hook):
+            hook()
+
+    def reveal_reply(self):
+        """Toggle displaying `last_reply` on click. Returns True if reply card is now open."""
+        if self.card is not None:
+            self.card = None
+            return False
+        if self.last_reply is not None:
+            self.card = self.last_reply
+            return True
+        return False
 
     def is_engaged(self):
         """True whenever the pill has live UI/voice activity and should be visible under auto_hide."""
@@ -289,20 +317,10 @@ class Dialog:
         )
 
     def tick(self):
-        card_expired = False
-        if self.card and self.card_until:
-            if self.talking or self.busy:
-                # Keep the reply/summary card readable while TTS is still speaking.
-                self.card_until = max(self.card_until, self.now() + 5.0)
-            elif self.now() > self.card_until:
-                self.card = None
-                card_expired = True
-        if self.open and (self.busy or self.talking or self.approvals):
+        if self.open and (self.busy or self.talking or self.approvals or self.card is not None):
             self.stay()
         elif self.open and not self.attentive():
             self.sleep()
-        elif card_expired and not self.busy and not self.talking and not self.approvals and not self.attentive():
-            self.end_session()
         if self.held and not self.talking and self.now() - self.held_at > 4.0:
             if unfinished(self.held) < 2:
                 text, self.held = self.held, ""
@@ -310,11 +328,6 @@ class Dialog:
             elif not self.nudged:
                 self.nudged = True
                 self.say("Go on, I'm listening.", remember=False)
-
-    def display(self, title, text, seconds=10, error=False, account=None, session=None, token_label=""):
-        compact = clamp_pill_text(text)
-        self.card = (title, compact, error, account, session, token_label or "")
-        self.card_until = self.now() + seconds if seconds else 0.0
 
     # Talking
 
@@ -446,6 +459,7 @@ class Dialog:
 
     def request(self, text, via="voice"):
         self.card = None
+        self.last_reply = None
         self.busy = True
         self.session_active = True
         self.problem = False
@@ -558,14 +572,8 @@ class Dialog:
                 if label:
                     compact_err = clamp_pill_text(label)
                     self.lines.append(("error", compact_err))
-                    self.display(
-                        "Something went wrong",
-                        compact_err,
-                        seconds=10,
-                        error=True,
-                        account=msg.get("account"),
-                        session=self.current_session or self.last_session,
-                    )
+                    # Store error for click-to-reveal without auto-popping a card.
+                    self.last_reply = (compact_err, True)
             else:
                 self.busy = False
                 self.step = ""
@@ -577,16 +585,6 @@ class Dialog:
             stopped = bool(msg.get("stopped", False))
             is_error = bool(msg.get("error", False))
             text = str(msg.get("text") or "").strip()
-            account = msg.get("account") or self.active_account
-            session = msg.get("session") or self.current_session or self.last_session
-            tokens = msg.get("tokens")
-            tok_label = ""
-            if isinstance(tokens, dict):
-                tok_label = format_token_summary(tokens)
-                if tok_label:
-                    self.token_summary = tokens
-                    self.token_label = tok_label
-                    self._shown_summary_key = (session, int(tokens.get("total_tokens") or 0))
             self.problem = is_error
             if stopped:
                 self.glow = 0.0
@@ -595,26 +593,8 @@ class Dialog:
             if text:
                 compact = clamp_pill_text(text)
                 self.lines.append(("error" if is_error else "muse", compact))
-                title = "That did not work" if is_error else self._account_label(account)
-                self.display(
-                    title,
-                    compact,
-                    seconds=10 if len(compact) <= 120 else 13,
-                    error=is_error,
-                    account=account,
-                    session=session,
-                    token_label=tok_label,
-                )
-            elif tok_label:
-                self.display(
-                    self._account_label(account),
-                    "Done.",
-                    seconds=6,
-                    error=is_error,
-                    account=account,
-                    session=session,
-                    token_label=tok_label,
-                )
+                # Store for click-to-reveal ONLY; never auto-expand reply card or show tokens.
+                self.last_reply = (compact, is_error)
             if "speak" in msg and msg["speak"] is not None:
                 to_speak = str(msg["speak"]).strip()
             else:
@@ -626,33 +606,10 @@ class Dialog:
                 else:
                     self.say(to_speak)
         elif kind == "session_summary":
-            session = msg.get("session") or self.current_session or self.last_session
-            if session:
-                self.last_session = str(session)
-            tok_label = format_token_summary(msg)
-            if not tok_label:
-                return
-            self.token_summary = dict(msg)
-            self.token_label = tok_label
-            total = int(msg.get("total_tokens") or 0)
-            summary_key = (session, total)
-            if self.card is not None:
-                # Attach updated token summary to the currently visible card without re-popping.
-                title, text, err, acc, card_sess, _ = self.card
-                self.card = (title, text, err, acc, card_sess or session, tok_label)
-                self._shown_summary_key = summary_key
-            elif summary_key != self._shown_summary_key and total > 0:
-                self._shown_summary_key = summary_key
-                account = msg.get("account") or self.active_account
-                self.display(
-                    "Session complete",
-                    tok_label,
-                    seconds=4.5,
-                    error=False,
-                    account=account,
-                    session=session,
-                    token_label="",
-                )
+            # Accepted silently for protocol backward compatibility; never rendered on the pill.
+            session = msg.get("session")
+            if isinstance(session, str) and session.strip():
+                self.last_session = session.strip()
         elif kind == "approval":
             if "id" not in msg:
                 return
@@ -668,6 +625,9 @@ class Dialog:
             self.approvals.append(item)
             self.lines.append(("muse", f"Approve: {item.title}"))
             if was_empty:
+                hook = getattr(self.io, "on_wake", None)
+                if callable(hook):
+                    hook()
                 self._announce_approval(item)
         elif kind == "approval_cleared":
             target = msg.get("id")

@@ -57,7 +57,6 @@ mod shell;
 mod tabs;
 mod tray;
 mod update;
-mod voice_fix;
 mod workflows;
 
 use std::collections::{HashMap, HashSet};
@@ -1230,7 +1229,6 @@ pub fn run() {
         .manage(gateway::call::VoiceCalls::default())
         .manage(meet::Meetings::default())
         .manage(pill::Pill::default())
-        .manage(voice_fix::VoiceFix::default())
         .manage(workflows::Workflows::default())
         // Widgets load from widget://, not srcdoc: a srcdoc document
         // inherits the window's policy (no inline scripts) and stays
@@ -1448,11 +1446,7 @@ pub fn run() {
             pill::pill_config_set,
             pill::pill_toggle,
             pill::pill_restart,
-            voice_fix::voice_fix_status,
-            voice_fix::voice_fix_config_set,
-            voice_fix::voice_fix_pull,
-            voice_fix::voice_fix_pull_cancel,
-            voice_fix::fix_dictation
+            pill::pill_download_kws,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

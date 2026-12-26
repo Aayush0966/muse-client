@@ -517,11 +517,12 @@ class GracefulDegradationAndDiscoveryTests(unittest.TestCase):
             s.step(100.0, 0.016, frequency=19, damping=0.8)
         self.assertAlmostEqual(s.x, 100.0, delta=0.5)
 
-    def test_echo_starts_before_speech_so_sink_is_inherited_and_same_pgid(self):
+    def test_echo_starts_before_speech_and_kokoro_is_lazy_loaded_and_unloaded_on_sleep(self):
         events = []
-        done = threading.Event()
+        mic_ready = threading.Event()
         seen_sink = []
         popen_kwargs = []
+        spawned = {}
 
         class BlockingStdout:
             def __init__(self, stop_evt):
@@ -558,6 +559,9 @@ class GracefulDegradationAndDiscoveryTests(unittest.TestCase):
             def kill(self):
                 self.terminated = True
                 self._stop.set()
+
+            def send_signal(self, sig):
+                pass
 
         class ReadyVoice:
             @staticmethod
@@ -600,14 +604,17 @@ class GracefulDegradationAndDiscoveryTests(unittest.TestCase):
 
         def fake_popen(cmd, **kwargs):
             popen_kwargs.append((cmd[0], kwargs))
+            proc = FakeProc(cmd[0])
+            spawned[cmd[0]] = proc
             if cmd[0] == "fake-speech":
                 events.append("speech.spawn")
                 seen_sink.append(os.environ.get("MUSE_PILL_SINK"))
             elif cmd[0] == "fake-voice":
                 events.append("voice.spawn")
-                done.set()
-            return FakeProc(cmd[0])
+                mic_ready.set()
+            return proc
 
+        now = [100.0]
         buf = io.StringIO()
         loop = FakeLoop()
         try:
@@ -615,23 +622,38 @@ class GracefulDegradationAndDiscoveryTests(unittest.TestCase):
                 rt = pill.Runtime(
                     loop=loop,
                     writer=protocol.Writer(buf),
+                    clock=lambda: now[0],
                     voice_backend=ReadyVoice,
                     speech_backend=ReadySpeech,
                     echo_cls=TrackingEcho,
                 )
                 rt.start(watch_stdin=False)
-                self.assertTrue(done.wait(timeout=2.0), "voice stack did not finish booting")
+                self.assertTrue(mic_ready.wait(timeout=2.0), "mic did not start")
 
-                self.assertEqual(events, ["echo.start", "speech.spawn", "voice.spawn"])
+                # Idle startup: echo + voice started, Kokoro speech.py is NOT spawned (0 MB idle RAM)!
+                self.assertEqual(events, ["echo.start", "voice.spawn"])
+                self.assertIsNone(rt.tts)
+
+                # Wake word lazily spawns Kokoro with MUSE_PILL_SINK inherited & same process group!
+                rt._from_mic(rt.mic, ["final", "Hey Nova check status"])
+                self.assertEqual(events, ["echo.start", "voice.spawn", "speech.spawn"])
                 self.assertEqual(seen_sink, ["muse_pill_voice"])
+                self.assertIsNotNone(rt.tts)
                 for name, kw in popen_kwargs:
                     self.assertFalse(kw.get("start_new_session", False), f"{name} must stay in pill process group")
 
-                mic_proc, tts_proc = rt.mic, rt.tts
-                rt.close()
-                # Close must synchronously terminate and wait on both child processes
-                self.assertTrue(mic_proc.terminated and mic_proc.waited)
+                tts_proc = rt.tts
+                # Going to sleep synchronously terminates and reaps Kokoro TTS while keeping mic alive!
+                rt.handle_stdin({"t": "reply", "text": "All good.", "speak": ""})
+                now[0] += 35.0
+                rt.tick()
+                self.assertIsNone(rt.tts)
                 self.assertTrue(tts_proc.terminated and tts_proc.waited)
+                self.assertIsNotNone(rt.mic)
+
+                mic_proc = rt.mic
+                rt.close()
+                self.assertTrue(mic_proc.terminated and mic_proc.waited)
                 self.assertTrue(rt.echo.stopped)
         finally:
             os.environ.pop("MUSE_PILL_SINK", None)
@@ -794,7 +816,7 @@ class AutoHideCompactAndTokensTests(unittest.TestCase):
         self.assertEqual(rt.dialog.step, "Running: git status -sb")
         self.assertEqual(rt.dialog.current_session, "pill-42")
 
-        # Rust sends concise reply with token summary
+        # Rust sends concise reply with tokens -> reply MUST NOT auto-show card, tokens ignored!
         rt.handle_stdin({
             "t": "reply",
             "text": "Clean working tree on fix/pill-ux.",
@@ -810,14 +832,21 @@ class AutoHideCompactAndTokensTests(unittest.TestCase):
             },
         })
         self.loop.run_timeouts()
-        self.assertEqual(rt.dialog.card[5], "~1,440 tokens (1.2k in · 240 out · 1 tool)")
+        self.assertIsNone(rt.dialog.card)
+        self.assertEqual(rt.dialog.last_reply, ("Clean working tree on fix/pill-ux.", False))
 
-        # Open in Muse passes exact pill session id
+        # Clicking the pill reveals ONLY the clean reply text; clicking again hides it
+        rt.on_click()
+        self.assertEqual(rt.dialog.card, ("Clean working tree on fix/pill-ux.", False))
+        rt.on_click()
+        self.assertIsNone(rt.dialog.card)
+
+        # Open in Muse still passes exact pill session id (e.g. via voice "open muse")
         rt.open_app("work@example.com")
         open_events = [e for e in self._events() if e["t"] == "open_app"]
         self.assertEqual(open_events[-1], {"t": "open_app", "account": "work@example.com", "session": "pill-42"})
 
-        # Advance past card expiry + awake_secs quiet timeout -> emits session_end and auto-hides!
+        # Advance past awake_secs quiet timeout -> emits session_end and auto-hides!
         self.t += 35.0
         rt.tick()
         self.assertFalse(rt.visible)
@@ -871,7 +900,7 @@ class AutoHideCompactAndTokensTests(unittest.TestCase):
         self.assertNotIn("```", clamped)
         self.assertNotIn("https://", clamped)
 
-    def test_exact_command_preserved_on_approval_and_session_summary_toast(self):
+    def test_exact_command_preserved_on_approval_and_session_summary_ignored(self):
         rt = self._make_runtime()
         rt.start(watch_stdin=False)
         self.assertFalse(rt.visible)
@@ -895,8 +924,10 @@ class AutoHideCompactAndTokensTests(unittest.TestCase):
         self.assertTrue(rt.dialog.current_approval.destructive)
         rt.dialog.verdict(False)
         self.loop.run_timeouts()
+        rt.dismiss_idle()
+        self.assertFalse(rt.visible)
 
-        # Standalone session_summary displays briefly and auto-hides after timer
+        # session_summary MUST NEVER pop the pill or set a card!
         rt.handle_stdin({
             "t": "session_summary",
             "account": "work@example.com",
@@ -910,12 +941,260 @@ class AutoHideCompactAndTokensTests(unittest.TestCase):
             "estimated": True,
             "label": "~1.2k tokens · 900 in · 300 out · 2 tools",
         })
-        self.assertTrue(rt.visible)
-        self.assertIn("1.2k tokens", rt.dialog.card[1])
-        self.t += 6.0
-        rt.tick()
         self.assertFalse(rt.visible)
+        self.assertIsNone(rt.dialog.card)
         rt.close()
+
+
+class KwsTwoStageTests(unittest.TestCase):
+    def test_tokens_encoding_for_hey_nova_phrases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tokens_file = Path(tmp) / "tokens.txt"
+            tokens_file.write_text(
+                "<blk> 0\n▁HE 1\nY 2\n▁NO 3\nV 4\nA 5\n▁HI 6\n▁OKAY 7\n",
+                encoding="utf-8",
+            )
+            vocab = voice.load_vocab(tokens_file)
+            self.assertEqual(voice.encode_keyword_phrase("HEY NOVA", vocab), ["▁HE", "Y", "▁NO", "V", "A"])
+            self.assertEqual(voice.encode_keyword_phrase("HI NOVA", vocab), ["▁HI", "▁NO", "V", "A"])
+            self.assertEqual(voice.encode_keyword_phrase("OKAY NOVA", vocab), ["▁OKAY", "▁NO", "V", "A"])
+
+            kw_text = voice.build_keywords_text(voice.WAKE_PHRASES, tokens_file)
+            lines = kw_text.strip().splitlines()
+            self.assertEqual(lines[0], "▁HE Y ▁NO V A @HEY_NOVA")
+            self.assertEqual(lines[1], "▁HI ▁NO V A @HI_NOVA")
+            self.assertEqual(lines[2], "▁OKAY ▁NO V A @OKAY_NOVA")
+            # Ensure every non-@ token exists in vocab and @ tag has no whitespace
+            for line in lines:
+                parts = line.split()
+                self.assertTrue(parts[-1].startswith("@"))
+                for tok in parts[:-1]:
+                    self.assertIn(tok, vocab)
+
+    def test_kws_discovery_prefers_int8_and_selects_kws_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Fake ASR setup
+            py = root / "work/tools/scribe/.venv/bin/python"
+            py.parent.mkdir(parents=True)
+            py.write_text("#!/bin/sh\n")
+            asr = root / "work/tools/scribe/models/sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8"
+            asr.mkdir(parents=True)
+            for f in voice.FILES:
+                (asr / f).write_bytes(b"x")
+
+            # Without KWS: falls back cleanly to --mode asr
+            cmd_fallback = voice.command(home=root, xdg_data=root / ".local/share", env={})
+            self.assertIn("--mode", cmd_fallback)
+            self.assertEqual(cmd_fallback[cmd_fallback.index("--mode") + 1], "asr")
+            self.assertEqual(voice.kws_path(home=root, xdg_data=root / ".local/share", env={}), "")
+
+            # Install KWS model with both fp32 and int8 -> prefers int8 and selects --mode kws
+            kws = root / ".local/share/com.muse-client.app/kws/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+            kws.mkdir(parents=True)
+            (kws / "tokens.txt").write_text("<blk> 0\n")
+            for role in ("encoder", "decoder", "joiner"):
+                (kws / f"{role}-epoch-12.onnx").write_bytes(b"fp32")
+                (kws / f"{role}-epoch-12.int8.onnx").write_bytes(b"int8")
+
+            picked = voice.kws_files(kws)
+            self.assertIsNotNone(picked)
+            _, enc, dec, joi = picked
+            self.assertIn(".int8.", enc.name)
+            self.assertIn(".int8.", dec.name)
+            self.assertIn(".int8.", joi.name)
+
+            cmd_kws = voice.command(home=root, xdg_data=root / ".local/share", env={})
+            self.assertEqual(cmd_kws[cmd_kws.index("--mode") + 1], "kws")
+            self.assertEqual(cmd_kws[cmd_kws.index("--kws-dir") + 1], str(kws))
+
+    def test_on_demand_asr_lifecycle_and_synchronous_unload(self):
+        written = bytearray()
+        done_write = threading.Event()
+
+        class FakeStdin:
+            def write(self, b):
+                written.extend(b)
+                if len(written) >= 8:
+                    done_write.set()
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+        class FakeProc:
+            def __init__(self):
+                self.stdin = FakeStdin()
+                self.stdout = io.BytesIO(b"")
+                self.terminated = False
+                self.waited = False
+
+            def poll(self):
+                return 0 if self.waited else None
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self, timeout=None):
+                self.waited = True
+                return 0
+
+            def kill(self):
+                self.terminated = True
+
+        fake_proc = FakeProc()
+        with patch.object(voice.subprocess, "Popen", return_value=fake_proc) as popen_mock:
+            asr = voice.OnDemandAsr("/tmp/nemotron")
+            self.assertFalse(asr.active)
+            asr.start(pre_roll=(b"1234",))
+            self.assertTrue(asr.active)
+            asr.push(b"5678")
+            self.assertTrue(done_write.wait(timeout=2.0))
+            self.assertEqual(bytes(written), b"12345678")
+            # Ensure no start_new_session so pill process-group kill reaches ASR child too
+            self.assertFalse(popen_mock.call_args.kwargs.get("start_new_session", False))
+            asr.stop()
+            self.assertFalse(asr.active)
+            self.assertTrue(fake_proc.terminated and fake_proc.waited)
+
+    def test_runtime_kws_wake_spawns_tts_and_sleep_sends_S_and_kills_tts(self):
+        mic_ready = threading.Event()
+        mic_ctrl = []
+        tts_procs = []
+
+        class TrackingStdin:
+            def write(self, s):
+                mic_ctrl.append(s)
+
+            def flush(self):
+                pass
+
+        class BlockingStdout:
+            def __init__(self, stop_evt):
+                self._stop = stop_evt
+
+            def __iter__(self):
+                self._stop.wait(timeout=5.0)
+                return iter(())
+
+            def close(self):
+                self._stop.set()
+
+        class FakeProc:
+            def __init__(self, is_mic=False):
+                self._stop = threading.Event()
+                self.stdin = TrackingStdin() if is_mic else io.StringIO()
+                self.stdout = BlockingStdout(self._stop)
+                self.terminated = False
+                self.waited = False
+
+            def poll(self):
+                return 0 if self.waited else None
+
+            def terminate(self):
+                self.terminated = True
+                self._stop.set()
+
+            def wait(self, timeout=None):
+                self.waited = True
+                self._stop.set()
+                return 0
+
+            def kill(self):
+                self.terminated = True
+                self._stop.set()
+
+            def send_signal(self, sig):
+                pass
+
+        class KwsVoice:
+            @staticmethod
+            def status():
+                return ""
+
+            @staticmethod
+            def model_path():
+                return "/tmp/nemotron"
+
+            @staticmethod
+            def kws_path():
+                return "/tmp/kws"
+
+            @staticmethod
+            def command():
+                return ["fake-kws"]
+
+        class ReadySpeech:
+            @staticmethod
+            def status():
+                return ""
+
+            @staticmethod
+            def voice_path():
+                return "/tmp/kokoro"
+
+            @staticmethod
+            def command():
+                return ["fake-kokoro"]
+
+        class FakeEcho:
+            def start(self):
+                return True
+
+            def stop(self):
+                pass
+
+        def fake_popen(cmd, **kwargs):
+            if cmd[0] == "fake-kws":
+                p = FakeProc(is_mic=True)
+                mic_ready.set()
+                return p
+            p = FakeProc(is_mic=False)
+            tts_procs.append(p)
+            return p
+
+        now = [100.0]
+        buf = io.StringIO()
+        loop = FakeLoop()
+        with patch.object(pill.subprocess, "Popen", side_effect=fake_popen):
+            rt = pill.Runtime(
+                loop=loop,
+                writer=protocol.Writer(buf),
+                clock=lambda: now[0],
+                voice_backend=KwsVoice,
+                speech_backend=ReadySpeech,
+                echo_cls=FakeEcho,
+            )
+            rt.start(watch_stdin=False)
+            self.assertTrue(mic_ready.wait(timeout=2.0))
+            rt._from_mic(rt.mic, ["ready", "kws"])
+
+            # Idle: KWS active, pill hidden, Kokoro NOT running!
+            self.assertTrue(rt.kws_active)
+            self.assertFalse(rt.visible)
+            self.assertIsNone(rt.tts)
+            ready_events = [json.loads(line) for line in buf.getvalue().splitlines() if '"ready"' in line]
+            self.assertTrue(ready_events[-1]["kws"])
+            self.assertEqual(ready_events[-1]["kws_path"], "/tmp/kws")
+
+            # KWS spots "Hey Nova" -> pill shows immediately, sends "W" to wake ASR, spawns Kokoro!
+            rt._from_mic(rt.mic, ["wake", "hey nova"])
+            self.assertTrue(rt.visible)
+            self.assertTrue(rt.dialog.attentive())
+            self.assertIn("W", mic_ctrl)
+            self.assertIsNotNone(rt.tts)
+            self.assertEqual(len(tts_procs), 1)
+
+            # Quiet timeout -> sleep sends "S" (unloads ASR) AND synchronously kills Kokoro TTS AND hides pill!
+            now[0] += 35.0
+            rt.tick()
+            self.assertFalse(rt.visible)
+            self.assertIn("S", mic_ctrl)
+            self.assertIsNone(rt.tts)
+            self.assertTrue(tts_procs[0].terminated and tts_procs[0].waited)
+            rt.close()
 
 
 if __name__ == "__main__":

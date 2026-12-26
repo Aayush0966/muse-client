@@ -22,7 +22,6 @@ import { startTrailClock, trailView } from "./trail";
 import { plan } from "./turns";
 import { createPages } from "./pages";
 import { createVoiceUI, type VoicePhase } from "./voice";
-import type { VoiceFixResult } from "../types";
 import { askCard } from "./askcard";
 import { askView, parseAsk } from "./ask";
 import { artifactKind, artifactLabel, artifactTitle, collectArtifacts, type Artifact, type ArtifactKind, writing } from "./page";
@@ -1440,8 +1439,7 @@ function show(next: View) {
   const switched = view !== null && view.session !== next.session;
   const opened = view === null || switched;
   if (switched) {
-    cancelVoiceFix();
-    if (dictating) stopDictation(true, false, true);
+    if (dictating) stopDictation(true, false);
     pending = [];
     pageCounts = null;
     dismissedArtifacts.clear();
@@ -1562,13 +1560,7 @@ const voiceUI = createVoiceUI({
   sendButton: $<HTMLButtonElement>("voice-send"),
   stopButton: $<HTMLButtonElement>("voice-stop"),
   onStop: () => stopDictation(true, false),
-  onCancel: () => {
-    if (dictating) stopDictation(false, false);
-    else if (fixActive) {
-      cancelVoiceFix();
-      box.focus();
-    }
-  },
+  onCancel: () => stopDictation(false, false),
   onSend: () => stopDictation(true, true),
 });
 
@@ -1587,115 +1579,23 @@ function micState() {
   }
 }
 
-/** In-flight local Ollama word-cleanup state, guarded against races and manual edits. */
-let fixSeq = 0;
-let fixActive = false;
-let fixHoldingCard = false;
-
-function clearFixingNotice() {
-  const node = $("problem");
-  if (node.classList.contains("info") && node.textContent === "Fixing words…") {
-    problem(null);
-  }
-}
-
-function cancelVoiceFix() {
-  fixSeq++;
-  if (!fixActive) return;
-  fixActive = false;
-  clearFixingNotice();
-  if (fixHoldingCard) {
-    fixHoldingCard = false;
-    voiceUI.close();
-    micState();
-    grow();
-  }
-}
-
-function finishDictationUI(submitNow: boolean, skipFix = false) {
+function finishDictationUI(submitNow: boolean) {
   const active = dictating;
   dictating = null;
-  const before = active?.before ?? "";
-  const spoken = active?.spoken ?? "";
-  const expectedRaw = combineDictation(before, spoken);
-
-  if (skipFix || !spoken.trim()) {
-    voiceUI.close();
-    micState();
-    grow();
-    if (submitNow && expectedRaw.trim()) {
-      composer.requestSubmit();
-    } else {
-      box.focus();
-      box.scrollTop = box.scrollHeight;
-    }
-    return;
-  }
-
-  const seq = ++fixSeq;
-  const sessionId = view?.session ?? null;
-  fixActive = true;
-
-  if (submitNow) {
-    // Keep the voice card briefly visible while bounded local cleanup finishes before sending.
-    fixHoldingCard = true;
-    voiceUI.setPhase("stopping", "Fixing words…");
-    micState();
-    void invoke<VoiceFixResult>("fix_dictation", { text: spoken, draft: before })
-      .catch((): VoiceFixResult => ({ text: spoken, changed: false, model: null }))
-      .then((res) => {
-        if (seq !== fixSeq) return;
-        fixActive = false;
-        fixHoldingCard = false;
-        voiceUI.close();
-        micState();
-        if ((view?.session ?? null) !== sessionId) return;
-        if (box.value === expectedRaw && res.changed && res.text.trim()) {
-          box.value = combineDictation(before, res.text);
-          keepDraft();
-        }
-        grow();
-        if (box.value.trim()) {
-          composer.requestSubmit();
-        } else {
-          box.focus();
-        }
-      });
-    return;
-  }
-
   voiceUI.close();
   micState();
   grow();
-  box.focus();
-  box.scrollTop = box.scrollHeight;
-  notice("Fixing words…");
-
-  void invoke<VoiceFixResult>("fix_dictation", { text: spoken, draft: before })
-    .catch((): VoiceFixResult => ({ text: spoken, changed: false, model: null }))
-    .then((res) => {
-      if (seq !== fixSeq) return;
-      fixActive = false;
-      clearFixingNotice();
-      if (dictating || (view?.session ?? null) !== sessionId) return;
-      if (box.value !== expectedRaw) return;
-      if (res.changed && res.text.trim()) {
-        const nextVal = combineDictation(before, res.text);
-        box.value = nextVal;
-        keepDraft();
-        grow();
-        paintComposer();
-        if (document.activeElement === box) {
-          box.setSelectionRange(nextVal.length, nextVal.length);
-        }
-      }
-    });
+  if (submitNow && active && combineDictation(active.before, active.spoken).trim()) {
+    composer.requestSubmit();
+  } else {
+    box.focus();
+    box.scrollTop = box.scrollHeight;
+  }
 }
 
-function stopDictation(keep = true, sendAfter = false, skipFix = false) {
+function stopDictation(keep = true, sendAfter = false) {
   if (!dictating) return;
   if (!keep) {
-    cancelVoiceFix();
     const before = dictating.before;
     dictating.cancelled = true;
     dictating = null;
@@ -1708,18 +1608,8 @@ function stopDictation(keep = true, sendAfter = false, skipFix = false) {
     void invoke("dictate_stop").catch(problem);
     return;
   }
-  if (skipFix) {
-    cancelVoiceFix();
-    dictating.cancelled = true;
-    dictating = null;
-    voiceUI.close();
-    micState();
-    grow();
-    void invoke("dictate_stop").catch(problem);
-    return;
-  }
   // If the user already has words and wants to send immediately, stop the mic
-  // and run bounded cleanup before submitting without waiting for end-of-stream tail flush.
+  // and submit right away without waiting for end-of-stream tail flush.
   if (sendAfter && combineDictation(dictating.before, dictating.spoken).trim()) {
     box.value = combineDictation(dictating.before, dictating.spoken);
     keepDraft();
@@ -1733,7 +1623,7 @@ function stopDictation(keep = true, sendAfter = false, skipFix = false) {
   micState();
   void invoke("dictate_stop").catch((e) => {
     problem(e);
-    finishDictationUI(false, true);
+    finishDictationUI(false);
   });
 }
 
@@ -1763,7 +1653,6 @@ function toggleDictation() {
     return;
   }
   if (!canStartDictation()) return;
-  cancelVoiceFix();
   problem(null);
   const before = box.value;
   dictating = { session: null, before, spoken: "", stopping: false, sendOnDone: false, cancelled: false };
@@ -1831,7 +1720,7 @@ function heard({ session, text, done, error }: { session: number; text: string; 
   }
   if (done) {
     const submitNow = dictating!.sendOnDone && !error;
-    finishDictationUI(submitNow, !!error);
+    finishDictationUI(submitNow);
   } else {
     grow();
   }
@@ -1851,14 +1740,7 @@ window.addEventListener("keydown", (event) => {
     toggleDictation();
     return;
   }
-  if (!dictating) {
-    if (fixActive && event.key === "Escape") {
-      event.preventDefault();
-      cancelVoiceFix();
-      box.focus();
-    }
-    return;
-  }
+  if (!dictating) return;
   if (event.key === "Escape") {
     event.preventDefault();
     stopDictation(false, false);
@@ -1885,10 +1767,12 @@ box.addEventListener("keydown", (event) => {
 const composer = $<HTMLFormElement>("composer");
 composer.addEventListener("submit", (event) => {
   event.preventDefault();
-  cancelVoiceFix();
   if (dictating) {
     // What is on screen is what gets sent.
-    stopDictation(true, false, true);
+    stopDictation(true, false);
+    dictating = null;
+    voiceUI.close();
+    micState();
   }
   const text = box.value.trim();
   if (!attachments.ready || (!text && !attachments.count && !mentions.count)) return;
@@ -1915,7 +1799,6 @@ composer.addEventListener("submit", (event) => {
   });
 });
 box.addEventListener("input", () => {
-  cancelVoiceFix();
   keepDraft();
   grow();
 });
@@ -2159,7 +2042,6 @@ void listen<string | null>(
   (event) => {
     if (event.payload) return signInStatus(event.payload, true);
     signInStatus("");
-    cancelVoiceFix();
     view = null;
     pageCounts = null;
     dismissedArtifacts.clear();
