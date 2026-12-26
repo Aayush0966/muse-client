@@ -34,6 +34,7 @@ const COMMANDS: &[&str] = &[
     "chat_page_show",
     "chat_page_close",
     "chat_page_look",
+    "page_look",
     "get_approvals",
     "answer_approval",
     "test_notification",

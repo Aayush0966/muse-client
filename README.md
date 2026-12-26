@@ -2,7 +2,7 @@
 
 A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts in one window, watch what each one is doing, and decide what it may do on your computer.
 
-![The Now screen: a box to start a task, and a card for each Muse](docs/images/now.webp)
+![The Now screen: a box to start a task, a card for each Muse, what was finished today and your workflows](docs/images/now.webp)
 
 <sub>The pictures use sample data.</sub>
 
@@ -16,7 +16,7 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 - One Muse can ask another a question and use the answer.
 
 **Now, on one screen**
-- Start a task with either Muse, see what each one is doing, answer what is waiting and read what was finished today.
+- Start a task with either Muse, see what each one is doing with the page it works in, answer what is waiting, read what was finished today, and run a workflow again.
 
 **Workflows for what you do again and again**
 
@@ -46,21 +46,21 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 
 ![Iris in a Google Meet call, with what was said beside it](docs/images/meeting.webp)
 
-- Paste a Google Meet link and a Muse joins as a visible guest, for example "Iris (AI)". Someone in the call lets it in.
+- In **Settings → Meetings**, paste a Google Meet link and a Muse joins as a visible guest, for example "Iris (AI)". Someone in the call lets it in.
 - It hears the call and answers aloud when someone says its name. You can also make it speak only when you say so, or let it help by itself.
 - Ask it something privately during the call, and get a summary afterwards.
 - Your own microphone and speakers are not used.
 
 **Muse at work in your app**
 - Muse can open websites, read them and click in them. Pages never open by themselves on your screen. You can take over a page, or pause Muse everywhere.
-- Choose which skills each Muse has.
+- Choose which skills each Muse has, in **Settings → Skills**.
 - If you allow it, Muse can read files, edit them and run commands in folders you pick.
 
 **You decide**
 
 ![Two requests for permission waiting on the Now screen](docs/images/approval.webp)
 
-- Muse asks before it writes a file or runs a command that changes something. Answer in the chat or on the notification, or set a chat to ask less often.
+- Muse asks before it writes a file or runs a command that changes something. Each question comes to one place: the app while you use it, otherwise the top pill, and a notification only when neither is on screen. Set a chat to ask less often if you like.
 - Each request shows exactly what will run, and when the request expires.
 - Even with **Approve all**, commands that delete, publish, change the system or name a secret file still ask. `sudo` never runs.
 - Computer access and the shell are off until you turn them on.

@@ -930,6 +930,9 @@ struct PillInner {
     turn_seq: u64,
     #[cfg(target_os = "linux")]
     active_account: Option<String>,
+    /// Whose answer the pill showed last, and when.
+    #[cfg(target_os = "linux")]
+    answered: Option<(String, Instant)>,
     #[cfg(target_os = "linux")]
     last_accounts_json: Option<String>,
     known_approvals: HashSet<u64>,
@@ -1697,6 +1700,7 @@ async fn run_pill_turn(
                 if let Ok(mut inner) = app.state::<Pill>().0.lock() {
                     if inner.turn_seq == turn_seq {
                         inner.active_account = None;
+                        inner.answered = Some((account.clone(), Instant::now()));
                     }
                 }
                 send_command(
@@ -1796,17 +1800,62 @@ pub(crate) fn sync_accounts(app: &AppHandle) {
     let _ = app;
 }
 
-/// Broadcast newly queued and resolved/expired approvals from `approvals.rs`.
+/// The pill is on screen and can ask.
+pub(crate) fn shows(app: &AppHandle) -> bool {
+    app.state::<Pill>().0.lock().is_ok_and(|i| i.running && i.visible)
+}
+
+/// `account` is working on something asked in the pill.
+pub(crate) fn in_turn(app: &AppHandle, account: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    return app.state::<Pill>().0.lock().is_ok_and(|i| i.active_account.as_deref() == Some(account));
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, account);
+        false
+    }
+}
+
+/// The pill shows what `account` just finished, or is about to.
+pub(crate) fn tells(app: &AppHandle, account: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    return app.state::<Pill>().0.lock().is_ok_and(|i| {
+        i.running
+            && i.visible
+            && (i.active_account.as_deref() == Some(account)
+                || i.answered.as_ref().is_some_and(|(who, at)| who == account && at.elapsed() < Duration::from_secs(10)))
+    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, account);
+        false
+    }
+}
+
+/// The questions the pill is asking now.
+pub(crate) fn asking(app: &AppHandle) -> Vec<u64> {
+    app.state::<Pill>().0.lock().map(|i| i.known_approvals.iter().copied().collect()).unwrap_or_default()
+}
+
+/// Give the pill the questions that are its to ask (`notify::place`), and take
+/// back the ones that were answered or are now in front of the user in the app.
 pub(crate) fn sync_approvals(app: &AppHandle) {
     #[cfg(target_os = "linux")]
     {
-        let pending = crate::approvals::pending(app);
+        // Asked before taking the lock: the answer comes from the main thread.
+        let front = crate::notify::in_front(app);
+        let mut pending = crate::approvals::pending(app);
         let state = app.state::<Pill>();
         let Ok(mut inner) = state.0.lock() else { return };
         if !inner.running {
             inner.known_approvals.clear();
             return;
         }
+        let (visible, turn) = (inner.visible, inner.active_account.clone());
+        pending.retain(|r| {
+            let asked_here = turn.is_some() && r.account == turn;
+            crate::notify::place(front, visible, asked_here, || false) == crate::notify::Place::Pill
+        });
         let current_ids: HashSet<u64> = pending.iter().map(|r| r.id).collect();
         let removed: Vec<u64> = inner
             .known_approvals
@@ -1911,6 +1960,8 @@ pub(crate) fn toggle(app: &AppHandle) -> Result<PillStatus, String> {
             send_command_locked(&inner, &PillCommand::Show { panel: false });
         }
         emit_changed(app);
+        // What it was asking goes elsewhere, or comes to it.
+        crate::approvals::moved(app);
         Ok(build_status(app))
     }
     #[cfg(not(target_os = "linux"))]

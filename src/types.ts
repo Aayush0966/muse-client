@@ -67,7 +67,8 @@ export type Approval = {
   /** Seconds; when it stops waiting. */
   expires_at: number | null;
 };
-export type Approvals = { pending: Approval[] };
+/** `in_pill`: the ones the pill is asking right now. */
+export type Approvals = { pending: Approval[]; in_pill?: number[] };
 export type Settings = {
   notify_approvals: boolean;
   notify_finished: boolean;
@@ -93,7 +94,7 @@ export type RelayView = {
   status: { state: "off" | "connecting" | "connected" | "disconnected"; since: number; error: string | null; calls: number };
 };
 /** `chat` is the open Muse's chat or page tab; the rest are drawn here. */
-export type View = "now" | "chat" | "meetings" | "workflows" | "skills" | "usage" | "settings" | "debug";
+export type View = "now" | "chat" | "meetings" | "workflows" | "usage" | "settings" | "debug";
 /** A longer task a Muse finished (tabs.rs). */
 export type Finished = { account: string; title: string | null; at: number };
 // Mirrors State in src-tauri/src/update.rs.

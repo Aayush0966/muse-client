@@ -20,8 +20,10 @@ yellow, orange or brown anywhere, including in artwork.
 | A page opens beside the chat, only when you click it in Activity | What Muse reads is its business until you want to look. Then you see it next to the conversation. |
 | One request, one turn: name once, work folded into one line, then the answer | The answer is what you came for. The steps are there when you ask for them. |
 | Settings shows one section at a time | Each choice is found by its name, not by scrolling. |
-| Now is the first screen | It answers the first question: what needs me, what is running, what is done. |
-| A request for permission shows in its chat, and on Now with all the others | You can answer where you are, or answer everything in one place. |
+| Now is the first screen | It answers the first question: what needs me, what is running, what is done. Each part is live or something you can start: no filler, and nothing that only decorates. |
+| The top bar holds what is used every day; Skills and Meetings are in Settings | You set those up now and then. A meeting gets its own place in the bar while there is one. |
+| A question is asked in one place: the pill if it began there, else the app in use, else the pill, else a notification | The same question twice is work for you. It moves when you do. |
+| A request for permission shows in its chat, and on Now with all the others. On any other screen the top bar names it and leads there | You can answer where you are, or answer everything in one place, and you always see what you say yes to. |
 | Every permission card has the same order: allow once, don't allow, then anything wider, quieter | The safe habit works everywhere. Only the one-time answers have keys, and a key does nothing until the card has been up for a moment, so typing never approves. |
 | A workflow is a winding path, and the Muse's gem travels it | You see where it is, where it has been and what is left without reading a log. The path is drawn from the steps themselves, and folds so that all of it is on screen. |
 | A workflow's question opens at the step that asks it | The step before and the step after say what the yes is for. |

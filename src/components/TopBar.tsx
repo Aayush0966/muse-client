@@ -10,11 +10,14 @@ import { Icon } from "./icons";
 const NAV: { view: View; label: string }[] = [
   { view: "now", label: "Now" },
   { view: "chat", label: "Chat" },
-  { view: "meetings", label: "Meetings" },
   { view: "workflows", label: "Workflows" },
-  { view: "skills", label: "Skills" },
   { view: "usage", label: "Usage" },
 ];
+
+const MEETING = { view: "meetings" as View, label: "Meeting" };
+
+/** Something that needs you and is not on this screen. */
+export type Ask = { who: string; title: string; hue?: string; open: () => void };
 
 /** The one bar across the window: where you are, and every Muse with what it
     is doing. A Muse's pages are in its chat's Activity panel. */
@@ -23,7 +26,7 @@ export function TopBar({
   activeId,
   tabs,
   approvals,
-  waiting,
+  asks,
   meeting,
   runs,
   view,
@@ -36,10 +39,10 @@ export function TopBar({
   activeId: string;
   tabs: TabStatus[];
   approvals: Approval[];
-  /** Things that need you and are not on screen: the Now screen has them. */
-  waiting: number;
-  /** A Muse is in a call now. */
-  meeting: boolean;
+  /** What needs you and is not on screen, the most pressing first. */
+  asks: Ask[];
+  /** There is a call to go back to; whether a Muse is in it now. */
+  meeting: { live: boolean } | null;
   /** Workflows running now. */
   runs: Run[];
   view: View;
@@ -49,27 +52,27 @@ export function TopBar({
   onPalette: () => void;
 }) {
   const paused = tabs.some((t) => t.takeover);
+  const run = runs.find((r) => r.waiting) ?? runs[0];
   return (
     <header className="top">
       <nav className="pill top-nav" aria-label="Screens">
-        {NAV.map((n) => (
+        {(meeting ? [...NAV, MEETING] : NAV).map((n) => (
           <button
             key={n.view}
             aria-current={view === n.view ? "page" : undefined}
-            aria-label={n.view === "now" && waiting ? `Now, ${waiting} need you` : n.label}
+            aria-label={n.label}
             title={n.label}
             onClick={() => onView(n.view)}
           >
             <Icon name={n.view} size={17} />
             <span>{n.label}</span>
-            {n.view === "now" && waiting > 0 && view !== "now" && <span className="badge">{waiting}</span>}
             {n.view === "workflows" && runs.length > 0 && <span className="live-dot" aria-label="Running" />}
-            {n.view === "meetings" && meeting && <span className="live-dot" aria-label="In a call" />}
+            {n.view === "meetings" && meeting?.live && <span className="live-dot" aria-label="In a call" />}
           </button>
         ))}
       </nav>
       <span className="top-gap" />
-      {view === "chat" && runs.length > 0 && <RunPill run={runs.find((r) => r.waiting) ?? runs[0]} hue={hueFor(accounts, (runs.find((r) => r.waiting) ?? runs[0]).account)} onOpen={onRun} />}
+      {asks.length > 0 ? <AskPill asks={asks} /> : view === "chat" && run && <RunPill run={run} hue={hueFor(accounts, run.account)} onOpen={onRun} />}
       <div className="pill top-muses">
         <div className="muses">
           {accounts.map((a) => {
@@ -110,6 +113,22 @@ export function TopBar({
         </button>
       </div>
     </header>
+  );
+}
+
+/** A question that waits elsewhere in the app, and the way to it. It is not
+    answered here: you see what you say yes to first. */
+function AskPill({ asks }: { asks: Ask[] }) {
+  const [ask] = asks;
+  return (
+    <div className="pill run-pill ask-pill" style={{ "--hue": ask.hue ?? "var(--text)" } as CSSProperties}>
+      <span className="ask-words" role="status">
+        <span className="dot wait" aria-hidden="true" />
+        <span title={ask.title}><strong>{ask.who}</strong> {ask.title}</span>
+        {asks.length > 1 && <small>{asks.length - 1} more</small>}
+      </span>
+      <button className="button primary small" onClick={ask.open}>Answer</button>
+    </div>
   );
 }
 

@@ -35,3 +35,35 @@ export function useCommand<T>(command: string, args?: Record<string, unknown>, e
   useTauriEvent(event ?? "app://never", () => void refresh());
   return [data, refresh] as const;
 }
+
+/** A page as it looks now, again and again, from a command that gives a PNG.
+    Null: nothing to look at. */
+export function useLook(command: string | null, args: Record<string, unknown>) {
+  const [picture, setPicture] = useState("");
+  const key = JSON.stringify(args);
+  useEffect(() => {
+    if (!command) return;
+    let [gone, timer, held] = [false, 0, ""];
+    const look = async () => {
+      try {
+        const url = URL.createObjectURL(new Blob([await invoke<ArrayBuffer>(command, JSON.parse(key) as Record<string, unknown>)], { type: "image/png" }));
+        if (gone) return URL.revokeObjectURL(url);
+        setPicture(url);
+        const old = held;
+        held = url;
+        if (old) window.setTimeout(() => URL.revokeObjectURL(old), 500);
+      } catch {
+        // Not loaded yet, or closed: keep the last one.
+      }
+      if (!gone) timer = window.setTimeout(() => void look(), 1200);
+    };
+    void look();
+    return () => {
+      gone = true;
+      window.clearTimeout(timer);
+      if (held) URL.revokeObjectURL(held);
+      setPicture("");
+    };
+  }, [command, key]);
+  return picture;
+}

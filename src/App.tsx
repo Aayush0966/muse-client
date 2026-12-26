@@ -8,7 +8,7 @@ import { Palette, type Command } from "./components/Palette";
 import { RecordBar } from "./components/RecordBar";
 import { useLiveRuns } from "./components/RunBits";
 import { PageBar } from "./components/PageBar";
-import { TopBar } from "./components/TopBar";
+import { TopBar, type Ask } from "./components/TopBar";
 import { useCommand, useTauriEvent } from "./hooks";
 import {
   BESIDE_PX,
@@ -22,7 +22,7 @@ import {
   STORAGE_FINISHED,
 } from "./storage";
 import type { Account, Approvals, Meeting, TabStatus, View } from "./types";
-import { inMeeting, MeetingView } from "./views/MeetingView";
+import { Call, inMeeting, Join } from "./views/MeetingView";
 import { NowView } from "./views/NowView";
 import { SettingsView } from "./views/SettingsView";
 import { initTheme } from "./theme";
@@ -94,6 +94,7 @@ export default function App() {
   const [tabs, setTabs] = useState<TabStatus[]>([]);
   const [view, setView] = useState<View>("now");
   const [palette, setPalette] = useState(false);
+  const [section, setSection] = useState("look");
   const finished = useFinished();
   const [desk, setDesk] = useState<Desk>({});
   const runs = useLiveRuns();
@@ -237,9 +238,21 @@ export default function App() {
     helping.current = null;
     if (view === "chat") openDesk({ flow: run.workflow, run: run.id });
   });
+  function openSettings(at: string) {
+    setSection(at);
+    setView("settings");
+  }
+  // A meeting starts from Settings and has the whole screen while it lasts.
+  const met = !!meeting;
+  useEffect(() => {
+    if (met && view === "settings" && section === "meetings") setView("meetings");
+    if (!met && view === "meetings") openSettings("meetings");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [met]);
   /** "Chat" goes to the chat itself, also from one of the Muse's pages. */
   function openView(next: View) {
     if (next === "chat" && view === "chat") show(activeId, activeId);
+    else if (next === "meetings" && !meeting) openSettings("meetings");
     else if (next === "workflows" && view === "workflows") setDesk({});
     else setView(next);
   }
@@ -290,9 +303,29 @@ export default function App() {
   // A run open on the Workflows screen asks its own questions there.
   const atHand = view === "workflows" ? desk.run : null;
   const asked = runs.find((r) => r.id === atHand)?.waiting?.approval;
-  const choosing = runs.filter((r) => r.waiting && r.waiting.approval === null && r.id !== atHand).length;
-  const waiting =
-    choosing + pending.filter((r) => (!r.account || r.account !== seen) && r.id !== asked).length + tabs.filter((t) => t.attention && !(view === "chat" && t === shown)).length;
+  // Each question once: not the ones on screen, nor the ones the pill asks.
+  const inPill = approvals?.in_pill ?? [];
+  const waitingRuns = runs.filter((r) => r.waiting && r.waiting.approval === null && r.id !== atHand);
+  const helpedHere = (r: (typeof runs)[number]) => view === "chat" && r.waiting?.kind === "handoff" && r.tab === shown?.tab_id;
+  const asks: Ask[] = view === "now" ? [] : [
+    ...pending
+      .filter((r) => (!r.account || r.account !== seen) && r.id !== asked && !inPill.includes(r.id))
+      .map((r) => {
+        const run = r.gate ? runs.find((x) => x.waiting?.approval === r.id) : undefined;
+        return {
+          who: run?.name ?? (r.account ? museNameOf(r.account) || nameOf(r.account) : "Muse"),
+          title: r.title,
+          hue: r.account ? hueFor(accounts, r.account) : undefined,
+          open: () => (run ? openDesk({ flow: run.workflow, run: run.id }) : setView("now")),
+        };
+      }),
+    ...waitingRuns
+      .filter((r) => !helpedHere(r))
+      .map((r) => ({ who: r.name, title: r.waiting!.title, hue: hueFor(accounts, r.account), open: () => openDesk({ flow: r.workflow, run: r.id }) })),
+    ...tabs
+      .filter((t) => t.attention && !(view === "chat" && t === shown) && !runs.some((r) => r.waiting && r.tab === t.tab_id))
+      .map((t) => ({ who: museNameOf(t.account_id) || nameOf(t.account_id), title: t.attention!, hue: hueFor(accounts, t.account_id), open: () => show(t.tab_id, t.account_id) })),
+  ];
 
   const paused = tabs.some((t) => t.takeover);
   const commands: Command[] = [
@@ -334,7 +367,8 @@ export default function App() {
       icon: <Icon name={paused ? "play" : "pause"} />,
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
-    ...(["now", "meetings", "workflows", "skills", "usage", "settings", "debug"] as View[]).map((v) => ({
+    { key: "skills", label: "Skills", hint: "Settings", icon: <Icon name="skills" />, run: () => openSettings("skills") },
+    ...(["now", "meetings", "workflows", "usage", "settings", "debug"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
@@ -358,8 +392,8 @@ export default function App() {
         activeId={activeId}
         tabs={tabs}
         approvals={pending}
-        waiting={waiting}
-        meeting={inMeeting(meeting)}
+        asks={asks}
+        meeting={meeting && { live: inMeeting(meeting) }}
         runs={runs}
         view={view}
         onShow={show}
@@ -369,10 +403,9 @@ export default function App() {
       />}
 
       <main className="content">
-        {view === "now" && <NowView accounts={accounts} tabs={tabs} approvals={pending} finished={finished} runs={runs} onShow={show} onDesk={openDesk} />}
+        {view === "now" && <NowView accounts={accounts} tabs={tabs} approvals={pending} finished={finished} runs={runs} onShow={show} onDesk={openDesk} onView={openView} />}
         {view === "workflows" && <WorkflowsView accounts={accounts} tabs={tabs} activeId={activeId} desk={desk} onDesk={setDesk} onShow={show} onHelp={help} onUrl={openUrl} />}
-        {view === "meetings" && <MeetingView accounts={accounts} tabs={tabs} meeting={meeting} />}
-        {view === "skills" && <SkillsView accounts={accounts} activeId={activeId} museNameOf={museNameOf} />}
+        {view === "meetings" && meeting && <Call meeting={meeting} accounts={accounts} />}
         {view === "usage" && (
           <UsageView
             accounts={accounts}
@@ -385,6 +418,20 @@ export default function App() {
           <SettingsView
             accounts={accounts}
             museNameOf={museNameOf}
+            section={section}
+            onSection={setSection}
+            skills={<SkillsView accounts={accounts} activeId={activeId} museNameOf={museNameOf} />}
+            meetings={
+              meeting ? (
+                <section className="group">
+                  <h2>Meetings</h2>
+                  <p>{meeting.muse} is at {meeting.title || "a meeting"}.</p>
+                  <button className="button primary" onClick={() => setView("meetings")}>Open the meeting</button>
+                </section>
+              ) : (
+                <Join accounts={accounts} tabs={tabs} />
+              )
+            }
             onAdd={() => {
               const account: Account = { id: crypto.randomUUID(), label: `Account ${accounts.length + 1}` };
               setShell({ accounts: [...accounts, account], activeId: account.id });

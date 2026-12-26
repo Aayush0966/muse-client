@@ -47,7 +47,8 @@ function useMinutes(since: number, running: boolean) {
   return minutes < 1 ? "just joined" : minutes === 1 ? "1 minute in" : `${minutes} minutes in`;
 }
 
-function Join({ accounts, tabs }: { accounts: Account[]; tabs: TabStatus[] }) {
+/** A section of Settings: the way into a meeting. */
+export function Join({ accounts, tabs }: { accounts: Account[]; tabs: TabStatus[] }) {
   const chat = (id: string) => tabs.find((t) => t.kind === "chat" && t.account_id === id);
   const ready = accounts.filter((a) => chat(a.id)?.signed_in);
   const nameOf = (a: Account) => chat(a.id)?.muse_name || a.label;
@@ -81,7 +82,7 @@ function Join({ accounts, tabs }: { accounts: Account[]; tabs: TabStatus[] }) {
         }}
       >
         <h1>Listen to a meeting</h1>
-        <p className="meet-state">Muse joins silently, transcribes live, and answers your questions right here in this tab.</p>
+        <p className="meet-state">Muse joins silently, transcribes live, and answers your questions while you listen.</p>
         <span className="meet-ribbon" aria-hidden="true" />
         {blocked ? (
           <p className="meet-blocked" role="status">{blocked}</p>
@@ -223,7 +224,8 @@ function MeetingChat({ meeting, hue }: { meeting: Meeting; hue: string }) {
   );
 }
 
-function Call({ meeting, accounts }: { meeting: Meeting; accounts: Account[] }) {
+/** A Muse silently listening to a Google Meet call (src-tauri/src/meet). */
+export function Call({ meeting, accounts }: { meeting: Meeting; accounts: Account[] }) {
   const { muse } = meeting;
   const live = inMeeting(meeting);
   const inCall = meeting.phase === "in" || meeting.phase === "hand";
@@ -346,9 +348,4 @@ function Call({ meeting, accounts }: { meeting: Meeting; accounts: Account[] }) 
       <MeetingChat meeting={meeting} hue={hue} />
     </div></div>
   );
-}
-
-/** A Muse silently listening to a Google Meet call (src-tauri/src/meet). */
-export function MeetingView({ accounts, tabs, meeting }: { accounts: Account[]; tabs: TabStatus[]; meeting: Meeting | null }) {
-  return meeting ? <Call meeting={meeting} accounts={accounts} /> : <Join accounts={accounts} tabs={tabs} />;
 }

@@ -392,6 +392,7 @@ fn sample_attention(app: &AppHandle, id: &str, phase: crate::gateway::progress::
     if finished
         && super::agents::settings(app).notify_finished
         && !watching(app, id)
+        && !super::pill::tells(app, id)
         && !super::approvals::waiting_for(app, id)
     {
         let who = name.unwrap_or_else(|| super::account_label(app, id));

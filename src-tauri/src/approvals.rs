@@ -83,12 +83,18 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn changed(app: &AppHandle) {
+/// The user came to the app or left it: the pill shows a question only while
+/// the app does not.
+pub(crate) fn moved(app: &AppHandle) {
+    crate::pill::sync_approvals(app);
     let _ = app.emit(CHANGED_EVENT, ());
+}
+
+fn changed(app: &AppHandle) {
+    moved(app);
     super::tabs::changed(app);
     // The chats show these questions too.
     crate::gateway::service::publish_all(app);
-    crate::pill::sync_approvals(app);
 }
 
 /// Every request currently waiting for the user (local tools and Muse server).
@@ -326,7 +332,7 @@ fn answer_muse(
             crate::debug::error(&format!("Muse approval: {e}"));
             // The press may have come from a notification, with nothing else
             // on screen to say that it did not arrive.
-            crate::notify::tab(&app, "Your answer did not reach Muse", "Open the chat to answer again.", &account);
+            crate::notify::problem(&app, "Your answer did not reach Muse", "Open the chat to answer again.", &account);
         }
         changed(&app);
     });
@@ -382,10 +388,13 @@ pub(crate) fn sync_muse(app: &AppHandle, account: &str, waiting: &[crate::gatewa
 
 #[tauri::command]
 pub(crate) fn get_approvals(app: AppHandle) -> Result<serde_json::Value, String> {
+    let in_pill = crate::pill::asking(&app);
     let state = app.state::<Approvals>();
     let inner = state.0.lock().map_err(|e| e.to_string())?;
     Ok(json!({
         "pending": inner.pending.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(),
+        // Being asked in the pill now, so the app need not call for it too.
+        "in_pill": in_pill,
     }))
 }
 

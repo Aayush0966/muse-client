@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
-import { Mark, Page } from "../components/bits";
+import { Mark } from "../components/bits";
 import { useCommand } from "../hooks";
 import { hueFor } from "../storage";
 import type { Account, LightStatus, Skill } from "../types";
@@ -42,6 +42,7 @@ function useShelves(accounts: Account[]) {
   return [shelves, note] as const;
 }
 
+/** A section of Settings: which skills each Muse has. */
 export function SkillsView({
   accounts,
   activeId,
@@ -108,11 +109,10 @@ export function SkillsView({
   };
 
   return (
-    <Page
-      title="Skills"
-      intro="A Muse uses an added skill on its own when it fits. To ask for one, type / in the chat. Tap a picture to add or remove it."
-      actions={
-        <>
+    <>
+      <div className="section-head">
+        <p>A Muse uses an added skill on its own when it fits. To ask for one, type / in the chat. Tap a picture to add or remove it.</p>
+        <div className="page-actions">
           <input className="field filter" value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Find a skill" aria-label="Find a skill" />
           {(missing.length > 0 || adding) && (
             <button className="button" disabled={!!adding} onClick={() => void addAll()}>
@@ -122,9 +122,8 @@ export function SkillsView({
           <button className="button quiet" onClick={() => void invoke("open_agent_folder")}>
             Open folder
           </button>
-        </>
-      }
-    >
+        </div>
+      </div>
       {accounts.map(
         (a) =>
           shelves[a.id]?.problem && (
@@ -180,6 +179,6 @@ export function SkillsView({
       {!skills && <p className="empty">Reading the skills folder…</p>}
       {skills?.length === 0 && <p className="empty">No skills. Add a Markdown file to the skills folder.</p>}
       {!!skills?.length && !found.length && <p className="empty">No skill matches “{filter}”.</p>}
-    </Page>
+    </>
   );
 }
