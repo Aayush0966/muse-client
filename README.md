@@ -30,6 +30,7 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 **Top pill & voice** (Linux Wayland)
 - A slim bar docked at the top edge of your screen for quick prompts, live status, and one-tap approvals.
 - Optional hands-free local voice ("Hey Nova" via Nemotron ears and Kokoro speech), configurable in **Settings → Top pill & Voice**.
+- Optional local Ollama word cleanup fixes speech-to-text mistakes (such as "orth" → "auth") using chat context, custom vocabulary, and one-click `qwen2.5:0.5b` download in Settings.
 - Risky and desktop actions triggered by voice always ask on the pill first.
 
 **In your meetings** (Linux)

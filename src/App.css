@@ -453,3 +453,8 @@ select.field option { background: var(--raised); }
 .pill-badge.bad { background: color-mix(in srgb, var(--bad) 14%, transparent); color: var(--bad); }
 .pill-badge.bad::before { background: var(--bad); }
 .pill-path { font: 12px/1.5 var(--mono); color: var(--faint); overflow-wrap: anywhere; user-select: text; }
+.pill-select { flex: none; max-width: 260px; }
+.pill-vocab { flex-direction: column; align-items: stretch; gap: 10px; }
+.pill-vocab .field { width: 100%; }
+.pill-progress { margin-top: 6px; }
+.pill-progress.indeterminate > div { animation: run 1.5s cubic-bezier(0.45, 0, 0.55, 1) infinite; }

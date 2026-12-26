@@ -1600,6 +1600,14 @@ async fn run_pill_turn(
     text: String,
     from_voice: bool,
 ) {
+    let text = if from_voice {
+        crate::voice_fix::fix_transcript(&app, Some(&account), &text, None).await.text
+    } else {
+        text
+    };
+    if !is_turn_current(&app, generation, turn_seq) {
+        return;
+    }
     let sent = crate::gateway::service::pill_send(&app, &account, &text, from_voice).await;
     let (session, baseline, started_ms) = match sent {
         Ok(triple) => triple,

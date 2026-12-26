@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Segmented, Switch } from "../components/bits";
 import { useTauriEvent } from "../hooks";
-import type { PillConfig, PillPace, PillStatus, PillVoice } from "../types";
+import type { PillConfig, PillPace, PillStatus, PillVoice, VoiceFixConfig, VoiceFixStatus } from "../types";
 
 type BadgeTone = "good" | "wait" | "bad" | "off";
 
@@ -20,6 +20,26 @@ function platformLabel(platform: string): string {
     default:
       return platform || "this platform";
   }
+}
+
+function formatModelSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return "";
+  const gb = bytes / (1024 * 1024 * 1024);
+  return gb >= 1 ? `${gb.toFixed(1)} GB` : `${Math.round(bytes / (1024 * 1024))} MB`;
+}
+
+function parseVocabulary(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const piece of raw.split(",")) {
+    const clean = piece.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
 }
 
 function ReadinessRow({
@@ -47,6 +67,358 @@ function ReadinessRow({
       </div>
       <span className={`pill-badge${tone !== "off" ? ` ${tone}` : ""}`}>{badge}</span>
     </article>
+  );
+}
+
+/** Local context-aware transcript post-processor via Ollama (voice_fix.rs). Works on all platforms. */
+function VoiceFixSettings() {
+  const [status, setStatus] = useState<VoiceFixStatus | null>(null);
+  const [vocabText, setVocabText] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
+  const [pullBusy, setPullBusy] = useState(false);
+  const [error, setError] = useState("");
+  const reqId = useRef(0);
+  const vocabFocused = useRef(false);
+
+  const syncVocab = (next: VoiceFixStatus) => {
+    if (!vocabFocused.current) {
+      setVocabText(next.config.vocabulary.join(", "));
+    }
+  };
+
+  const refresh = useCallback(async () => {
+    const seq = ++reqId.current;
+    try {
+      const next = await invoke<VoiceFixStatus>("voice_fix_status");
+      if (seq === reqId.current) {
+        setStatus(next);
+        syncVocab(next);
+        setError("");
+      }
+    } catch (e) {
+      if (seq === reqId.current) setError(String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  useTauriEvent("voice-fix://changed", () => void refresh());
+
+  const save = async (patch: Partial<VoiceFixConfig>) => {
+    if (!status) return;
+    const seq = ++reqId.current;
+    const config: VoiceFixConfig = { ...status.config, ...patch };
+    setError("");
+    setStatus((prev) => (prev ? { ...prev, config } : prev));
+    try {
+      const updated = await invoke<VoiceFixStatus>("voice_fix_config_set", { config });
+      if (seq === reqId.current) {
+        setStatus(updated);
+        syncVocab(updated);
+      }
+    } catch (e) {
+      if (seq === reqId.current) {
+        setError(String(e));
+        void refresh();
+      }
+    }
+  };
+
+  const commitVocabulary = () => {
+    if (!status) return;
+    const next = parseVocabulary(vocabText);
+    const same =
+      next.length === status.config.vocabulary.length &&
+      next.every((w, i) => w === status.config.vocabulary[i]);
+    setVocabText(next.join(", "));
+    if (!same) void save({ vocabulary: next });
+  };
+
+  const manualRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await refresh();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const startPull = async (model?: string) => {
+    if (pullBusy) return;
+    const seq = ++reqId.current;
+    setPullBusy(true);
+    setError("");
+    try {
+      const updated = await invoke<VoiceFixStatus>("voice_fix_pull", model ? { model } : {});
+      if (seq === reqId.current) {
+        setStatus(updated);
+        syncVocab(updated);
+      }
+    } catch (e) {
+      if (seq === reqId.current) {
+        setError(String(e));
+        void refresh();
+      }
+    } finally {
+      setPullBusy(false);
+    }
+  };
+
+  const cancelPull = async () => {
+    if (pullBusy) return;
+    const seq = ++reqId.current;
+    setPullBusy(true);
+    setError("");
+    try {
+      const updated = await invoke<VoiceFixStatus>("voice_fix_pull_cancel");
+      if (seq === reqId.current) {
+        setStatus(updated);
+        syncVocab(updated);
+      }
+    } catch (e) {
+      if (seq === reqId.current) {
+        setError(String(e));
+        void refresh();
+      }
+    } finally {
+      setPullBusy(false);
+    }
+  };
+
+  if (!status) {
+    if (!error) return null;
+    return (
+      <section className="group">
+        <h2>Voice word cleanup (local Ollama)</h2>
+        <div className="list">
+          <article className="item">
+            <div className="item-text">
+              <strong>Could not read local Ollama status</strong>
+              <em className="error">{error}</em>
+            </div>
+            <button type="button" className="button small" onClick={() => void manualRefresh()}>
+              Retry
+            </button>
+          </article>
+        </div>
+      </section>
+    );
+  }
+
+  const { config, pulling } = status;
+  const recommended = status.recommended_model || "qwen2.5:0.5b";
+  const pullActive = !!pulling && !pulling.error;
+  const pullPct =
+    pulling?.progress !== null && pulling?.progress !== undefined
+      ? Math.round(Math.max(0, Math.min(1, pulling.progress)) * 100)
+      : null;
+
+  const activeBadge =
+    status.ready && status.effective_model
+      ? `${status.effective_model} ready`
+      : status.available
+        ? "No small model"
+        : "Ollama offline";
+  const activeTone: BadgeTone =
+    status.ready && status.effective_model
+      ? config.enabled
+        ? "good"
+        : "off"
+      : status.available
+        ? "wait"
+        : "off";
+  const statusDetail =
+    status.ready && status.effective_model
+      ? config.enabled
+        ? "Active for in-app dictation (Ctrl+M) and top-pill voice."
+        : "Turn on Fix dictated words above to use this model."
+      : !status.available
+        ? status.reason ||
+          `Ollama not running — dictation uses raw text. Install and start Ollama to enable one-click download of ${recommended} (~398 MB).`
+        : status.reason || "No small local model (≤ 4 GiB) installed — dictation uses raw text.";
+
+  const hasSavedExplicit =
+    !!config.model && !status.models.some((m) => m.name === config.model);
+
+  return (
+    <section className="group">
+      <h2>
+        Voice word cleanup (local Ollama)
+        <button
+          type="button"
+          className="button quiet small"
+          disabled={refreshing}
+          onClick={() => void manualRefresh()}
+        >
+          {refreshing ? "Checking…" : "Refresh"}
+        </button>
+      </h2>
+      <div className="list">
+        <article className="item">
+          <div className="item-text">
+            <strong>Fix dictated words with local model</strong>
+            <span>
+              Uses a small local Ollama model and your chat context to fix speech-to-text mistakes like
+              &ldquo;orth&rdquo; → &ldquo;auth&rdquo; or &ldquo;hyper land&rdquo; → &ldquo;Hyprland&rdquo;. Runs on
+              localhost only.
+            </span>
+          </div>
+          <Switch
+            on={config.enabled}
+            onChange={(enabled) => void save({ enabled })}
+            label="Fix dictated words with local model"
+          />
+        </article>
+
+        <ReadinessRow
+          title="Local model status"
+          detail={statusDetail}
+          badge={activeBadge}
+          tone={activeTone}
+        />
+
+        {pullActive && pulling && (
+          <article className="item">
+            <div className="item-text">
+              <strong>
+                {`Downloading ${pulling.model}…${pullPct !== null ? ` ${pullPct}%` : ""}`}
+              </strong>
+              <span>{pulling.status || "Downloading from local Ollama…"}</span>
+              <div
+                className={`meter-track pill-progress${pullPct === null ? " indeterminate" : ""}`}
+                role="progressbar"
+                aria-label={`Downloading ${pulling.model}`}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={pullPct ?? undefined}
+              >
+                <div style={{ width: pullPct !== null ? `${pullPct}%` : "35%" }} />
+              </div>
+            </div>
+            <button
+              type="button"
+              className="button quiet small"
+              disabled={pullBusy}
+              onClick={() => void cancelPull()}
+            >
+              Cancel
+            </button>
+          </article>
+        )}
+
+        {pulling?.error && (
+          <article className="item">
+            <div className="item-text">
+              <strong>{`Download failed (${pulling.model})`}</strong>
+              <em className="error">{pulling.error}</em>
+            </div>
+            <div className="pill-actions">
+              <button
+                type="button"
+                className="button small"
+                disabled={pullBusy}
+                onClick={() => void startPull(pulling.model)}
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                className="button quiet small"
+                disabled={pullBusy}
+                onClick={() => void cancelPull()}
+              >
+                Dismiss
+              </button>
+            </div>
+          </article>
+        )}
+
+        {status.available && !status.recommended_installed && !pulling && (
+          <article className="item">
+            <div className="item-text">
+              <strong>{`Recommended model (${recommended})`}</strong>
+              <span>Compact local model (~398 MB) for fast dictation cleanup.</span>
+            </div>
+            <button
+              type="button"
+              className="button primary small"
+              disabled={pullBusy}
+              onClick={() => void startPull(recommended)}
+            >
+              {pullBusy ? "Starting…" : `Download ${recommended} (~398 MB)`}
+            </button>
+          </article>
+        )}
+
+        <article className="item">
+          <div className="item-text">
+            <strong>Model</strong>
+            <span>Auto picks the smallest suitable local model (≤ 4 GiB) so dictation stays fast.</span>
+          </div>
+          <select
+            className="field pill-select"
+            aria-label="Local Ollama model for dictation cleanup"
+            value={config.model}
+            onChange={(e) => void save({ model: e.target.value })}
+          >
+            <option value="">
+              {`Auto (smallest local)${!config.model && status.effective_model ? ` · ${status.effective_model}` : ""}`}
+            </option>
+            {hasSavedExplicit && (
+              <option value={config.model}>{config.model} (saved)</option>
+            )}
+            {status.models.map((m) => {
+              const size = formatModelSize(m.size_bytes);
+              const meta = [size, m.eligible ? "" : "large / skipped by Auto"].filter(Boolean).join(" · ");
+              return (
+                <option key={m.name} value={m.name}>
+                  {meta ? `${m.name} (${meta})` : m.name}
+                </option>
+              );
+            })}
+          </select>
+        </article>
+
+        <article className="item pill-vocab">
+          <div className="item-text">
+            <strong>Custom vocabulary</strong>
+            <span>
+              Comma-separated names, acronyms, and terms to recognize (for example: auth, OAuth, Hyprland, Tauri,
+              Wayland, Muse).
+            </span>
+          </div>
+          <input
+            className="field"
+            type="text"
+            aria-label="Custom vocabulary"
+            placeholder="auth, OAuth, Hyprland, Tauri, Wayland, Muse"
+            value={vocabText}
+            onFocus={() => {
+              vocabFocused.current = true;
+            }}
+            onChange={(e) => setVocabText(e.target.value)}
+            onBlur={() => {
+              vocabFocused.current = false;
+              commitVocabulary();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                e.currentTarget.blur();
+              }
+            }}
+          />
+        </article>
+      </div>
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </section>
   );
 }
 
@@ -122,43 +494,50 @@ export function PillSettings() {
   };
 
   if (!status) {
-    if (!error) return null;
     return (
-      <section className="group">
-        <h2>Top pill &amp; Voice</h2>
-        <div className="list">
-          <article className="item">
-            <div className="item-text">
-              <strong>Could not read pill status</strong>
-              <em className="error">{error}</em>
+      <>
+        {error && (
+          <section className="group">
+            <h2>Top pill &amp; Voice</h2>
+            <div className="list">
+              <article className="item">
+                <div className="item-text">
+                  <strong>Could not read pill status</strong>
+                  <em className="error">{error}</em>
+                </div>
+                <button type="button" className="button small" onClick={() => void manualRefresh()}>
+                  Retry
+                </button>
+              </article>
             </div>
-            <button type="button" className="button small" onClick={() => void manualRefresh()}>
-              Retry
-            </button>
-          </article>
-        </div>
-      </section>
+          </section>
+        )}
+        <VoiceFixSettings />
+      </>
     );
   }
 
-  // Non-Linux platforms: calm explanation instead of broken Wayland toggles.
+  // Non-Linux platforms: calm explanation instead of broken Wayland toggles, plus cross-platform voice word cleanup.
   if (status.platform.toLowerCase() !== "linux") {
     return (
-      <section className="group">
-        <h2>Top pill &amp; Voice</h2>
-        <div className="list">
-          <article className="item">
-            <div className="item-text">
-              <strong>Linux Wayland only</strong>
-              <span>
-                The top-of-screen pill needs Linux with a Wayland compositor and GTK4 Layer Shell. On{" "}
-                {platformLabel(status.platform)}, Muse still works from the main window and Quick ask.
-              </span>
-            </div>
-            <span className="pill-badge">Linux Wayland</span>
-          </article>
-        </div>
-      </section>
+      <>
+        <section className="group">
+          <h2>Top pill &amp; Voice</h2>
+          <div className="list">
+            <article className="item">
+              <div className="item-text">
+                <strong>Linux Wayland only</strong>
+                <span>
+                  The top-of-screen pill needs Linux with a Wayland compositor and GTK4 Layer Shell. On{" "}
+                  {platformLabel(status.platform)}, Muse still works from the main window and Quick ask.
+                </span>
+              </div>
+              <span className="pill-badge">Linux Wayland</span>
+            </article>
+          </div>
+        </section>
+        <VoiceFixSettings />
+      </>
     );
   }
 
@@ -409,6 +788,8 @@ export function PillSettings() {
           </p>
         )}
       </section>
+
+      <VoiceFixSettings />
 
       <section className="group">
         <h2>

@@ -116,6 +116,11 @@ const COMMANDS: &[&str] = &[
     "pill_config_set",
     "pill_toggle",
     "pill_restart",
+    "voice_fix_status",
+    "voice_fix_config_set",
+    "voice_fix_pull",
+    "voice_fix_pull_cancel",
+    "fix_dictation",
 ];
 
 fn git(args: &[&str]) -> Option<String> {

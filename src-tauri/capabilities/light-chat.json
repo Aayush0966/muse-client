@@ -50,6 +50,7 @@
     "allow-chat-page-show",
     "allow-chat-page-close",
     "allow-chat-page-look",
-    "allow-copy-text"
+    "allow-copy-text",
+    "allow-fix-dictation"
   ]
 }

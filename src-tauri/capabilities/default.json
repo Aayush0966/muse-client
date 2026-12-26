@@ -76,6 +76,11 @@
     "allow-pill-config-get",
     "allow-pill-config-set",
     "allow-pill-toggle",
-    "allow-pill-restart"
+    "allow-pill-restart",
+    "allow-voice-fix-status",
+    "allow-voice-fix-config-set",
+    "allow-voice-fix-pull",
+    "allow-voice-fix-pull-cancel",
+    "allow-fix-dictation"
   ]
 }

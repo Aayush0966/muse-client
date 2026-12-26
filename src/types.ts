@@ -160,3 +160,38 @@ export type PillStatus = {
   last_error: string | null;
   config: PillConfig;
 };
+
+// Mirrors src-tauri/src/voice_fix.rs.
+export type VoiceFixConfig = {
+  enabled: boolean;
+  model: string;
+  ollama_url: string;
+  vocabulary: string[];
+};
+export type VoiceFixModel = {
+  name: string;
+  size_bytes: number;
+  eligible: boolean;
+};
+export type VoiceFixPull = {
+  model: string;
+  status: string;
+  progress: number | null;
+  error: string | null;
+};
+export type VoiceFixStatus = {
+  available: boolean;
+  ready: boolean;
+  effective_model: string | null;
+  models: VoiceFixModel[];
+  reason: string | null;
+  config: VoiceFixConfig;
+  recommended_model: string;
+  recommended_installed: boolean;
+  pulling: VoiceFixPull | null;
+};
+export type VoiceFixResult = {
+  text: string;
+  changed: boolean;
+  model: string | null;
+};

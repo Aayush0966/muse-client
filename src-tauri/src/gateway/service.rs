@@ -3393,6 +3393,33 @@ pub(crate) async fn pill_send(
         .map_err(self::text)
 }
 
+/// Up to `max_messages` recent finished non-empty `(role, text)` messages from
+/// `id`'s active chat, for local voice-transcript context cleanup. Skips
+/// temporary chats so private chats never leave their session.
+pub(crate) fn recent_context(app: &AppHandle, id: &str, max_messages: usize) -> Vec<(String, String)> {
+    let Some(account) = existing(app, id) else {
+        return Vec::new();
+    };
+    account
+        .change(|t| {
+            if t.view.session.as_ref().is_some_and(|s| t.temp.contains(s)) {
+                return Vec::new();
+            }
+            let mut picked: Vec<(String, String)> = t
+                .view
+                .messages
+                .iter()
+                .rev()
+                .filter(|m| m.done && m.tool_result.is_none() && !m.text.trim().is_empty())
+                .take(max_messages)
+                .map(|m| (m.role.to_string(), m.text.clone()))
+                .collect();
+            picked.reverse();
+            picked
+        })
+        .unwrap_or_default()
+}
+
 /// Clear the voice-turn seatbelt flag once the pill turn has settled or stopped.
 pub(crate) fn pill_clear_voice_turn(app: &AppHandle, id: &str, session: &Option<String>) {
     if let Some(account) = existing(app, id) {

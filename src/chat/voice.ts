@@ -46,7 +46,7 @@ export type VoiceUIOptions = {
 export type VoiceUI = {
   open: (beforeText: string) => void;
   close: () => void;
-  setPhase: (phase: VoicePhase) => void;
+  setPhase: (phase: VoicePhase, label?: string) => void;
   setLevel: (level: number, bands: number[]) => void;
   setText: (spoken: string) => void;
   getPhase: () => VoicePhase;
@@ -114,6 +114,7 @@ export function createVoiceUI(opts: VoiceUIOptions): VoiceUI {
   const ctx = canvas.getContext("2d");
 
   let phase: VoicePhase = "idle";
+  let statusOverride = "";
   let style: VoiceStyle = localStorage.getItem(STYLE_KEY) === "ascii" ? "ascii" : "dots";
   let beforeText = "";
   let spokenWords: string[] = [];
@@ -365,7 +366,7 @@ export function createVoiceUI(opts: VoiceUIOptions): VoiceUI {
       timer.hidden = false;
       timer.textContent = formatElapsed(listeningSince ? Date.now() - listeningSince : 0);
     } else if (phase === "stopping") {
-      statusText.textContent = "Finishing";
+      statusText.textContent = statusOverride || "Finishing";
       timer.hidden = !listeningSince;
     } else {
       statusText.textContent = "";
@@ -655,6 +656,7 @@ export function createVoiceUI(opts: VoiceUIOptions): VoiceUI {
       spokenWords = [];
       listeningSince = null;
       phase = "connecting";
+      statusOverride = "";
       composer.classList.add("dictating");
       card.hidden = false;
       readPalette();
@@ -669,6 +671,7 @@ export function createVoiceUI(opts: VoiceUIOptions): VoiceUI {
 
     close() {
       phase = "idle";
+      statusOverride = "";
       listeningSince = null;
       beforeText = "";
       spokenWords = [];
@@ -678,13 +681,14 @@ export function createVoiceUI(opts: VoiceUIOptions): VoiceUI {
       stopLoop();
     },
 
-    setPhase(next: VoicePhase) {
+    setPhase(next: VoicePhase, label?: string) {
       if (next === "idle") {
         this.close();
         return;
       }
       if (phase === "idle") return;
       phase = next;
+      statusOverride = label ?? "";
       if (next === "listening" && listeningSince === null) {
         listeningSince = Date.now();
         clearInterval(timerHandle);

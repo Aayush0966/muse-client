@@ -57,6 +57,7 @@ mod shell;
 mod tabs;
 mod tray;
 mod update;
+mod voice_fix;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -316,7 +317,7 @@ async fn toggle_chat_mic(app: tauri::AppHandle, account: Option<String>) -> Resu
 
 /// Only the app's own local screens (`main`, `quick`, or account chat pages
 /// `/chat.html` — never external page tabs `muse-p*`) may write the clipboard.
-fn is_local_app_webview(label: &str, url: Option<&Url>) -> bool {
+pub(crate) fn is_local_app_webview(label: &str, url: Option<&Url>) -> bool {
     if label == "main" {
         return true;
     }
@@ -1228,6 +1229,7 @@ pub fn run() {
         .manage(gateway::call::VoiceCalls::default())
         .manage(meet::Meetings::default())
         .manage(pill::Pill::default())
+        .manage(voice_fix::VoiceFix::default())
         // Widgets load from widget://, not srcdoc: a srcdoc document
         // inherits the window's policy (no inline scripts) and stays
         // blank. Served documents carry their own policy instead.
@@ -1422,7 +1424,12 @@ pub fn run() {
             pill::pill_config_get,
             pill::pill_config_set,
             pill::pill_toggle,
-            pill::pill_restart
+            pill::pill_restart,
+            voice_fix::voice_fix_status,
+            voice_fix::voice_fix_config_set,
+            voice_fix::voice_fix_pull,
+            voice_fix::voice_fix_pull_cancel,
+            voice_fix::fix_dictation
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
