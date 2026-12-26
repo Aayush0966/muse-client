@@ -16,6 +16,8 @@ const QUESTION: std::time::Duration = std::time::Duration::from_secs(30);
 enum Target {
     /// Show the app on this tab.
     Tab(String),
+    /// Show this workflow run.
+    Run(String),
     /// A pending approval and the actions it offers.
     Approval { id: u64, account: Option<String>, allow: bool, deny: bool },
 }
@@ -58,6 +60,11 @@ fn focus_on_hyprland() {
     if !dispatch(&[&format!("hl.dsp.focus({{ window = \"{window}\" }})")]) {
         dispatch(&["focuswindow", &window]);
     }
+}
+
+/// Something about a workflow's run, opened by its id.
+pub(crate) fn run(app: &AppHandle, title: &str, body: &str, run: &str) {
+    show(app, title, body, Target::Run(run.to_string()));
 }
 
 /// Muse is waiting in `tab`.
@@ -190,7 +197,7 @@ fn show(app: &AppHandle, title: &str, body: &str, target: Target) {
     tauri::async_runtime::spawn(async move {
         let since = std::time::Instant::now();
         let wanted = || match &target {
-            Target::Tab(_) => since.elapsed() < GLANCE,
+            Target::Tab(_) | Target::Run(_) => since.elapsed() < GLANCE,
             // Until it is answered, here or in the app, or has run out.
             Target::Approval { id, .. } => super::approvals::is_waiting(&app, *id),
         };
@@ -205,6 +212,10 @@ fn show(app: &AppHandle, title: &str, body: &str, target: Target) {
         };
         match target {
             Target::Tab(tab) => reveal(&app, Some(&tab)),
+            Target::Run(run) => {
+                reveal(&app, None);
+                let _ = app.emit("workflow://open", run);
+            }
             Target::Approval { id, account, allow, deny } => match pressed.as_str() {
                 "allow" if allow => super::approvals::answer(&app, id, true, false),
                 "deny" if deny => super::approvals::answer(&app, id, false, false),

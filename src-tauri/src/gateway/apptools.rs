@@ -173,6 +173,10 @@ pub fn skill_file(skills: &[(String, String, String)], relay: Option<(&str, bool
     for (name, about) in crate::desktop::TOOLS {
         out.push_str(&format!("- `{name}`: {about}\n"));
     }
+    out.push_str("\n## Workflows (Work mode)\n\nTasks the user saved as steps, with inputs and their own questions to the user. When one fits, run it instead of doing the steps yourself: fill its inputs from what the user said, and ask for what they left out. Offer to save one when the user keeps asking for the same task. Send {\"tool\": \"workflow_help\"} for arguments and the format before first use.\n\n");
+    for (name, about) in crate::workflows::TOOLS {
+        out.push_str(&format!("- `{name}`: {about}\n"));
+    }
     out.push_str("\n## Skills the user added\n\nNames only. When one might fit the task, read its SKILL.md and use it without being asked.\n\n");
     if skills.is_empty() {
         out.push_str("None yet.\n");
@@ -194,7 +198,7 @@ While you work, do not narrate: the app already shows every step you take. No "L
 1. You control the user's app by writing a ```muse-app block in your reply, for example {"tool": "open", "url": "https://example.com"}. The app runs it and sends you "[muse-app result]". You always have this control.
 2. Websites (visit, check, login, form, purchase, reading a specific site) happen only in the app, never in your own browser, so the user can watch and take over. Open a NEW tab for each task with open, work only in that tab, and close_tab when done. Your own web search is fine for finding pages. Stuck, a login or a CAPTCHA: use attention and wait.
 3. When the user's other Muse knows or owns something you need, ask it with ask_muse: one clear, self-contained question. When it asks you, just answer.
-4. Before building, researching or checking anything, look at the user's skills and the app's tools. If one fits, use it without being asked.
+4. Before building, researching or checking anything, look at the user's workflows (workflow_list), skills and the app's tools. If one fits, use it without being asked.
 5. Choose the reply format yourself: ```muse-ask for decisions, ```artifact (with a <title>) for interactive visualizations, dashboards, tools and reports that open beside the chat (same title creates a new version), ```mermaid or ```svg for diagrams, and compact ```html only for small inline widgets. Read SKILL.md for theme variables, charting CDNs and window.muse interactivity hooks.
 
 [C] Chat mode: discussion and research. Use your own browser and tools freely, and no app tools."#;
@@ -305,6 +309,13 @@ pub fn describe(app: Option<&AppHandle>, request: &Value) -> (String, String) {
         "run_command" => "Run command",
         "git_status" => "Git status",
         "git_diff" => "Git diff",
+        "workflow_list" => "Look at your workflows",
+        "workflow_help" => "Workflow tools help",
+        "workflow_get" => "Read workflow",
+        "workflow_save" => "Save workflow",
+        "workflow_run" => "Run workflow",
+        "workflow_status" => "Check workflow run",
+        "workflow_stop" => "Stop workflow",
         "desktop_help" => "Desktop tools help",
         "desktop_screenshot" => "Desktop screenshot",
         "desktop_windows" => "List desktop windows",
@@ -317,7 +328,7 @@ pub fn describe(app: Option<&AppHandle>, request: &Value) -> (String, String) {
     };
     if !title.is_empty() {
         let argv = request["argv"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "));
-        let detail = ["url", "question", "message", "text", "selector", "key", "direction", "path", "repo", "command"]
+        let detail = ["url", "question", "message", "text", "selector", "key", "direction", "path", "repo", "command", "id", "run"]
             .iter()
             .map(|k| text(k))
             .chain(argv)
@@ -382,6 +393,12 @@ pub fn run(app: &AppHandle, account: &str, request: &Value, mode: crate::approva
     if crate::computer::is_tool(name) {
         return match crate::computer::run(app, account, request, work, mode) {
             Ok(text) => Outcome { ok: true, text: clip(&text, MOST_RESULT), image: None },
+            Err(error) => fail(error),
+        };
+    }
+    if crate::workflows::is_tool(name) {
+        return match crate::workflows::tool(app, account, request, work, mode) {
+            Ok(text) => Outcome { ok: true, text: clip(&text, MOST_RESULTS), image: None },
             Err(error) => fail(error),
         };
     }
@@ -476,7 +493,7 @@ mod tests {
         assert!(rules.starts_with(chat::CONTEXT_OPEN) && rules.ends_with(chat::CONTEXT_CLOSE));
         assert!(file.contains(RULES));
         assert!(file.starts_with("---\nname: muse-client-app") && file.contains("muse-client-x/SKILL.md") && file.contains("ask_muse"));
-        assert!(file.contains("`run_command`") && file.contains("computer_help") && !file.contains("argv"), "computer tools: names in the file, schema on demand");
+        assert!(file.contains("`run_command`") && file.contains("computer_help") && file.contains("`workflow_run`") && !file.contains("argv"), "computer tools: names in the file, schema on demand");
         assert!(!file.contains("does x"), "skills: names in the file, the skill itself on demand");
         assert!(file.contains("```artifact") && file.contains("window.muse.sendPrompt") && file.contains("```mermaid"));
         assert!(answer(&[("Open site".into(), true, "ok".into())]).starts_with(chat::RESULT_MARK));

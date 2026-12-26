@@ -1,0 +1,211 @@
+{
+  "id": "check-pr",
+  "name": "Check a pull request",
+  "about": "Reads a pull request, its checks and its changes on GitHub, and says whether it is ready to merge. Changes nothing.",
+  "inputs": [
+    {
+      "name": "repo",
+      "label": "Repository",
+      "required": true,
+      "hint": "owner/name on GitHub"
+    },
+    {
+      "name": "pr",
+      "label": "Pull request",
+      "kind": "number",
+      "required": true,
+      "hint": "Its number"
+    }
+  ],
+  "steps": [
+    {
+      "id": "info",
+      "kind": "command",
+      "title": "Read the pull request",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/pulls/{{pr}}",
+        "--jq",
+        "{title, state, draft, merged, author: .user.login, base: .base.ref, head: .head.ref, sha: .head.sha, additions, deletions, changed_files, body: ((.body // \"\")[0:3000]), url: .html_url}"
+      ],
+      "save": "info"
+    },
+    {
+      "id": "open",
+      "kind": "check",
+      "title": "Is it still open?",
+      "branches": [
+        {
+          "label": "Merged",
+          "left": "{{info.merged}}",
+          "op": "is",
+          "right": "true",
+          "next": "already"
+        },
+        {
+          "label": "Closed",
+          "left": "{{info.state}}",
+          "op": "is",
+          "right": "closed",
+          "next": "closed"
+        }
+      ]
+    },
+    {
+      "id": "checks",
+      "kind": "command",
+      "title": "Look at its checks",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/commits/{{info.sha}}/check-runs?per_page=100",
+        "--jq",
+        "{total: .total_count, failed: ([.check_runs[] | select(.conclusion == \"failure\" or .conclusion == \"timed_out\" or .conclusion == \"cancelled\" or .conclusion == \"action_required\") | .name] | unique | join(\", \")), waiting: ([.check_runs[] | select(.status != \"completed\") | .name] | unique | join(\", \"))}"
+      ],
+      "save": "checks"
+    },
+    {
+      "id": "merge",
+      "kind": "command",
+      "title": "See if it merges cleanly",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/pulls/{{pr}}",
+        "--jq",
+        "{state: (.mergeable_state // \"unknown\")}"
+      ],
+      "save": "merge",
+      "on_error": "skip",
+      "until": {
+        "left": "{{output.state}}",
+        "op": "is_not",
+        "right": "unknown",
+        "every": 3,
+        "up_to": 30
+      }
+    },
+    {
+      "id": "files",
+      "kind": "command",
+      "title": "Read the changes",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/pulls/{{pr}}/files?per_page=100",
+        "--jq",
+        "[.[] | \"\\(.status) \\(.filename) +\\(.additions) -\\(.deletions)\\n\\((.patch // \"\")[0:1500])\"] | join(\"\\n\\n\") | .[0:20000]"
+      ],
+      "save": "files"
+    },
+    {
+      "id": "gate",
+      "kind": "check",
+      "title": "Anything in the way?",
+      "branches": [
+        {
+          "label": "Checks failed",
+          "left": "{{checks.failed}}",
+          "op": "not_empty",
+          "next": "failing"
+        },
+        {
+          "label": "Checks running",
+          "left": "{{checks.waiting}}",
+          "op": "not_empty",
+          "next": "running"
+        },
+        {
+          "label": "Conflicts",
+          "left": "{{merge.state}}",
+          "op": "is",
+          "right": "dirty",
+          "next": "conflicts"
+        },
+        {
+          "label": "Draft",
+          "left": "{{info.draft}}",
+          "op": "is",
+          "right": "true",
+          "next": "draft"
+        }
+      ]
+    },
+    {
+      "id": "review",
+      "kind": "write",
+      "title": "Review the changes",
+      "save": "review",
+      "on_error": "skip",
+      "prompt": "Review this pull request for someone deciding whether to merge it. First what it changes, in two sentences. Then only real problems (bugs, missing cases, risky changes), each with its file; say so if you see none.\n\nTitle: {{info.title}}\nDescription: {{info.body}}\n\nChanges:\n{{files}}"
+    },
+    {
+      "id": "verdict",
+      "kind": "decide",
+      "title": "Ready to merge?",
+      "question": "Is this pull request ready to merge?",
+      "about": "Title: {{info.title}}\nBy {{info.author}}, {{info.changed_files}} files, +{{info.additions}} -{{info.deletions}}\nIts checks passed and it merges cleanly.\n\nReview:\n{{review}}\n\nChanges:\n{{files}}",
+      "options": [
+        {
+          "label": "Ready",
+          "when": "no real problem was found",
+          "next": "ready"
+        },
+        {
+          "label": "Needs work",
+          "when": "there is a bug or something is missing",
+          "next": "work"
+        }
+      ]
+    },
+    {
+      "id": "ready",
+      "kind": "finish",
+      "title": "Ready",
+      "message": "Ready to merge: {{info.title}}\n\n{{review}}"
+    },
+    {
+      "id": "work",
+      "kind": "finish",
+      "title": "Needs work",
+      "message": "Needs work: {{info.title}}\n\n{{review}}"
+    },
+    {
+      "id": "failing",
+      "kind": "finish",
+      "title": "Checks failed",
+      "message": "Not ready: checks failed on {{info.title}}: {{checks.failed}}"
+    },
+    {
+      "id": "running",
+      "kind": "finish",
+      "title": "Checks running",
+      "message": "Not yet: checks are still running on {{info.title}}: {{checks.waiting}}"
+    },
+    {
+      "id": "conflicts",
+      "kind": "finish",
+      "title": "Conflicts",
+      "message": "Not ready: {{info.title}} has conflicts with {{info.base}}"
+    },
+    {
+      "id": "draft",
+      "kind": "finish",
+      "title": "Still a draft",
+      "message": "Not ready: {{info.title}} is still a draft"
+    },
+    {
+      "id": "already",
+      "kind": "finish",
+      "title": "Already merged",
+      "message": "Already merged: {{info.title}}"
+    },
+    {
+      "id": "closed",
+      "kind": "finish",
+      "title": "Closed",
+      "message": "Closed without merging: {{info.title}}"
+    }
+  ]
+}

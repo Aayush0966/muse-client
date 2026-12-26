@@ -573,7 +573,8 @@ pub(crate) fn cap_for_voice(mode: ApprovalMode, voice_turn: bool) -> ApprovalMod
 pub(crate) fn is_destructive_request(req: &ApprovalRequest) -> bool {
     let title = req.title.to_ascii_lowercase();
     let detail = req.detail.to_ascii_lowercase();
-    title.contains("destructive")
+    req.gate
+        || title.contains("destructive")
         || title.contains("delete")
         || detail.contains("looks destructive")
         || detail.contains("delete or change things")
@@ -2267,6 +2268,7 @@ mod tests {
             tool: None,
             always: false,
             session: false,
+            gate: false,
             at: 0,
             expires_at: None,
         };
@@ -2277,8 +2279,10 @@ mod tests {
         }));
         assert!(is_destructive_request(&ApprovalRequest {
             detail: "LOOKS DESTRUCTIVE (rm)".into(),
-            ..base
+            ..base.clone()
         }));
+        // A workflow's stop always gets the warning.
+        assert!(is_destructive_request(&ApprovalRequest { gate: true, ..base }));
     }
 
     #[cfg(target_os = "linux")]

@@ -766,5 +766,185 @@
     return { pressed: spec.key, target: describe(e), focused };
   }
 
+  // ---- Saved workflows (src/workflows) ----
+
+  const CLICKS =
+    "a,button,input[type=submit],input[type=button],input[type=reset],input[type=checkbox],input[type=radio],[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[role=checkbox],[role=radio],[role=switch],summary,label";
+  const FIELDS = 'input,textarea,select,[contenteditable="true"],[contenteditable=""],[role="textbox"]';
+
+  // What an element looks like, to find it again when the page has changed
+  // (workflows/model.rs Target).
+  const portrait = (e) => {
+    const field = isEditableField(e) || e instanceof HTMLSelectElement;
+    const text = field ? fieldLabel(e) : tidy(clickLabel(e) || e.labels?.[0]?.innerText, 120);
+    return {
+      selector: uniqueSelector(e),
+      text,
+      tag: e.tagName.toLowerCase(),
+      role: e.getAttribute("role") || "",
+      name: e.getAttribute("name") || "",
+      test_id: e.getAttribute("data-testid") || "",
+      href: e instanceof HTMLAnchorElement && /^https?:/.test(e.href) ? e.href.slice(0, 300) : "",
+      near: rowContext(e, text).slice(0, 120),
+    };
+  };
+
+  // For finding a recorded element: what its selector hits now, and
+  // everything of the same sort on the page.
+  if (a.op === "locate") {
+    const mode = a.mode;
+    const fits = (e) =>
+      visible(e) && !e.closest("#muse-client-veil") &&
+      (mode === "type" ? isEditableField(e) : mode === "select" ? e instanceof HTMLSelectElement : true);
+    let at = null;
+    if (a.selector) {
+      try {
+        at = Array.from(document.querySelectorAll(a.selector)).find(fits) || null;
+      } catch (_) {
+        return { error: "invalid CSS selector" };
+      }
+    }
+    const wanted = mode === "type" ? FIELDS : mode === "select" ? "select" : mode === "read" ? "main,article,section,[role=main],table,ul,ol,h1,h2,h3,[id]" : CLICKS;
+    const others = Array.from(document.querySelectorAll(wanted)).filter(fits).slice(0, 400).map(portrait);
+    return { at: at && portrait(at), others };
+  }
+
+  // Is there still a sign-in to do here? Looks only at which fields exist.
+  if (a.op === "signin") {
+    const fields = Array.from(document.querySelectorAll("input")).filter(visible);
+    const asks = (e) => isPasswordField(e) || /current-password|one-time-code|username/.test(e.autocomplete || "");
+    const place = /(^|[/.])(login|signin|sign-in|sign_in|accounts|auth|sso)([/.?]|$)/i.test(location.hostname + location.pathname);
+    const named = place && fields.some((e) => /^(email|text|tel)$/.test(e.type) && /user|mail|login|phone|identifier/i.test(`${e.name} ${e.id} ${e.placeholder}`));
+    const text = document.body ? document.body.innerText.toLowerCase() : "";
+    return {
+      url: location.href,
+      ready: document.readyState === "complete" && text.trim().length > 0,
+      form: fields.some(asks) || named,
+      found: !a.text_match || text.includes(tidy(a.text_match, 500).toLowerCase()),
+    };
+  }
+
+  // Note what the user does here, and hand over what was noted since the last
+  // look. Passwords, card numbers and codes are never read: only that there
+  // was one. The notes wait in sessionStorage so a page change keeps them.
+  if (a.op === "record") {
+    const KEY = "muse-client-tape";
+    const load = () => {
+      try {
+        return JSON.parse(sessionStorage.getItem(KEY) || "[]");
+      } catch (_) {
+        return [];
+      }
+    };
+    const store = (list) => {
+      try {
+        if (list.length) sessionStorage.setItem(KEY, JSON.stringify(list));
+        else sessionStorage.removeItem(KEY);
+      } catch (_) {
+        // A page without storage: what is noted between looks may be lost.
+      }
+    };
+    if (a.stop) {
+      const rest = load();
+      store([]);
+      window.__museTape?.();
+      return { events: rest, url: location.href };
+    }
+    if (!window.__museTape) {
+      const note = (kind, e, value) => {
+        const list = load();
+        const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        list.push({ id, kind, target: kind === "secret" ? {} : portrait(e), value: value || "", url: location.href, at: Date.now() });
+        store(list.slice(-200));
+      };
+      const secret = (e) => {
+        const words = `${e.autocomplete || ""} ${e.name || ""} ${e.id || ""} ${fieldLabel(e)}`;
+        return isPasswordField(e) || /password|passcode|one-time|otp|\bcc-|card.?number|cvv|cvc|security code|\bpin\b/i.test(words);
+      };
+      const typed = new Map();
+      const flush = (e) => {
+        if (!typed.has(e)) return;
+        typed.delete(e);
+        if (!secret(e)) note("type", e, "value" in e ? e.value : e.innerText);
+      };
+      let entered = 0;
+      let labelled = null;
+      const on = {
+        input: (ev) => {
+          const e = ev.target;
+          if (!ev.isTrusted || !isEditableField(e)) return;
+          if (secret(e)) {
+            if (!typed.has(e)) note("secret", e);
+            typed.set(e, true);
+            return;
+          }
+          typed.set(e, true);
+        },
+        change: (ev) => {
+          const e = ev.target;
+          if (!ev.isTrusted) return;
+          if (e instanceof HTMLSelectElement) note("select", e, tidy(e.options[e.selectedIndex]?.text, 200));
+          else flush(e);
+        },
+        focusout: (ev) => flush(ev.target),
+        keydown: (ev) => {
+          const e = ev.target;
+          if (!ev.isTrusted || ev.key !== "Enter" || ev.isComposing || !isEditableField(e)) return;
+          if ((e instanceof HTMLTextAreaElement || e.isContentEditable) && !ev.ctrlKey && !ev.metaKey) return;
+          flush(e);
+          entered = Date.now();
+          if (!secret(e)) note("enter", e);
+        },
+        click: (ev) => {
+          if (!ev.isTrusted) return;
+          for (const e of Array.from(typed.keys())) flush(e);
+          // Enter in a form also "clicks" its button.
+          if (ev.detail === 0 && Date.now() - entered < 400) return;
+          const from = ev.target instanceof Element ? ev.target : ev.target?.parentElement;
+          let e = from?.closest(CLICKS);
+          for (let up = from, i = 0; !e && up && up !== document.body && i < 5; up = up.parentElement, i++) {
+            if (getComputedStyle(up).cursor === "pointer") e = up;
+          }
+          if (!e || isEditableField(e) || e instanceof HTMLSelectElement) return;
+          if (e instanceof HTMLLabelElement) {
+            if (e.control && (isEditableField(e.control) || e.control instanceof HTMLSelectElement)) return;
+            labelled = e.control;
+          } else if (e === labelled) {
+            labelled = null;
+            return;
+          }
+          note("click", e);
+        },
+        // Storage stays behind when a link leaves the site: hold the link
+        // until what was noted has been read.
+        leave: (ev) => {
+          if (!ev.isTrusted || ev.defaultPrevented || ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+          const link = ev.target instanceof Element && ev.target.closest("a[href]");
+          if (!link || (link.target && link.target !== "_self") || !/^https?:/.test(link.href) || link.origin === location.origin) return;
+          ev.preventDefault();
+          setTimeout(() => location.assign(link.href), 450);
+        },
+      };
+      for (const kind of ["input", "change", "focusout", "keydown", "click"]) window.addEventListener(kind, on[kind], true);
+      window.addEventListener("click", on.leave, false);
+      window.__museTape = () => {
+        for (const kind of ["input", "change", "focusout", "keydown", "click"]) window.removeEventListener(kind, on[kind], true);
+        window.removeEventListener("click", on.leave, false);
+        delete window.__museTape;
+      };
+    }
+    const events = load();
+    store([]);
+    // What is selected, for "Keep this text".
+    let selection = null;
+    const picked = getSelection();
+    if (picked && !picked.isCollapsed && picked.rangeCount) {
+      const box = picked.getRangeAt(0).commonAncestorContainer;
+      const e = box instanceof Element ? box : box.parentElement;
+      if (e && e !== document.body && e !== document.documentElement) selection = { ...portrait(e), text: "" };
+    }
+    return { events, selection, url: location.href, title: document.title };
+  }
+
   return { error: "unknown op" };
 }

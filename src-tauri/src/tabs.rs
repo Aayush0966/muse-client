@@ -434,6 +434,19 @@ pub(crate) fn request_attention(app: &AppHandle, id: &str, message: String) {
     changed(app);
 }
 
+/// Muse's part in this tab is over for now: it no longer counts as working,
+/// so the veil goes and the user can use the page at once.
+pub(crate) fn rest(app: &AppHandle, id: &str) {
+    with(app, |inner| {
+        let tab = inner.tabs.entry(id.to_string()).or_default();
+        tab.active.clear();
+        tab.recent.clear();
+        tab.veiled = false;
+    });
+    run_veil(app, id, false);
+    changed(app);
+}
+
 /// The latest Muse action still running or just finished in this tab.
 pub(crate) fn working_actor(app: &AppHandle, id: &str) -> Option<String> {
     with(app, |inner| {

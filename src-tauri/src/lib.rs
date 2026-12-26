@@ -58,6 +58,7 @@ mod tabs;
 mod tray;
 mod update;
 mod voice_fix;
+mod workflows;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -1230,6 +1231,7 @@ pub fn run() {
         .manage(meet::Meetings::default())
         .manage(pill::Pill::default())
         .manage(voice_fix::VoiceFix::default())
+        .manage(workflows::Workflows::default())
         // Widgets load from widget://, not srcdoc: a srcdoc document
         // inherits the window's policy (no inline scripts) and stays
         // blank. Served documents carry their own policy instead.
@@ -1241,6 +1243,7 @@ pub fn run() {
             // in the log even if everything after this misbehaves.
             debug::init(app.handle());
             agents::load(app.handle());
+            workflows::load(app.handle());
             apply_zoom(app.handle());
             relay::sync_paired(app.handle());
             // Shell jobs that outlived the last run get their timeout watch back.
@@ -1364,6 +1367,25 @@ pub fn run() {
             wallpaper::get_wallpaper_theme,
             wallpaper::refresh_wallpaper_theme,
             agents::open_agent_folder,
+            workflows::workflow_list,
+            workflows::workflow_save,
+            workflows::workflow_delete,
+            workflows::workflow_versions,
+            workflows::workflow_check,
+            workflows::workflow_ready,
+            workflows::workflow_start,
+            workflows::workflow_retry,
+            workflows::workflow_stop,
+            workflows::workflow_answer,
+            workflows::workflow_runs,
+            workflows::workflow_run_get,
+            workflows::workflow_look,
+            workflows::workflow_pick,
+            workflows::workflow_change,
+            workflows::workflow_record_start,
+            workflows::workflow_record_state,
+            workflows::workflow_record_mark,
+            workflows::workflow_record_stop,
             gateway::service::subscribe,
             gateway::service::send_message,
             gateway::service::start_task,

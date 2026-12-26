@@ -286,6 +286,7 @@ pub(crate) fn sleep_idle(app: &AppHandle) {
                 && p.last_active.elapsed() >= SLEEP_AFTER
                 && !on_screen.contains(&p.id)
                 && !super::tabs::in_takeover(app, &p.id)
+                && !super::workflows::uses(app, &p.id)
                 && super::tabs::working_actor(app, &p.id).is_none()
         })
         .map(|p| p.id)

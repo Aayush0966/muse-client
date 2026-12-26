@@ -2174,6 +2174,13 @@ pub(crate) async fn side_chat(app: &AppHandle, id: &str, title: &str) -> std::re
     Ok(session)
 }
 
+/// A side chat that has served its purpose.
+pub(crate) async fn side_close(app: &AppHandle, id: &str, session: &str) {
+    if let Ok(gateway) = connected(app, id).await {
+        let _ = ops::delete_session(&gateway, session).await;
+    }
+}
+
 /// Send `question` to a side chat and stream the reply as fast as it arrives.
 /// Races live `chat.subscribe` deltas/session updates against a crisp history
 /// check so answers land immediately without waiting for double polls.
@@ -2452,6 +2459,7 @@ pub(crate) async fn stop_account(app: &AppHandle, id: &str) -> std::result::Resu
     crate::pill::sync_accounts(app);
     account.wake.notify_one();
     stop_mic_for_call(app);
+    crate::workflows::stop_for(app, id);
     let shell_app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _ = shell_app;

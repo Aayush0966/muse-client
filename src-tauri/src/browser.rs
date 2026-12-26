@@ -196,6 +196,34 @@ fn action_label(action: &str) -> &'static str {
     }
 }
 
+/// A saved workflow acts in the page tab it opened (workflows/). `data` is one
+/// of browser.js' fixed operations. Refused while the user has the tab.
+pub(crate) fn workflow_act(app: &AppHandle, tab: &str, mut data: Value, doing: &'static str) -> Result<Value, String> {
+    let account = workflow_page(app, tab)?;
+    let _work = super::tabs::begin_action(app, tab, doing).map_err(String::from)?;
+    data["muse_cursor"] = json!(super::tabs::muse_name(app, &account));
+    page(app, tab, data).map_err(Error::message)
+}
+
+/// The same without marking the tab as worked in: only to look.
+pub(crate) fn workflow_look(app: &AppHandle, tab: &str, data: Value) -> Result<Value, String> {
+    workflow_page(app, tab)?;
+    page(app, tab, data).map_err(Error::message)
+}
+
+fn workflow_page(app: &AppHandle, tab: &str) -> Result<String, String> {
+    if !super::pages::is_page_id(tab) {
+        return Err("only page tabs".into());
+    }
+    super::pages::account_of(app, tab).ok_or_else(|| "the page was closed".to_string())
+}
+
+/// The visible part of a page, small, as PNG.
+pub(crate) fn workflow_picture(app: &AppHandle, tab: &str) -> Result<Vec<u8>, String> {
+    workflow_page(app, tab)?;
+    snapshot(&super::webview_for(app, tab)?, Some(900)).map_err(Error::message)
+}
+
 /// What a request written in the chat (gateway/apptools.rs) may call.
 pub(crate) const APP_ACTIONS: &[&str] = &[
     "open_tab", "read_tab", "inspect", "click", "type", "select", "press_key", "scroll", "wait", "screenshot", "back",
