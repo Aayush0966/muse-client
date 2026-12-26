@@ -1,0 +1,233 @@
+{
+  "id": "deploy",
+  "name": "Deploy",
+  "about": "Starts a GitHub Actions workflow on a branch, waits until it is through and checks that the site answers. Asks before it starts.",
+  "inputs": [
+    {
+      "name": "repo",
+      "label": "Repository",
+      "required": true,
+      "hint": "owner/name on GitHub"
+    },
+    {
+      "name": "workflow",
+      "label": "Actions workflow",
+      "required": true,
+      "default": "deploy.yml",
+      "hint": "The file in .github/workflows"
+    },
+    {
+      "name": "ref",
+      "label": "Branch",
+      "required": true,
+      "default": "main"
+    },
+    {
+      "name": "health",
+      "label": "Address to check after",
+      "hint": "Should answer when it is up. Leave empty to skip"
+    }
+  ],
+  "steps": [
+    {
+      "id": "commit",
+      "kind": "command",
+      "title": "Read the latest commit",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/commits/{{ref}}",
+        "--jq",
+        "{sha, short: .sha[0:7], message: (.commit.message | split(\"\\n\")[0]), author: .commit.author.name}"
+      ],
+      "save": "commit"
+    },
+    {
+      "id": "checks",
+      "kind": "command",
+      "title": "Look at its checks",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/commits/{{commit.sha}}/check-runs?per_page=100",
+        "--jq",
+        "[.check_runs[] | select(.conclusion == \"failure\" or .conclusion == \"timed_out\") | .name] | unique | if length > 0 then \"Checks that failed on it: \" + join(\", \") else \"No check failed on it\" end"
+      ],
+      "save": "checks"
+    },
+    {
+      "id": "last",
+      "kind": "command",
+      "title": "Is one running already?",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/actions/workflows/{{workflow}}/runs?per_page=1",
+        "--jq",
+        "{id: (.workflow_runs[0].id // 0), status: (.workflow_runs[0].status // \"completed\")}"
+      ],
+      "save": "last"
+    },
+    {
+      "id": "clear",
+      "kind": "check",
+      "title": "Free to start?",
+      "branches": [
+        {
+          "label": "Already running",
+          "left": "{{last.status}}",
+          "op": "is_not",
+          "right": "completed",
+          "next": "busy"
+        }
+      ]
+    },
+    {
+      "id": "ask",
+      "kind": "approve",
+      "title": "Deploy it?",
+      "message": "Deploy {{ref}} of {{repo}}?",
+      "detail": "{{commit.short}} {{commit.message}}\nby {{commit.author}}, with {{workflow}}\n{{checks}}"
+    },
+    {
+      "id": "start",
+      "kind": "command",
+      "title": "Start the deploy",
+      "argv": [
+        "gh",
+        "api",
+        "-X",
+        "POST",
+        "repos/{{repo}}/actions/workflows/{{workflow}}/dispatches",
+        "-f",
+        "ref={{ref}}"
+      ]
+    },
+    {
+      "id": "found",
+      "kind": "command",
+      "title": "Find its run",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/actions/workflows/{{workflow}}/runs?event=workflow_dispatch&per_page=1",
+        "--jq",
+        "{id: (.workflow_runs[0].id // 0), url: (.workflow_runs[0].html_url // \"\")}"
+      ],
+      "save": "found",
+      "until": {
+        "left": "{{output.id}}",
+        "op": "over",
+        "right": "{{last.id}}",
+        "every": 3,
+        "up_to": 120
+      }
+    },
+    {
+      "id": "watch",
+      "kind": "command",
+      "title": "Wait until it is through",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/actions/runs/{{found.id}}",
+        "--jq",
+        "{status, conclusion: (.conclusion // \"\")}"
+      ],
+      "save": "result",
+      "until": {
+        "left": "{{output.status}}",
+        "op": "is",
+        "right": "completed",
+        "every": 10,
+        "up_to": 5400
+      }
+    },
+    {
+      "id": "worked",
+      "kind": "check",
+      "title": "Did it work?",
+      "next": "jobs",
+      "branches": [
+        {
+          "label": "No address",
+          "left": "{{result.conclusion}}{{health}}",
+          "op": "is",
+          "right": "success",
+          "next": "deployed"
+        },
+        {
+          "label": "Worked",
+          "left": "{{result.conclusion}}",
+          "op": "is",
+          "right": "success",
+          "next": "answer"
+        }
+      ]
+    },
+    {
+      "id": "answer",
+      "kind": "command",
+      "title": "See if it answers",
+      "argv": [
+        "curl",
+        "-fsSL",
+        "-o",
+        "/dev/null",
+        "-w",
+        "%{http_code}",
+        "--max-time",
+        "20",
+        "{{health}}"
+      ],
+      "save": "code",
+      "until": {
+        "left": "{{output}}",
+        "op": "not_empty",
+        "every": 5,
+        "up_to": 180
+      },
+      "next": "up"
+    },
+    {
+      "id": "jobs",
+      "kind": "command",
+      "title": "See what failed",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/actions/runs/{{found.id}}/jobs",
+        "--jq",
+        "[.jobs[] | select(.conclusion != \"success\" and .conclusion != \"skipped\") | \"\\(.name): \\([.steps[] | select(.conclusion == \"failure\") | .name] | join(\", \"))\"] | join(\"\\n\")"
+      ],
+      "save": "jobs",
+      "on_error": "skip"
+    },
+    {
+      "id": "broke",
+      "kind": "finish",
+      "title": "Deploy failed",
+      "message": "The deploy ended with {{result.conclusion}}.\n{{jobs}}\n{{found.url}}",
+      "failed": true
+    },
+    {
+      "id": "up",
+      "kind": "finish",
+      "title": "Deployed and up",
+      "message": "Deployed {{commit.short}} {{commit.message}}. {{health}} answers.\n{{found.url}}"
+    },
+    {
+      "id": "deployed",
+      "kind": "finish",
+      "title": "Deployed",
+      "message": "Deployed {{commit.short}} {{commit.message}}.\n{{found.url}}"
+    },
+    {
+      "id": "busy",
+      "kind": "finish",
+      "title": "Already running",
+      "message": "Not deployed: a run of {{workflow}} is still going",
+      "failed": true
+    }
+  ]
+}

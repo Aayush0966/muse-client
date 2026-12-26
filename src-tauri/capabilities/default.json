@@ -81,6 +81,25 @@
     "allow-voice-fix-config-set",
     "allow-voice-fix-pull",
     "allow-voice-fix-pull-cancel",
-    "allow-fix-dictation"
+    "allow-fix-dictation",
+    "allow-workflow-list",
+    "allow-workflow-save",
+    "allow-workflow-delete",
+    "allow-workflow-versions",
+    "allow-workflow-check",
+    "allow-workflow-ready",
+    "allow-workflow-start",
+    "allow-workflow-retry",
+    "allow-workflow-stop",
+    "allow-workflow-answer",
+    "allow-workflow-runs",
+    "allow-workflow-run-get",
+    "allow-workflow-look",
+    "allow-workflow-pick",
+    "allow-workflow-change",
+    "allow-workflow-record-start",
+    "allow-workflow-record-state",
+    "allow-workflow-record-mark",
+    "allow-workflow-record-stop"
   ]
 }

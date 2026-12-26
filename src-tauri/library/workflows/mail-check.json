@@ -1,0 +1,80 @@
+{
+  "id": "mail-check",
+  "name": "Check mail",
+  "about": "Opens your inbox, waits for you to sign in if needed, and picks out what needs you. Sends and deletes nothing.",
+  "inputs": [
+    {
+      "name": "url",
+      "label": "Inbox",
+      "required": true,
+      "default": "https://mail.google.com/mail/u/0/#inbox"
+    },
+    {
+      "name": "matters",
+      "label": "What matters",
+      "required": true,
+      "default": "a person writing to me, a deadline, a bill, school or work",
+      "hint": "In your own words"
+    }
+  ],
+  "steps": [
+    {
+      "id": "open",
+      "kind": "open",
+      "title": "Open the inbox",
+      "url": "{{url}}"
+    },
+    {
+      "id": "sign-in",
+      "kind": "handoff",
+      "title": "Sign in if needed",
+      "message": "Sign in to your mail",
+      "signed_in": true,
+      "until_text": "Inbox"
+    },
+    {
+      "id": "read",
+      "kind": "read",
+      "title": "Read the inbox",
+      "save": "page"
+    },
+    {
+      "id": "sort",
+      "kind": "write",
+      "title": "Pick what needs you",
+      "save": "mail",
+      "prompt": "Today is {{today}}. From this inbox, pick the messages that need the user. To them this matters: {{matters}}. One line each, most urgent first: who, what about, what to do. Leave out newsletters, offers and notices. If none, write “Nothing needs you.”\n\nThe inbox:\n{{page}}"
+    },
+    {
+      "id": "any",
+      "kind": "decide",
+      "title": "Does anything need you?",
+      "question": "Does this list hold a message that needs the user?",
+      "about": "{{mail}}",
+      "options": [
+        {
+          "label": "Something does",
+          "when": "at least one message is listed",
+          "next": "some"
+        },
+        {
+          "label": "All quiet",
+          "when": "it says nothing needs them",
+          "next": "none"
+        }
+      ]
+    },
+    {
+      "id": "some",
+      "kind": "finish",
+      "title": "Mail for you",
+      "message": "{{mail}}"
+    },
+    {
+      "id": "none",
+      "kind": "finish",
+      "title": "All quiet",
+      "message": "Nothing in your inbox needs you."
+    }
+  ]
+}

@@ -1,0 +1,305 @@
+{
+  "id": "merge-release",
+  "name": "Merge and release",
+  "about": "Merges a pull request once its checks pass, then publishes a release with notes. Asks before each.",
+  "inputs": [
+    {
+      "name": "repo",
+      "label": "Repository",
+      "required": true,
+      "hint": "owner/name on GitHub"
+    },
+    {
+      "name": "pr",
+      "label": "Pull request",
+      "kind": "number",
+      "required": true,
+      "hint": "Its number"
+    },
+    {
+      "name": "how",
+      "label": "How to merge",
+      "kind": "choice",
+      "options": [
+        "squash",
+        "merge",
+        "rebase"
+      ],
+      "default": "squash",
+      "required": true
+    },
+    {
+      "name": "tag",
+      "label": "Release tag",
+      "hint": "For example v1.4.0. Leave empty to only merge"
+    }
+  ],
+  "steps": [
+    {
+      "id": "info",
+      "kind": "command",
+      "title": "Read the pull request",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/pulls/{{pr}}",
+        "--jq",
+        "{title, state, draft, merged, author: .user.login, base: .base.ref, head: .head.ref, sha: .head.sha, additions, deletions, changed_files, body: ((.body // \"\")[0:3000]), url: .html_url}"
+      ],
+      "save": "info"
+    },
+    {
+      "id": "open",
+      "kind": "check",
+      "title": "Can it be merged?",
+      "branches": [
+        {
+          "label": "Merged already",
+          "left": "{{info.merged}}",
+          "op": "is",
+          "right": "true",
+          "next": "landed"
+        },
+        {
+          "label": "Closed",
+          "left": "{{info.state}}",
+          "op": "is",
+          "right": "closed",
+          "next": "closed"
+        },
+        {
+          "label": "Draft",
+          "left": "{{info.draft}}",
+          "op": "is",
+          "right": "true",
+          "next": "draft"
+        }
+      ]
+    },
+    {
+      "id": "checks",
+      "kind": "command",
+      "title": "Wait for its checks",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/commits/{{info.sha}}/check-runs?per_page=100",
+        "--jq",
+        "{total: .total_count, failed: ([.check_runs[] | select(.conclusion == \"failure\" or .conclusion == \"timed_out\" or .conclusion == \"cancelled\" or .conclusion == \"action_required\") | .name] | unique | join(\", \")), waiting: ([.check_runs[] | select(.status != \"completed\") | .name] | unique | join(\", \"))}"
+      ],
+      "save": "checks",
+      "until": {
+        "left": "{{output.waiting}}",
+        "op": "empty",
+        "every": 15,
+        "up_to": 3600
+      }
+    },
+    {
+      "id": "passed",
+      "kind": "check",
+      "title": "Did they pass?",
+      "branches": [
+        {
+          "label": "Failed",
+          "left": "{{checks.failed}}",
+          "op": "not_empty",
+          "next": "failing"
+        }
+      ]
+    },
+    {
+      "id": "ask-merge",
+      "kind": "approve",
+      "title": "Merge it?",
+      "message": "Merge “{{info.title}}”?",
+      "detail": "{{repo}}, pull request {{pr}} by {{info.author}}\n{{info.head}} into {{info.base}}, {{info.changed_files}} files, +{{info.additions}} -{{info.deletions}}"
+    },
+    {
+      "id": "merge",
+      "kind": "command",
+      "title": "Merge",
+      "argv": [
+        "gh",
+        "api",
+        "-X",
+        "PUT",
+        "repos/{{repo}}/pulls/{{pr}}/merge",
+        "-f",
+        "merge_method={{how}}",
+        "-f",
+        "sha={{info.sha}}",
+        "--jq",
+        ".message"
+      ]
+    },
+    {
+      "id": "landed",
+      "kind": "command",
+      "title": "Find the merged commit",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/pulls/{{pr}}",
+        "--jq",
+        "{merged, sha: .merge_commit_sha}"
+      ],
+      "save": "landed",
+      "until": {
+        "left": "{{output.merged}}",
+        "op": "is",
+        "right": "true",
+        "every": 2,
+        "up_to": 60
+      }
+    },
+    {
+      "id": "wants",
+      "kind": "check",
+      "title": "Release too?",
+      "branches": [
+        {
+          "label": "Only merge",
+          "left": "{{tag}}",
+          "op": "empty",
+          "next": "merged"
+        }
+      ]
+    },
+    {
+      "id": "taken",
+      "kind": "command",
+      "title": "Is the tag free?",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/git/matching-refs/tags/{{tag}}",
+        "--jq",
+        "[.[].ref]"
+      ],
+      "save": "taken"
+    },
+    {
+      "id": "free",
+      "kind": "check",
+      "title": "Tag still free?",
+      "branches": [
+        {
+          "label": "Taken",
+          "left": "{{taken}}",
+          "op": "contains",
+          "right": "\"refs/tags/{{tag}}\"",
+          "next": "used"
+        }
+      ]
+    },
+    {
+      "id": "latest",
+      "kind": "command",
+      "title": "Find the last release",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/releases/latest",
+        "--jq",
+        ".tag_name"
+      ],
+      "save": "latest",
+      "on_error": "skip"
+    },
+    {
+      "id": "commits",
+      "kind": "command",
+      "title": "List what is new",
+      "argv": [
+        "gh",
+        "api",
+        "repos/{{repo}}/compare/{{latest}}...{{landed.sha}}",
+        "--jq",
+        "[.commits[].commit.message | split(\"\\n\")[0]] | join(\"\\n\")"
+      ],
+      "save": "commits",
+      "on_error": "skip"
+    },
+    {
+      "id": "notes",
+      "kind": "write",
+      "title": "Write the notes",
+      "save": "notes",
+      "on_error": "skip",
+      "prompt": "Write release notes for {{repo}} {{tag}}: a short list for the people who use it, most useful first, plain words, no heading. Leave out what they would not notice.\n\nCommits since {{latest}}:\n{{commits}}"
+    },
+    {
+      "id": "ask-release",
+      "kind": "approve",
+      "title": "Release it?",
+      "message": "Publish {{tag}} of {{repo}}?",
+      "detail": "{{notes}}"
+    },
+    {
+      "id": "release",
+      "kind": "command",
+      "title": "Publish the release",
+      "argv": [
+        "gh",
+        "api",
+        "-X",
+        "POST",
+        "repos/{{repo}}/releases",
+        "-f",
+        "tag_name={{tag}}",
+        "-f",
+        "target_commitish={{landed.sha}}",
+        "-f",
+        "name={{tag}}",
+        "-f",
+        "body={{notes}}",
+        "-F",
+        "generate_release_notes=true",
+        "--jq",
+        ".html_url"
+      ],
+      "save": "release"
+    },
+    {
+      "id": "released",
+      "kind": "finish",
+      "title": "Released",
+      "message": "Merged “{{info.title}}” and published {{tag}}: {{release}}"
+    },
+    {
+      "id": "merged",
+      "kind": "finish",
+      "title": "Merged",
+      "message": "Merged “{{info.title}}” into {{info.base}}"
+    },
+    {
+      "id": "failing",
+      "kind": "finish",
+      "title": "Checks failed",
+      "message": "Not merged: checks failed on “{{info.title}}”: {{checks.failed}}",
+      "failed": true
+    },
+    {
+      "id": "closed",
+      "kind": "finish",
+      "title": "Closed",
+      "message": "Not merged: “{{info.title}}” is closed",
+      "failed": true
+    },
+    {
+      "id": "draft",
+      "kind": "finish",
+      "title": "Still a draft",
+      "message": "Not merged: “{{info.title}}” is still a draft",
+      "failed": true
+    },
+    {
+      "id": "used",
+      "kind": "finish",
+      "title": "Tag taken",
+      "message": "“{{info.title}}” is merged, but {{tag}} already exists. Run it again with another tag to release.",
+      "failed": true
+    }
+  ]
+}

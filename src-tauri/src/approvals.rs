@@ -44,6 +44,9 @@ pub(crate) struct Request {
     /// Whether "Allow for this session" can be offered: the screens send it as
     /// `always` (full shell, shell.rs). It is never saved.
     pub(crate) session: bool,
+    /// A workflow's stop for the user (workflows/): only an answer to this very
+    /// question counts, never a chat set to "Approve all".
+    pub(crate) gate: bool,
     pub(crate) at: u64,
     /// When it stops waiting and counts as a no, in seconds; the cards count
     /// down to it. A Muse approval may have none.
@@ -158,7 +161,7 @@ pub(crate) fn ask_with(
     let request = {
         let state = app.state::<Approvals>();
         let mut inner = state.0.lock().map_err(|e| e.to_string())?;
-        if inner.pending.iter().filter(|(_, r)| matches!(r, Reply::Local(_))).count() >= MAX_PENDING {
+        if inner.pending.iter().filter(|(q, r)| matches!(r, Reply::Local(_)) && !q.gate).count() >= MAX_PENDING {
             return Err("too many requests are already waiting for the user".into());
         }
         inner.next += 1;
@@ -170,6 +173,7 @@ pub(crate) fn ask_with(
             tool: tool.map(String::from),
             always: tool.is_some() && account.is_some(),
             session,
+            gate: false,
             at: now(),
             expires_at: Some(now() + TIMEOUT.as_secs()),
         };
@@ -186,6 +190,57 @@ pub(crate) fn ask_with(
         changed(app);
     }
     Ok(allowed.unwrap_or(Answer::No))
+}
+
+/// A workflow stops here until the user answers, the run is `stopped`, or
+/// `wait` is over. `at` hears the question's id. Never on the main thread.
+pub(crate) fn gate(
+    app: &AppHandle,
+    account: &str,
+    title: &str,
+    detail: &str,
+    wait: Duration,
+    stopped: &dyn Fn() -> bool,
+    at: &mut dyn FnMut(u64),
+) -> Result<bool, String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let request = {
+        let state = app.state::<Approvals>();
+        let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+        inner.next += 1;
+        let request = Request {
+            id: inner.next,
+            account: Some(account.to_string()),
+            title: title.to_string(),
+            detail: detail.to_string(),
+            tool: None,
+            always: false,
+            session: false,
+            gate: true,
+            at: now(),
+            expires_at: Some(now() + wait.as_secs()),
+        };
+        inner.pending.push((request.clone(), Reply::Local(tx)));
+        request
+    };
+    at(request.id);
+    changed(app);
+    super::notify::approval(app, &request, true, true);
+    let started = std::time::Instant::now();
+    let answer = loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(answer) => break Some(answer != Answer::No),
+            Err(mpsc::RecvTimeoutError::Timeout) if !stopped() && started.elapsed() < wait => {}
+            Err(_) => break None,
+        }
+    };
+    if answer.is_none() {
+        if let Ok(mut inner) = app.state::<Approvals>().0.lock() {
+            inner.pending.retain(|(r, _)| r.id != request.id);
+        }
+        changed(app);
+    }
+    answer.ok_or_else(|| "nobody answered".to_string())
 }
 
 /// The user's answer. A request that already ended is ignored.
@@ -235,6 +290,7 @@ pub(crate) fn approve_pending_local(app: &AppHandle, account: &str) {
         let mut i = 0;
         while i < inner.pending.len() {
             let matches = inner.pending[i].0.account.as_deref() == Some(account)
+                && !inner.pending[i].0.gate
                 && matches!(inner.pending[i].1, Reply::Local(_));
             if matches {
                 if let (_, Reply::Local(tx)) = inner.pending.remove(i) {
@@ -308,6 +364,7 @@ pub(crate) fn sync_muse(app: &AppHandle, account: &str, waiting: &[crate::gatewa
                 tool: None,
                 always: approval.pick(true, true).is_some(),
                 session: false,
+                gate: false,
                 at: now(),
                 expires_at: approval.expires_at_ms.and_then(|ms| u64::try_from(ms / 1000).ok()),
             };

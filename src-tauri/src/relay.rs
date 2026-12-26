@@ -23,6 +23,7 @@ pub const METHODS: &[&str] = &[
     "read_file", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff",
     "desktop_help", "desktop_screenshot", "desktop_windows", "desktop_controls", "desktop_focus", "desktop_click", "desktop_type", "desktop_key",
     "shell_run", "shell_poll", "shell_kill", "shell_list", "ask_cosmo",
+    "workflow_list", "workflow_run", "workflow_status", "workflow_stop", "workflow_get", "workflow_save", "workflow_help",
 ];
 /// Tools that touch files or programs, inside the folders the user allowed.
 #[cfg(test)]
@@ -1124,7 +1125,7 @@ mod tests {
     fn every_method_reaches_a_real_tool() {
         for method in METHODS.iter().filter(|m| **m != "ping" && **m != "ask_cosmo") {
             let action = if *method == "open" { "open_tab" } else { method };
-            assert!(crate::computer::is_tool(method) || crate::desktop::is_tool(method) || crate::shell::is_tool(method) || (crate::browser::is_app_action(action) || *method == "ask_muse"), "{method}");
+            assert!(crate::computer::is_tool(method) || crate::desktop::is_tool(method) || crate::shell::is_tool(method) || crate::workflows::is_tool(method) || (crate::browser::is_app_action(action) || *method == "ask_muse"), "{method}");
             assert_eq!(crate::computer::is_tool(method), COMPUTER.contains(method), "{method}: COMPUTER and computer::TOOLS agree");
             assert_eq!(crate::desktop::is_tool(method), DESKTOP.contains(method), "{method}: DESKTOP and desktop::TOOLS agree");
             assert_eq!(crate::shell::is_tool(method), SHELL.contains(method), "{method}: SHELL and shell::TOOLS agree");

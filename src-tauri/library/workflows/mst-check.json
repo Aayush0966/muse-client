@@ -1,0 +1,100 @@
+{
+  "id": "mst-check",
+  "name": "Check MST",
+  "about": "Opens mySecondTeacher, waits for you to sign in if needed, and lists what is due.",
+  "inputs": [
+    {
+      "name": "url",
+      "label": "Page with your assignments",
+      "required": true,
+      "default": "https://mysecondteacher.com.np/",
+      "hint": "Open Classrooms, then Assignments, and copy the address"
+    },
+    {
+      "name": "shows",
+      "label": "A word on that page",
+      "required": true,
+      "default": "Assignments",
+      "hint": "Tells it that you are signed in and on the right page"
+    },
+    {
+      "name": "days",
+      "label": "Days ahead",
+      "kind": "number",
+      "required": true,
+      "default": "3"
+    }
+  ],
+  "steps": [
+    {
+      "id": "open",
+      "kind": "open",
+      "title": "Open mySecondTeacher",
+      "url": "{{url}}"
+    },
+    {
+      "id": "sign-in",
+      "kind": "handoff",
+      "title": "Sign in if needed",
+      "message": "Sign in to mySecondTeacher and open your assignments",
+      "signed_in": true,
+      "until_text": "{{shows}}"
+    },
+    {
+      "id": "read",
+      "kind": "read",
+      "title": "Read the assignments",
+      "save": "page"
+    },
+    {
+      "id": "list",
+      "kind": "write",
+      "title": "List what is due",
+      "save": "due",
+      "prompt": "Today is {{today}}. From this page, list the assignments that are not handed in yet and are overdue or due within {{days}} days, soonest first: subject, title, when it is due. One line each. If there are none, write “Nothing due in the next {{days}} days.” If the page shows no assignments at all, write what it shows instead.\n\nThe page:\n{{page}}"
+    },
+    {
+      "id": "any",
+      "kind": "decide",
+      "title": "Is anything due?",
+      "question": "Does this list hold work that is due?",
+      "about": "{{due}}",
+      "options": [
+        {
+          "label": "Work is due",
+          "when": "at least one assignment is listed",
+          "next": "due"
+        },
+        {
+          "label": "Nothing due",
+          "when": "it says nothing is due",
+          "next": "none"
+        },
+        {
+          "label": "Wrong page",
+          "when": "it says the page shows no assignments",
+          "next": "wrong"
+        }
+      ]
+    },
+    {
+      "id": "due",
+      "kind": "finish",
+      "title": "Work is due",
+      "message": "{{due}}"
+    },
+    {
+      "id": "none",
+      "kind": "finish",
+      "title": "Nothing due",
+      "message": "{{due}}"
+    },
+    {
+      "id": "wrong",
+      "kind": "finish",
+      "title": "Not the assignments",
+      "message": "That page did not show your assignments. {{due}}\n\nOpen your assignments in mySecondTeacher and use that address.",
+      "failed": true
+    }
+  ]
+}
