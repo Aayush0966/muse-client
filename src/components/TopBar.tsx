@@ -3,6 +3,7 @@ import type { CSSProperties } from "react";
 import { museOf } from "../status";
 import { hueFor } from "../storage";
 import type { Account, Approval, TabStatus, View } from "../types";
+import { isOver, type Run } from "../workflow";
 import { Mark } from "./bits";
 import { Icon } from "./icons";
 
@@ -10,6 +11,7 @@ const NAV: { view: View; label: string }[] = [
   { view: "now", label: "Now" },
   { view: "chat", label: "Chat" },
   { view: "meetings", label: "Meetings" },
+  { view: "workflows", label: "Workflows" },
   { view: "skills", label: "Skills" },
   { view: "usage", label: "Usage" },
 ];
@@ -23,9 +25,11 @@ export function TopBar({
   approvals,
   waiting,
   meeting,
+  runs,
   view,
   onShow,
   onView,
+  onRun,
   onPalette,
 }: {
   accounts: Account[];
@@ -36,9 +40,12 @@ export function TopBar({
   waiting: number;
   /** A Muse is in a call now. */
   meeting: boolean;
+  /** Workflows running now. */
+  runs: Run[];
   view: View;
   onShow: (tabId: string, accountId: string) => void;
   onView: (view: View) => void;
+  onRun: (run: Run) => void;
   onPalette: () => void;
 }) {
   const paused = tabs.some((t) => t.takeover);
@@ -56,11 +63,13 @@ export function TopBar({
             <Icon name={n.view} size={17} />
             <span>{n.label}</span>
             {n.view === "now" && waiting > 0 && view !== "now" && <span className="badge">{waiting}</span>}
+            {n.view === "workflows" && runs.length > 0 && <span className="live-dot" aria-label="Running" />}
             {n.view === "meetings" && meeting && <span className="live-dot" aria-label="In a call" />}
           </button>
         ))}
       </nav>
       <span className="top-gap" />
+      {view === "chat" && runs.length > 0 && <RunPill run={runs.find((r) => r.waiting) ?? runs[0]} hue={hueFor(accounts, (runs.find((r) => r.waiting) ?? runs[0]).account)} onOpen={onRun} />}
       <div className="pill top-muses">
         <div className="muses">
           {accounts.map((a) => {
@@ -101,5 +110,22 @@ export function TopBar({
         </button>
       </div>
     </header>
+  );
+}
+
+/** A running workflow while you are in its page: what it does or needs, and
+    the way back to it. */
+function RunPill({ run, hue, onOpen }: { run: Run; hue: string; onOpen: (run: Run) => void }) {
+  if (isOver(run.status)) return null;
+  const w = run.waiting;
+  const goOn = w?.kind === "handoff" ? w.options[0] : undefined;
+  return (
+    <div className="pill run-pill" style={{ "--hue": hue } as CSSProperties}>
+      <button className="run-pill-open" onClick={() => onOpen(run)} title={`${run.name}: back to the workflow`}>
+        <span className={w ? "dot wait" : "live-dot"} aria-hidden="true" />
+        <span role="status">{w?.title ?? run.trail[run.trail.length - 1]?.title ?? run.name}</span>
+      </button>
+      {goOn && <button className="button primary small" onClick={() => void invoke("workflow_answer", { run: run.id, answer: goOn }).catch(console.error)}>{goOn}</button>}
+    </div>
   );
 }

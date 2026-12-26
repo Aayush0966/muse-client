@@ -5,6 +5,8 @@ import { Favicon, Mark, Segmented } from "../components/bits";
 import { museOf } from "../status";
 import { gemFor, hueFor, shortUrl } from "../storage";
 import type { Account, Approval, Finished, TabStatus } from "../types";
+import type { Run } from "../workflow";
+import type { Desk } from "./WorkflowsView";
 
 type Show = (tabId: string, accountId: string) => void;
 
@@ -122,6 +124,23 @@ function MuseCard({ account, accounts, tabs, approvals, now, first, onShow }: {
   );
 }
 
+const STORAGE_WAY = "muse-client.way";
+
+/** A workflow on its way: which step, and what it needs. */
+function RunCard({ run, onOpen }: { run: Run; onOpen: () => void }) {
+  const choosing = run.waiting && run.waiting.approval === null;
+  const steps = run.flow.steps.length;
+  return (
+    <article className="now-card">
+      <p className="now-line run-line">{choosing ? `${run.name} needs you` : run.name}</p>
+      <h2>{run.waiting?.title ?? run.trail[run.trail.length - 1]?.title ?? "Starting"}</h2>
+      <div className={`thread${run.waiting ? "" : " busy"}`} />
+      <p className="now-note">{`Step ${run.trail.length}, of ${steps} on the path`}</p>
+      <button className={`button${choosing ? " primary" : ""}`} onClick={onOpen}>{choosing ? "Open to answer" : "Watch it run"}</button>
+    </article>
+  );
+}
+
 function summary(working: number, needs: number): string {
   const running = working === 0 ? "" : working === 1 ? "One task is running." : `${working} tasks are running.`;
   const asking = needs === 0 ? "" : needs === 1 ? "One needs your answer." : `${needs} need your answer.`;
@@ -131,17 +150,21 @@ function summary(working: number, needs: number): string {
 }
 
 /** The first screen: start something, and see what is going on. */
-export function NowView({ accounts, tabs, approvals, finished, onShow }: {
+export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onDesk }: {
   accounts: Account[];
   tabs: TabStatus[];
   approvals: Approval[];
   finished: Finished[];
+  runs: Run[];
   onShow: Show;
+  onDesk: (desk: Desk) => void;
 }) {
   const muses = accounts.map((a) => ({ account: a, ...museOf(a.id, tabs, approvals.some((r) => r.account === a.id)) }));
   const ready = muses.filter((m) => m.chat?.signed_in);
   const nameOf = (id: string | null) => muses.find((m) => m.account.id === id)?.chat?.muse_name || accounts.find((a) => a.id === id)?.label || "Muse";
 
+  // Muse works it out, or one of your workflows does it the same way again.
+  const [way, setWay] = useState<"muse" | "workflow">(() => (localStorage.getItem(STORAGE_WAY) === "workflow" ? "workflow" : "muse"));
   const [who, setWho] = useState("any");
   const [text, setText] = useState("");
   const [problem, setProblem] = useState("");
@@ -157,12 +180,23 @@ export function NowView({ accounts, tabs, approvals, finished, onShow }: {
   // "Either" is whoever is free.
   const chosen = ready.find((m) => m.account.id === who) ?? ready.find((m) => m.status.tone !== "work" && m.status.tone !== "wait") ?? ready[0];
   async function start() {
-    if (!text.trim() || !chosen || sending) return;
+    if (!text.trim() || (way === "muse" && !chosen) || sending) return;
     setSending(true);
     setProblem("");
+    if (way === "workflow") {
+      try {
+        // Nothing runs yet: you see what it would do, and with what.
+        const found = await invoke<{ id: string; inputs: Record<string, string>; why: string }>("workflow_pick", { wish: text.trim(), account: chosen?.account.id ?? accounts[0].id });
+        onDesk({ flow: found.id, inputs: found.inputs, why: found.why });
+      } catch (e) {
+        setProblem(String(e));
+        setSending(false);
+      }
+      return;
+    }
     try {
-      await invoke("start_task", { account: chosen.account.id, text: text.trim() });
-      onShow(chosen.account.id, chosen.account.id);
+      await invoke("start_task", { account: chosen!.account.id, text: text.trim() });
+      onShow(chosen!.account.id, chosen!.account.id);
     } catch (e) {
       setProblem(`That was not sent: ${e}`);
       setSending(false);
@@ -202,7 +236,7 @@ export function NowView({ accounts, tabs, approvals, finished, onShow }: {
     <div className="now">
       <div className="now-silk" aria-hidden="true" />
       <h1>What needs doing?</h1>
-      <p className="now-summary">{summary(working, needs)}</p>
+      <p className="now-summary">{summary(working + runs.filter((r) => !r.waiting).length, needs + runs.filter((r) => r.waiting && r.waiting.approval === null).length)}</p>
       <form
         className="now-start"
         onSubmit={(e) => {
@@ -216,8 +250,8 @@ export function NowView({ accounts, tabs, approvals, finished, onShow }: {
           autoFocus
           value={text}
           aria-label="New task"
-          placeholder={ready.length ? "Describe the result you want" : "Sign in to a Muse to start"}
-          disabled={ready.length === 0}
+          placeholder={way === "workflow" ? "Check pull request 14 in owner/repo" : ready.length ? "Describe the result you want" : "Sign in to a Muse to start"}
+          disabled={way === "muse" && ready.length === 0}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -226,7 +260,17 @@ export function NowView({ accounts, tabs, approvals, finished, onShow }: {
             }
           }}
         />
-        {ready.length > 1 && (
+        <Segmented
+          label="How it is done"
+          value={way}
+          options={[{ value: "muse", label: "AI" }, { value: "workflow", label: "Workflow" }]}
+          onChange={(w) => {
+            setWay(w);
+            localStorage.setItem(STORAGE_WAY, w);
+            setProblem("");
+          }}
+        />
+        {way === "muse" && ready.length > 1 && (
           <Segmented
             label="Who does it"
             value={ready.some((m) => m.account.id === who) ? who : "any"}
@@ -234,8 +278,8 @@ export function NowView({ accounts, tabs, approvals, finished, onShow }: {
             onChange={setWho}
           />
         )}
-        <button className="button primary large" disabled={!text.trim() || !chosen || sending}>
-          {sending ? "Starting…" : "Start"}
+        <button className="button primary large" disabled={!text.trim() || (way === "muse" && !chosen) || sending}>
+          {way === "workflow" ? (sending ? "Looking…" : "Find it") : sending ? "Starting…" : "Start"}
         </button>
       </form>
       {problem && <p className="error" role="alert">{problem}</p>}
@@ -247,6 +291,11 @@ export function NowView({ accounts, tabs, approvals, finished, onShow }: {
             <h2>{r.title}</h2>
             <Request request={r} now={now} keys={r.id === first} more={0} />
           </article>
+        ))}
+        {runs.map((r) => (
+          <div key={r.id} className="now-slot">
+            <RunCard run={r} onOpen={() => onDesk({ flow: r.workflow, run: r.id })} />
+          </div>
         ))}
         {accounts.map((a) => {
           const mine = approvals.filter((r) => r.account === a.id);

@@ -18,6 +18,15 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 **Now, on one screen**
 - Start a task with either Muse, see what each one is doing, answer what is waiting and read what was finished today.
 
+**Workflows for what you do again and again**
+
+![A workflow on its way: the Muse's gem has reached a step that asks before it merges](docs/images/workflow.webp)
+
+- Do a task once and it becomes a workflow, with inputs, conditions, steps where Muse decides, and stops for your yes.
+- Watch it travel its path, step by step, with the page it works in beside it.
+- When a button moves, it finds the new one and asks you before using it.
+- Five are included: check a pull request, merge and release, deploy, check MST and check mail. [How workflows work](docs/workflows.md).
+
 **A full chat**
 
 ![Iris at work in a chat, with the page she is reading in the Activity panel](docs/images/chat.webp)

@@ -155,6 +155,8 @@ fn a_good_pull_request_is_ready_and_nothing_is_asked() {
     assert_eq!(path(&run), ["info", "open", "checks", "merge", "files", "gate", "review", "verdict", "ready"]);
     assert!(fake.asked.lock().unwrap().is_empty());
     assert_eq!(run.trail[7].note, "Small and safe");
+    // The trail is for reading, not raw output.
+    assert_eq!([&run.trail[0].note, &run.trail[1].note, &run.trail[3].note], ["Fix it", "Nothing in the way", "clean (looked 2 times)"]);
 }
 
 #[test]
@@ -210,7 +212,7 @@ fn a_changing_command_without_a_yes_before_it_asks_by_itself() {
     ]);
     let fake = Fake::default().prints("rm", &[""]).prints("ls", &["two"]);
     let run = play(&fake, flow(steps, json!([])), &[]);
-    assert_eq!(run.status, Status::Done);
+    assert_eq!((run.status, run.message.as_str()), (Status::Done, "two"));
     let asked = fake.asked.lock().unwrap();
     assert_eq!(asked.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["Go?", "Run this command?"]);
     assert!(asked[0].1.contains("$ rm one") && !asked[0].1.contains("two") && asked[1].1.contains("$ rm two"));
