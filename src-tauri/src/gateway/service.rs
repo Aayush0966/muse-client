@@ -554,13 +554,22 @@ impl Account {
                 // A background chat starting or stopping moves its tab dot,
                 // even when nothing on screen changed.
                 let mut show = false;
-                let mut pill_status = None;
+                let mut pill_status: Option<(Option<String>, String)> = None;
+                if record["event"].as_str() == Some("delta.tool_start") {
+                    if let Some(label) = active_tool_pill_label(&t.log, &session) {
+                        pill_status = Some((session.clone(), label));
+                    }
+                }
                 if let Some(status) = status {
                     show = t.open.contains(&status.session);
                     let key = apptools::key(status.session.as_deref());
                     let was_busy = t.statuses.get(&key).is_some_and(|s| s.busy);
                     if status.busy && !status.text.trim().is_empty() {
-                        pill_status = Some(status.text.clone());
+                        // Prefer an active running tool's exact command/detail over generic
+                        // server activity labels like "Running shell commands".
+                        let label = active_tool_pill_label(&t.log, &status.session)
+                            .unwrap_or_else(|| status.text.clone());
+                        pill_status = Some((status.session.clone(), label));
                     }
                     if !status.busy {
                         if progress::settle(&mut t.log, &status.session, now_ms) {
@@ -593,8 +602,8 @@ impl Account {
                 (effect, show, pill_status)
             })
             .unwrap_or((Effect::Nothing, false, None));
-        if let Some(label) = pill_status {
-            crate::pill::on_live_status(app, &self.id, &label);
+        if let Some((session, label)) = pill_status {
+            crate::pill::on_live_status(app, &self.id, session.as_deref(), &label);
         }
         if effect == Effect::Show || show {
             self.publish(app);
@@ -613,11 +622,31 @@ pub(crate) fn publish_all(app: &AppHandle) {
     }
 }
 
-/// Is this account's open chat in Work mode? An account not loaded yet
-/// opens on its main chat.
+/// Is any working chat (or else the open chat) for this account in Work mode?
+/// Checking working chats first lets a background Work-mode pill session use
+/// relay/shell tools even when the main window is displaying a Chat-mode tab.
+fn work_mode_of(track: &Track) -> bool {
+    let now = Instant::now();
+    let mut chats = track.open.clone();
+    if !chats.contains(&track.view.session) {
+        chats.push(track.view.session.clone());
+    }
+    let working: Vec<bool> = chats
+        .iter()
+        .filter(|s| chat_working(track, s, now))
+        .map(|s| apptools::work_mode(&track.memory, &apptools::key(s.as_deref())))
+        .collect();
+    if !working.is_empty() {
+        return working.iter().any(|w| *w);
+    }
+    track.view.work_mode
+}
+
+/// Is this account's active/working chat in Work mode? An account not loaded
+/// yet opens on its main chat.
 pub(crate) fn work_mode_now(app: &AppHandle, id: &str) -> bool {
     match existing(app, id) {
-        Some(account) => account.change(|t| t.view.work_mode).unwrap_or(false),
+        Some(account) => account.change(|t| work_mode_of(t)).unwrap_or(false),
         None => apptools::work_mode(&kept(id, "app.json"), "main"),
     }
 }
@@ -1167,11 +1196,16 @@ async fn refresh_approvals(app: &AppHandle, account: &Account, gateway: &Gateway
             continue;
         }
         let mode = account.change(|t| approval_mode_for(t, &approval)).unwrap_or_default();
-        // "Approve all in chat", or an "always allow" rule for what it
-        // reaches, uses any allow the server offers; a failed auto-decide is
-        // retried instead of leaving the card up.
+        // "Approve all in chat", an "always allow" rule, or pill full access
+        // (for non-destructive approvals) uses any allow the server offers; a
+        // failed auto-decide is retried instead of leaving the card up.
         let ruled = super::rules::covers(&rules, &account.id, &approval);
-        if let Some(option) = approval.allow_option().filter(|_| attempt != Some(true) && (mode == ApprovalMode::All || ruled)) {
+        let auto_by_mode = match mode {
+            ApprovalMode::All => true,
+            ApprovalMode::NonDestructive => !crate::pill::is_destructive_muse_approval(&approval),
+            ApprovalMode::Routine | ApprovalMode::Ask => false,
+        };
+        if let Some(option) = approval.allow_option().filter(|_| attempt != Some(true) && (auto_by_mode || ruled)) {
             let result = ops::decide(gateway, &approval, &option.kind, option.scope.as_deref()).await;
             account.change(|t| t.approval_attempts.insert(approval.id.clone(), result.is_ok()));
             match result {
@@ -1261,6 +1295,8 @@ fn strictest(modes: &[ApprovalMode]) -> ApprovalMode {
         ApprovalMode::Ask
     } else if modes.contains(&ApprovalMode::Routine) {
         ApprovalMode::Routine
+    } else if modes.contains(&ApprovalMode::NonDestructive) {
+        ApprovalMode::NonDestructive
     } else {
         ApprovalMode::All
     }
@@ -1401,6 +1437,15 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
     }
     if !results.is_empty() && !stopped(&account) {
         let answer = apptools::answer(&results);
+        let image_b64s: Vec<&str> = images.iter().map(|u| u.data.as_str()).collect();
+        crate::pill::record_tool_outcome(
+            &app,
+            &account.id,
+            session.as_deref(),
+            &answer,
+            &image_b64s,
+            results.len() as u64,
+        );
         let sent = async {
             let gateway = account.gateway(&app).await?;
             let items = ops::items(&gateway, &answer, &images).await?;
@@ -2419,20 +2464,30 @@ pub(crate) async fn widget_state_backend(
     Ok(serde_json::json!({"version": version, "applied": true}))
 }
 
-/// Stop EVERYTHING in `id`'s active chat: the turn, its subagents and browser
-/// tasks (backend cancel), app-tool rounds (halts), shell jobs and the
-/// mic on this computer. Status clears even if the cancel call fails,
-/// and halted rounds never send late results.
-pub(crate) async fn stop_account(app: &AppHandle, id: &str) -> std::result::Result<(), String> {
+/// Stop EVERYTHING in `id`'s active chat (or a specific `session`): the turn,
+/// its subagents and browser tasks (backend cancel), app-tool rounds (halts),
+/// shell jobs and the mic on this computer. Status clears even if the cancel
+/// call fails, and halted rounds never send late results.
+pub(crate) async fn stop_session(
+    app: &AppHandle,
+    id: &str,
+    session: Option<String>,
+) -> std::result::Result<(), String> {
     let account = account(app, id).map_err(text)?;
-    let session = account.view().session;
     account.change(|t| {
-        t.halts += 1;
+        if t.view.session == session {
+            t.halts += 1;
+            t.sent = None;
+            t.replied = None;
+            t.view.working = false;
+            t.acting = false;
+        }
         if let Some(state) = t.chats.get_mut(&session) {
             state.halts += 1;
+            state.acting = false;
+            state.sent = None;
+            state.replied = None;
         }
-        t.sent = None;
-        t.replied = None;
         let key = apptools::key(session.as_deref());
         t.statuses.remove(&key);
         t.drafts.retain(|d| d.session != session);
@@ -2447,13 +2502,6 @@ pub(crate) async fn stop_account(app: &AppHandle, id: &str) -> std::result::Resu
             entry.output = "Stopped by you".into();
         }
         t.log_dirty = true;
-        t.view.working = false;
-        t.acting = false;
-        if let Some(state) = t.chats.get_mut(&session) {
-            state.acting = false;
-            state.sent = None;
-            state.replied = None;
-        }
     });
     account.publish(app);
     crate::pill::sync_accounts(app);
@@ -2470,6 +2518,12 @@ pub(crate) async fn stop_account(app: &AppHandle, id: &str) -> std::result::Resu
     account.publish(app);
     account.wake.notify_one();
     Ok(())
+}
+
+pub(crate) async fn stop_account(app: &AppHandle, id: &str) -> std::result::Result<(), String> {
+    let account = account(app, id).map_err(text)?;
+    let session = account.view().session;
+    stop_session(app, id, session).await
 }
 
 #[tauri::command]
@@ -3351,6 +3405,96 @@ pub(crate) fn quick_status(app: &AppHandle, id: &str) -> Value {
 
 // ---- Top-of-screen Wayland pill (pill.rs) ----
 
+/// Build an exact, redacted single-line pill status label from the newest
+/// running tool entry in `log` for `session` (if it carries a concrete command
+/// or action detail). Prevents vague labels like "Running shell commands" from
+/// hiding the exact command.
+fn active_tool_pill_label(log: &[Activity], session: &Option<String>) -> Option<String> {
+    let entry = log
+        .iter()
+        .rev()
+        .find(|a| a.state == "running" && &a.session == session && !a.detail.trim().is_empty())?;
+    let first_line = entry
+        .detail
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let redacted = crate::debug::redact(first_line);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let short_detail = match collapsed.char_indices().nth(96) {
+        Some((at, _)) => format!("{}…", collapsed[..at].trim_end()),
+        None => collapsed,
+    };
+    let name_lc = entry.name.to_ascii_lowercase();
+    let title_lc = entry.title.to_ascii_lowercase();
+    let is_shell = name_lc.contains("shell")
+        || name_lc.contains("bash")
+        || name_lc.contains("exec")
+        || name_lc.contains("command")
+        || title_lc.contains("shell")
+        || title_lc.contains("command");
+    if is_shell {
+        Some(format!("Running: {short_detail}"))
+    } else if !entry.title.trim().is_empty() {
+        Some(format!("{}: {short_detail}", entry.title.trim()))
+    } else {
+        Some(short_detail)
+    }
+}
+
+/// Concise title for a dedicated pill chat session (`"Pill · <short topic>"`).
+pub(crate) fn pill_session_title(first_prompt: &str) -> String {
+    let clean = first_prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return "Pill · Voice session".into();
+    }
+    let topic = match clean.char_indices().nth(40) {
+        Some((at, _)) => {
+            let cut = &clean[..at];
+            let trimmed = cut.rfind(' ').filter(|p| *p >= at / 2).map_or(cut, |p| &cut[..p]);
+            format!("{}…", trimmed.trim_end_matches([' ', ',', ';', ':', '-', '.']))
+        }
+        None => clean,
+    };
+    format!("Pill · {topic}")
+}
+
+/// Initialize a dedicated Work-mode pill session in `Track` without hijacking
+/// the main window's currently displayed chat (`t.view.session`).
+fn register_pill_session(track: &mut Track, session_id: String, title: String) {
+    let sess = Some(session_id.clone());
+    let key = apptools::key(Some(&session_id));
+    track.memory.modes.insert(key.clone(), "work".to_string());
+    track.memory.marks.entry(key.clone()).or_insert(0);
+    // Inherit approval mode from the active chat (or main) so full-access
+    // carries into the pill session (where destructive-only prompting applies).
+    let inherited = track
+        .approval_modes
+        .get(&track.view.session)
+        .copied()
+        .filter(|m| *m != ApprovalMode::Ask)
+        .or_else(|| track.approval_modes.get(&None).copied())
+        .unwrap_or_default();
+    track.approval_modes.entry(sess.clone()).or_insert(inherited);
+    track.memory.approvals.entry(key).or_insert(inherited);
+    if !title.is_empty() {
+        track.titles.insert(sess.clone(), title);
+    }
+    if !track.open.contains(&sess) {
+        track.open.push(sess.clone());
+    }
+    if track.view.session != sess {
+        let state = track.chats.entry(sess).or_insert_with(ChatState::fresh);
+        state.primed = true;
+    } else {
+        track.view.work_mode = true;
+        track.view.approval_mode = track.approval_modes.get(&track.view.session).copied().unwrap_or_default();
+    }
+}
+
 pub(crate) struct PillTurnPoll {
     pub(crate) final_replies: Vec<String>,
     pub(crate) working: bool,
@@ -3358,6 +3502,10 @@ pub(crate) struct PillTurnPoll {
     pub(crate) stopped: bool,
     pub(crate) status_label: Option<String>,
     pub(crate) has_pending_requests: bool,
+    /// Newly completed assistant outputs `(seq, combined_text_and_requests)` with `seq > counted_seq`.
+    pub(crate) new_assistant_outputs: Vec<(i64, String)>,
+    /// IDs of Muse-side (`source == "muse"`) tool calls logged for this session.
+    pub(crate) muse_tool_ids: Vec<String>,
 }
 
 /// Active signed-in account and list of `(id, display_label, busy)` for the pill.
@@ -3385,20 +3533,92 @@ pub(crate) fn pill_accounts(app: &AppHandle) -> (Option<String>, Vec<(String, St
     (active, items)
 }
 
-/// Send a pill prompt into `id`'s open chat in Work mode (`[W]`), enabling the
-/// voice-approval seatbelt when `from_voice` is true.
+/// Send a pill prompt into its own dedicated Work-mode pill session (creating
+/// one on the first utterance of a new pill session, or reusing
+/// `existing_session` for follow-ups during the same awake session). Injects
+/// the crisp `<muse-app-mode>` pill directive alongside `[W]`.
+/// Returns `(session_id, baseline_seq, started_ms, full_sent_text)`.
 pub(crate) async fn pill_send(
     app: &AppHandle,
     id: &str,
     text: &str,
-    from_voice: bool,
-) -> std::result::Result<(Option<String>, i64, i64), String> {
+    existing_session: Option<&str>,
+) -> std::result::Result<(String, i64, i64, String), String> {
     if !signed_in(id) {
         return Err("That Muse is not signed in.".into());
     }
-    send_with_opts(app, id, text, None, &[], &[], true, from_voice)
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("nothing to send".into());
+    }
+    let account = account(app, id).map_err(self::text)?;
+    let gateway = account.gateway(app).await.map_err(self::text)?;
+
+    let (session_id, title) = match existing_session.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sid) => (sid.to_string(), String::new()),
+        None => {
+            let sid = ops::new_session(&gateway).await.map_err(self::text)?;
+            let title = pill_session_title(trimmed);
+            let _ = ops::rename_session(&gateway, &sid, &title).await;
+            (sid, title)
+        }
+    };
+
+    account.change(|t| register_pill_session(t, session_id.clone(), title));
+
+    let full = format!(
+        "{trimmed}\n\n{}\n{}\n{}\n\n{}",
+        chat::MODE_OPEN,
+        apptools::PILL_DIRECTIVE,
+        chat::MODE_CLOSE,
+        apptools::marker(true),
+    );
+    let started_ms = ops::now_ms();
+    let items = ops::items(&gateway, &full, &[]).await.map_err(self::text)?;
+    let baseline = ops::send(&gateway, &saved(id).node_id, Some(&session_id), items, None)
         .await
-        .map_err(self::text)
+        .map_err(self::text)?;
+
+    account.change(|t| {
+        let sess = Some(session_id.clone());
+        let key = apptools::key(Some(&session_id));
+        t.memory_dirty = false;
+        t.stopped.remove(&key);
+        // Pill turns always apply destructive-only protection under Approve all.
+        t.voice_turns.insert(sess.clone());
+        if t.statuses.get(&key).is_some_and(|s| !s.busy) {
+            t.statuses.remove(&key);
+        }
+        if t.view.session == sess {
+            t.rounds = 0;
+            t.baseline = Some(baseline);
+            t.sent = Some(Instant::now());
+            t.replied = None;
+            t.view.work_mode = true;
+            t.view.working = true;
+        } else {
+            let state = t.chats.entry(sess).or_insert_with(ChatState::fresh);
+            state.primed = true;
+            state.rounds = 0;
+            state.baseline = Some(baseline);
+            state.sent = Some(Instant::now());
+            state.replied = None;
+        }
+    });
+    account.persist();
+    account.publish(app);
+    crate::pill::sync_accounts(app);
+    account.wake.notify_one();
+    Ok((session_id, baseline, started_ms, full))
+}
+
+/// Switch `id`'s active chat view directly to a specific pill session (called
+/// when the user clicks "Open in Muse" on the pill).
+pub(crate) fn pill_open_session(app: &AppHandle, id: &str, session: Option<String>) {
+    let Ok(account) = account(app, id) else { return };
+    if let Some(sid) = session.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        go_to(app, &account, Some(sid));
+    }
 }
 
 /// Up to `max_messages` recent finished non-empty `(role, text)` messages from
@@ -3428,7 +3648,7 @@ pub(crate) fn recent_context(app: &AppHandle, id: &str, max_messages: usize) -> 
         .unwrap_or_default()
 }
 
-/// Clear the voice-turn seatbelt flag once the pill turn has settled or stopped.
+/// Clear the voice-turn flag once the pill turn has settled or stopped.
 pub(crate) fn pill_clear_voice_turn(app: &AppHandle, id: &str, session: &Option<String>) {
     if let Some(account) = existing(app, id) {
         account.change(|t| {
@@ -3444,29 +3664,55 @@ pub(crate) fn pill_poll_turn(
     session: &Option<String>,
     baseline: i64,
     started_ms: i64,
+    counted_seq: i64,
 ) -> Option<PillTurnPoll> {
     let account = existing(app, id)?;
     account.change(|t| {
         let now = Instant::now();
         let key = apptools::key(session.as_deref());
         let stopped = t.stopped.get(&key).is_some_and(|at| *at >= started_ms);
-        let (messages, acting): (&[Message], bool) = if &t.view.session == session {
-            (&t.view.messages, t.acting)
+        let (messages, acting, newest): (&[Message], bool, i64) = if &t.view.session == session {
+            (&t.view.messages, t.acting, t.newest)
         } else {
             t.chats
                 .get(session)
-                .map(|c| (c.messages.as_slice(), c.acting))
-                .unwrap_or((&[], false))
+                .map(|c| (c.messages.as_slice(), c.acting, c.newest))
+                .unwrap_or((&[], false, 0))
         };
         let working = chat_working(t, session, now);
-        let status_label = t
-            .statuses
-            .get(&key)
-            .filter(|s| live_busy(t, &key, s))
-            .map(|s| s.text.clone());
+        let status_label = active_tool_pill_label(&t.log, session).or_else(|| {
+            t.statuses
+                .get(&key)
+                .filter(|s| live_busy(t, &key, s))
+                .map(|s| s.text.clone())
+        });
         let mark = t.memory.marks.get(&key).copied();
-        let (due_reqs, _) = apptools::due(mark, messages, t.newest, ops::now_ms());
+        let (due_reqs, _) = apptools::due(mark, messages, newest, ops::now_ms());
         let has_pending_requests = !due_reqs.is_empty();
+
+        // Collect all newly finished assistant outputs (both prose and tool-request JSON)
+        // since `counted_seq` for accurate session token accounting.
+        let new_assistant_outputs: Vec<(i64, String)> = messages
+            .iter()
+            .filter(|m| m.role == "assistant" && m.done && m.seq > counted_seq)
+            .map(|m| {
+                let mut combined = m.text.clone();
+                for req in &m.requests {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&req.to_string());
+                }
+                (m.seq, combined)
+            })
+            .collect();
+
+        let muse_tool_ids: Vec<String> = t
+            .log
+            .iter()
+            .filter(|a| a.source == "muse" && &a.session == session)
+            .map(|a| a.id.clone())
+            .collect();
 
         // Collect assistant replies from the final round after the last tool-result/user message.
         let after_baseline: Vec<&Message> = messages.iter().filter(|m| m.seq > baseline).collect();
@@ -3494,6 +3740,8 @@ pub(crate) fn pill_poll_turn(
             stopped,
             status_label,
             has_pending_requests,
+            new_assistant_outputs,
+            muse_tool_ids,
         }
     })
 }
@@ -3688,11 +3936,49 @@ mod tests {
         assert_eq!(mode_of_work(&track), ApprovalMode::All);
         assert_eq!(approval_mode_for(&track, &waiting[0]), ApprovalMode::All);
         assert_eq!(approval_mode_for(&track, &waiting[1]), ApprovalMode::All);
-        // During a voice-originated turn, Approve all is capped to Routine.
+        // During a voice/pill turn, Approve all is capped to NonDestructive
+        // (auto-allows safe actions while still prompting on destructive ones).
         track.voice_turns.insert(None);
-        assert_eq!(mode_of_work(&track), ApprovalMode::Routine);
-        assert_eq!(approval_mode_for(&track, &waiting[0]), ApprovalMode::Routine);
-        assert_eq!(approval_mode_for(&track, &waiting[1]), ApprovalMode::Routine);
+        assert_eq!(mode_of_work(&track), ApprovalMode::NonDestructive);
+        assert_eq!(approval_mode_for(&track, &waiting[0]), ApprovalMode::NonDestructive);
+        assert_eq!(approval_mode_for(&track, &waiting[1]), ApprovalMode::NonDestructive);
+    }
+
+    #[test]
+    fn dedicated_pill_session_is_work_mode_without_hijacking_view() {
+        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
+        track.open = vec![None];
+        track.view.session = None;
+        track.view.work_mode = false;
+        track.memory.modes.insert("main".into(), "chat".into());
+        track.approval_modes.insert(None, ApprovalMode::All);
+
+        register_pill_session(&mut track, "pill-sess-1".into(), pill_session_title("check git status and run tests"));
+        // Main window stays on main chat, not hijacked.
+        assert_eq!(track.view.session, None);
+        assert!(track.open.contains(&Some("pill-sess-1".into())));
+        // Pill session is explicitly Work mode and inherits Approve all.
+        assert!(apptools::work_mode(&track.memory, "pill-sess-1"));
+        assert_eq!(track.approval_modes.get(&Some("pill-sess-1".into())), Some(&ApprovalMode::All));
+        assert_eq!(track.titles.get(&Some("pill-sess-1".into())).map(String::as_str), Some("Pill · check git status and run tests"));
+        // Background pill session being active makes work_mode_of true even while main is Chat mode.
+        track.chats.get_mut(&Some("pill-sess-1".into())).unwrap().sent = Some(Instant::now());
+        assert!(work_mode_of(&track));
+        // Exact running tool label overrides vague server status.
+        track.log.push(Activity {
+            id: "t1".into(),
+            session: Some("pill-sess-1".into()),
+            source: "muse".into(),
+            name: "bash".into(),
+            title: "Running shell commands".into(),
+            detail: "cargo test --lib".into(),
+            state: "running".into(),
+            ..Activity::default()
+        });
+        assert_eq!(
+            active_tool_pill_label(&track.log, &Some("pill-sess-1".into())).as_deref(),
+            Some("Running: cargo test --lib")
+        );
     }
 
     #[test]

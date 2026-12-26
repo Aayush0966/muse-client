@@ -338,7 +338,9 @@ fn dispatch(app: &AppHandle, own: &str, action: &str, args: &Value, mode: Approv
         "ask" => {
             let message: String = str_arg(args, "message")?.chars().take(600).collect();
             let title: String = message.chars().take(80).collect();
-            let allowed = super::approvals::ask(app, Some(own), &title, &message, None, mode.auto_approves(false))?;
+            let auto = mode.auto_approves_destructive()
+                || (mode.auto_approves(false) && !crate::pill::is_destructive_text(&message));
+            let allowed = super::approvals::ask(app, Some(own), &title, &message, None, auto)?;
             Ok(json!({"allowed": allowed}))
         }
         _ => Err(Error::NotFound(format!("unknown tool {action}"))),

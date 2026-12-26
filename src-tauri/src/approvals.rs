@@ -21,12 +21,22 @@ pub(crate) enum ApprovalMode {
     #[default]
     Ask,
     Routine,
+    /// Runtime-only full-access mode for pill sessions: auto-approves all
+    /// non-destructive actions (safe commands, file edits/writes, desktop
+    /// control, browser tools, non-destructive server actions) while still
+    /// prompting for genuinely destructive or breaking actions.
+    #[serde(skip)]
+    NonDestructive,
     All,
 }
 
 impl ApprovalMode {
     pub(crate) fn auto_approves(self, routine: bool) -> bool {
-        self == Self::All || (self == Self::Routine && routine)
+        matches!(self, Self::All | Self::NonDestructive) || (self == Self::Routine && routine)
+    }
+
+    pub(crate) fn auto_approves_destructive(self) -> bool {
+        self == Self::All
     }
 }
 

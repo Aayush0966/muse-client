@@ -101,7 +101,7 @@ class Face:
             self.turn.x, self.turn.v = 0.0, 0.0
         self.turn.step(1, dt, 13, still)
         self.lean.step(float(bool(text)), dt, 18, still)
-        self.want = 77 + min(260, self.measure(*said)) if text else WIDTH.get(mode, 78)
+        self.want = 77 + min(340, self.measure(*said)) if text else WIDTH.get(mode, 78)
         if mode == "speaking" and not still:
             level = 0.5 + 0.22 * math.sin(self.t * 11) + 0.16 * math.sin(self.t * 17.3)
         elif mode != "listening":

@@ -139,6 +139,7 @@ export type PillPace = 0 | 1 | 2;
 export type PillConfig = {
   enabled: boolean;
   voice_enabled: boolean;
+  auto_hide: boolean;
   awake_secs: number;
   voice: PillVoice;
   pace: PillPace;

@@ -28,9 +28,10 @@ from protocol import (  # noqa: E402
     parse_message,
     ready_event,
     select_account_event,
+    visibility_event,
 )
 
-W, H = 680, 620
+W, H = 680, 560
 
 
 def end_child(child, sync=False):
@@ -134,8 +135,15 @@ class Runtime:
         self._voice_boot_pending = False
         self._voice_started = False
 
+        # Visibility state shared between Runtime (headless/testable) and GTK Surface.
+        self.visible = None
+        self.manual_show = False
+        self.manual_hide = False
+        self.panel_open = False
+
         self.on_show = lambda panel: None
         self.on_hide = lambda: None
+        self.on_visibility = lambda visible: None
         self.on_accounts = lambda: None
 
     # Protocol emission (Dialog `io` interface)
@@ -144,12 +152,48 @@ class Runtime:
         if not self.closed:
             self.writer.send(event)
 
-    def open_app(self, account=None):
-        self.emit(open_app_event(account))
+    def open_app(self, account=None, session=None):
+        sess = session if session else (self.dialog.current_session or self.dialog.last_session)
+        self.emit(open_app_event(account, sess))
 
     def select_account(self, account_id):
         self.dialog.select_account(account_id)
         self.emit(select_account_event(account_id))
+
+    def should_be_visible(self):
+        if self.panel_open or self.dialog.is_engaged():
+            return True
+        if not self.cfg["auto_hide"]:
+            return not self.manual_hide
+        return bool(self.manual_show)
+
+    def sync_visibility(self, force=False):
+        """Reconcile actual window visibility with auto_hide + live session activity."""
+        want = self.should_be_visible()
+        if force or want != self.visible:
+            self.visible = want
+            self.on_visibility(want)
+            self.emit(visibility_event(want))
+        return want
+
+    def tick(self):
+        was_open = bool(self.dialog.open)
+        self.dialog.tick()
+        # Once a wake session finishes and goes to sleep, clear any earlier manual_show pin.
+        if was_open and not self.dialog.open and not self.panel_open and self.cfg["auto_hide"]:
+            self.manual_show = False
+        self.sync_visibility()
+
+    def dismiss_idle(self):
+        """Close panel/card and, when auto_hide is on and idle, hide without stopping Nemotron."""
+        self.panel_open = False
+        self.dialog.card = None
+        if self.cfg["auto_hide"]:
+            self.manual_show = False
+            if not self.dialog.busy and not self.dialog.approvals:
+                self.dialog.hush()
+                self.dialog.sleep()
+        self.sync_visibility()
 
     def emit_ready(self):
         ears_status = self.voice_mod.status()
@@ -182,11 +226,13 @@ class Runtime:
         if watch_stdin:
             self._start_stdin_reader()
             self.emit_ready()
+            self.sync_visibility(force=True)
             if self.cfg["voice_enabled"]:
                 self._voice_boot_pending = True
                 self.loop.timeout_add(180, self._deferred_voice_boot)
         else:
             self.emit_ready()
+            self.sync_visibility(force=True)
             if self.cfg["voice_enabled"]:
                 self._start_voice_stack()
         return False
@@ -231,13 +277,31 @@ class Runtime:
         if kind == "config":
             self.apply_config(msg)
         elif kind == "show":
-            self.on_show(bool(msg.get("panel", False)))
+            open_panel = bool(msg.get("panel", False))
+            self.manual_show = True
+            self.manual_hide = False
+            if open_panel:
+                self.dialog.card = None
+                self.panel_open = True
+            self.on_show(open_panel)
+            self.sync_visibility()
         elif kind == "hide":
+            self.manual_show = False
+            self.manual_hide = True
+            self.panel_open = False
+            self.dialog.card = None
+            if not self.dialog.busy and not self.dialog.approvals:
+                self.dialog.hush()
+                self.dialog.sleep()
             self.on_hide()
+            self.sync_visibility()
         else:
             self.dialog.handle_backend(msg)
             if kind == "accounts":
                 self.on_accounts()
+            if self.dialog.is_engaged():
+                self.manual_hide = False
+            self.sync_visibility()
         return False
 
     def apply_config(self, raw):
@@ -245,8 +309,14 @@ class Runtime:
         self._config_received = True
         self._voice_boot_pending = False
         prev_voice = self.cfg["voice_enabled"]
+        prev_auto_hide = self.cfg["auto_hide"]
         self.cfg = normalize_config(raw, base=self.cfg)
         self.dialog.awake = 0 if (not self.cfg["voice_enabled"] or self.deaf) else self.cfg["awake_secs"]
+        if self.cfg["auto_hide"] != prev_auto_hide:
+            if not self.cfg["auto_hide"]:
+                self.manual_hide = False
+            else:
+                self.manual_show = False
         if first_config and not self._voice_started:
             if self.cfg["voice_enabled"]:
                 self.deaf = ""
@@ -264,6 +334,7 @@ class Runtime:
                 self._stop_voice_stack()
                 self.dialog.sleep()
                 self.emit_ready()
+        self.sync_visibility()
 
     # Voice stack (echo-cancel + Nemotron ASR + Kokoro TTS)
 
@@ -394,7 +465,13 @@ class Runtime:
             self.dialog.awake = self.cfg["awake_secs"]
             self.emit_ready()
         elif topic in ("partial", "final"):
+            was_engaged = self.dialog.is_engaged()
             self.dialog.heard(str(value), partial=(topic == "partial"))
+            if self.dialog.is_engaged():
+                self.manual_hide = False
+            elif was_engaged and self.cfg["auto_hide"] and not self.panel_open:
+                self.manual_show = False
+            self.sync_visibility()
         return False
 
     def _start_tts(self):
@@ -474,6 +551,7 @@ class Runtime:
         if turn == self.turn and not self.closed:
             self._set_auto_mute(False)
             self.dialog.said()
+            self.sync_visibility()
         return False
 
     def hush(self):
@@ -493,6 +571,7 @@ class Runtime:
             self.level = 0.0
             self.dialog.sleep()
         self.emit(mute_event(self.user_muted))
+        self.sync_visibility()
 
     def _set_auto_mute(self, on):
         self.auto_muted = bool(on)
@@ -526,7 +605,7 @@ def run():
         def __init__(self, app, runtime):
             screen = app.screen()
             self.wide = min(W, screen[0])
-            self.tall = max(420, min(H, screen[1] - 30))
+            self.tall = max(400, min(H, screen[1] - 30))
             super().__init__(
                 application=app,
                 title="Muse",
@@ -548,7 +627,6 @@ def run():
 
             self.face = Face()
             self.gtk = Gtk.Settings.get_default()
-            self.panel = False
             self.keyboard = False
             self.grab = False
             self.told = ()
@@ -558,8 +636,8 @@ def run():
 
             self.island = Island(self.face, self.wide, self.tall)
             for name, view, width in (
-                ("ask", self.build_ask(), 440),
-                ("card", self.build_card(), 430),
+                ("ask", self.build_ask(), 450),
+                ("card", self.build_card(), 420),
                 ("panel", self.build_panel(), 460),
             ):
                 self.island.add(name, view, width)
@@ -580,7 +658,10 @@ def run():
 
             runtime.on_show = self.handle_show
             runtime.on_hide = self.handle_hide
+            runtime.on_visibility = self.apply_visibility
             runtime.on_accounts = self.rebuild_accounts
+            # Background timer keeps auto-hide sleep/card timers running even while hidden/unmapped.
+            GLib.timeout_add(250, self._bg_tick)
 
         @staticmethod
         def view(*children, gap=0, tools=()):
@@ -594,9 +675,9 @@ def run():
             self.danger_banner.set_visible(False)
             self.ask_title = label("", "serif", "question", width=34)
             self.ask_meta = label("", "hint", wrap=False, lines=1)
-            self.ask_detail = label("", "mono", width=46, select=True)
+            self.ask_detail = label("", "mono", width=48, select=True)
             self.ask_detail_wrap = box(True, 0, self.ask_detail, css=["detail-box"])
-            self.ask_detail_scroll = Scroll(self.ask_detail_wrap, 150)
+            self.ask_detail_scroll = Scroll(self.ask_detail_wrap, 130)
             self.btn_allow = button("Allow", lambda: self.d.verdict(True, always=False), "primary")
             self.btn_deny = button("Deny", lambda: self.d.verdict(False, always=False), "quiet")
             self.btn_always = button("Always", lambda: self.d.verdict(True, always=True), "quiet")
@@ -610,24 +691,23 @@ def run():
                 self.ask_detail_scroll,
                 self.ask_buttons,
                 self.ask_hint,
-                gap=12,
+                gap=10,
                 tools=(self.ask_badge,),
             )
 
         def build_card(self):
-            self.card_text = label("", "words", width=46, select=True)
-            self.card_scroll = Scroll(self.card_text, 240)
-            self.card_open = button(
-                "Open in Muse",
-                lambda: self.r.open_app(self.d.card[3] if self.d.card else self.d.active_account),
-                "open-muse",
-            )
+            self.card_text = label("", "words", width=44, lines=3, select=True)
+            self.card_tokens = label("", "token-pill", wrap=False, lines=1)
+            self.card_tokens.set_halign(Gtk.Align.START)
+            self.card_tokens.set_visible(False)
+            self.card_open = button("Open in Muse", self.open_card_in_muse, "open-muse")
             self.card_reply = button("Reply", self.open_panel_from_card, "quiet")
             footer = box(False, 8, self.card_open, self.card_reply)
             return self.view(
-                self.card_scroll,
+                self.card_text,
+                self.card_tokens,
                 footer,
-                gap=14,
+                gap=10,
                 tools=(tool("close", self.dismiss_card, "Dismiss"),),
             )
 
@@ -642,7 +722,7 @@ def run():
             self.chips_scroll.set_visible(False)
             self.talk = Rows(10)
             self.talk.set_valign(Gtk.Align.END)
-            self.scroll = Scroll(self.talk, 260, 56)
+            self.scroll = Scroll(self.talk, 210, 48)
             self.scroll.get_vadjustment().connect("changed", self.newest)
 
             self.entry = Gtk.Entry(placeholder_text="Ask Muse…", hexpand=True)
@@ -660,17 +740,24 @@ def run():
                 self.scroll,
                 box(False, 8, self.entry, self.halt, self.go),
                 self.where,
-                gap=12,
-                tools=(self.mute_btn, self.open_btn, tool("close", self.toggle, "Close")),
+                gap=10,
+                tools=(self.mute_btn, self.open_btn, tool("close", self.close_panel, "Close")),
             )
+
+        def open_card_in_muse(self):
+            if self.d.card:
+                _, _, _, acc, sess, _ = self.d.card
+                self.r.open_app(acc or self.d.active_account, sess)
+            else:
+                self.r.open_app(self.d.active_account)
 
         def line_widget(self, who, text):
             if who == "you":
-                w = label(text, "you-say", width=36, select=True)
+                w = label(text, "you-say", width=36, lines=3, select=True)
                 w.set_halign(Gtk.Align.END)
             else:
                 cls = ("serif", "muse-says") if who == "muse" else ("went-wrong",)
-                w = label(text, *cls, width=44, select=True)
+                w = label(text, *cls, width=44, lines=3, select=True)
                 w.set_halign(Gtk.Align.START)
             return w
 
@@ -700,7 +787,7 @@ def run():
         def want(self):
             if self.d.approvals:
                 return "ask"
-            if self.panel:
+            if self.r.panel_open:
                 return "panel"
             return "card" if self.d.card else None
 
@@ -756,12 +843,17 @@ def run():
                 else:
                     self.ask_hint.set_label("Click Allow or Deny.")
             elif view == "card" and d.card:
-                _, text, is_err, _ = d.card
+                _, text, is_err, _, _, tok_label = d.card
                 self.card_text.set_label(text)
                 if is_err:
                     self.card_text.add_css_class("went-wrong")
                 else:
                     self.card_text.remove_css_class("went-wrong")
+                if tok_label:
+                    self.card_tokens.set_label(tok_label)
+                    self.card_tokens.set_visible(True)
+                else:
+                    self.card_tokens.set_visible(False)
             elif view == "panel":
                 self.rebuild_accounts()
                 self.halt.set_visible(d.busy)
@@ -774,7 +866,11 @@ def run():
                 else:
                     self.mute_btn.remove_css_class("muted-on")
                     self.mute_btn.set_tooltip_text("Mute microphone")
-                if not self.r.cfg["voice_enabled"]:
+                if d.busy and d.step:
+                    status_line = d.step
+                elif d.token_label:
+                    status_line = d.token_label
+                elif not self.r.cfg["voice_enabled"]:
                     status_line = "Voice off · Typing only"
                 elif not self.r.ears_active:
                     status_line = f"{self.r.deaf or 'Voice unavailable'} · Typing only"
@@ -834,6 +930,7 @@ def run():
             if text:
                 self.entry.set_text("")
                 self.d.typed(text)
+                self.r.sync_visibility()
 
         def on_head(self, x, y):
             left, top, w, h = self.island.bounds()
@@ -845,37 +942,52 @@ def run():
 
         def toggle(self):
             self.d.card = None
-            self.panel = self.grab = not self.panel
+            self.r.panel_open = self.grab = not self.r.panel_open
+            if not self.r.panel_open and self.r.cfg["auto_hide"]:
+                self.r.dismiss_idle()
+            else:
+                self.r.sync_visibility()
+
+        def close_panel(self):
+            self.r.dismiss_idle()
 
         def open_panel_from_card(self):
             self.d.card = None
-            self.panel = self.grab = True
+            self.r.panel_open = self.grab = True
+            self.r.sync_visibility()
 
         def dismiss_card(self):
-            self.d.card = None
+            self.r.dismiss_idle()
 
         def handle_show(self, open_panel):
-            if not self.get_visible():
-                self.set_visible(True)
-                self.update_region(True)
             if open_panel:
-                self.d.card = None
-                self.panel = self.grab = True
+                self.grab = True
 
         def handle_hide(self):
-            self.panel = False
-            self.d.card = None
-            if self.get_visible():
-                self.set_visible(False)
+            self.grab = False
+
+        def apply_visibility(self, visible):
+            if visible:
+                if not self.get_visible():
+                    self.last = time.monotonic()
+                    self.refresh()
+                    self.set_visible(True)
+                    self.update_region(True)
+            else:
+                if self.keyboard:
+                    self.keyboard = False
+                    Layer.set_keyboard_mode(self, Layer.KeyboardMode.NONE)
+                if self.get_visible():
+                    self.set_visible(False)
 
         def key(self, controller, value, code, state):
             if value != Gdk.KEY_Escape:
                 return False
             if self.d.busy or self.d.talking:
                 self.d.stop()
+                self.r.sync_visibility()
             elif not self.d.approvals:
-                self.panel = False
-                self.d.card = None
+                self.r.dismiss_idle()
             return True
 
         def update_region(self, force=False):
@@ -885,6 +997,12 @@ def run():
                 self.region = shape
                 surface.set_input_region(cairo.Region(cairo.RectangleInt(*shape)))
 
+        def _bg_tick(self):
+            if self.r.closed:
+                return False
+            self.r.tick()
+            return True
+
         def frame(self, *_):
             now = time.monotonic()
             dt = now - self.last
@@ -893,7 +1011,9 @@ def run():
             if calm and dt < (0.03 if self.face.blinks else 0.1) and self.want() == self.island.at and not self.island.hover:
                 return True
             self.last = now
-            self.d.tick()
+            self.r.tick()
+            if not self.get_visible():
+                return True
             kit.FAST[0] = still = self.still()
             self.refresh()
             view = self.island.at
@@ -917,6 +1037,8 @@ def run():
     def activate(app):
         if app.get_windows():
             return
+        # Keep the GTK main loop alive even when the pill window is hidden under auto_hide.
+        app.hold()
         runtime = Runtime(GLib, writer, quit_=app.quit)
         theme.apply(Gtk, Gdk.Display.get_default(), theme.OVERLAY)
         window = Surface(app, runtime)
@@ -930,7 +1052,7 @@ def run():
             add_signal = GLib.unix_signal_add
         for sig in (signal.SIGINT, signal.SIGTERM):
             add_signal(GLib.PRIORITY_HIGH, sig, app.quit)
-        window.set_visible(True)
+        # Do NOT unconditionally show the window here: runtime.start() applies auto_hide visibility.
         GLib.idle_add(runtime.start)
 
     app.connect("activate", activate)

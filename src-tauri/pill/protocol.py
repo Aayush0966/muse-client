@@ -15,6 +15,7 @@ INBOUND_TYPES = frozenset({
     "reply",
     "approval",
     "approval_cleared",
+    "session_summary",
     "show",
     "hide",
     "quit",
@@ -27,12 +28,15 @@ OUTBOUND_TYPES = frozenset({
     "approval",
     "open_app",
     "select_account",
+    "session_end",
+    "visibility",
     "mute",
     "ping",
 })
 
 DEFAULT_CONFIG = {
     "voice_enabled": True,
+    "auto_hide": True,
     "awake_secs": 30,
     "voice": "Heart",
     "pace": 1,
@@ -49,6 +53,8 @@ def normalize_config(raw, base=None):
         return cfg
     if "voice_enabled" in raw:
         cfg["voice_enabled"] = bool(raw["voice_enabled"])
+    if "auto_hide" in raw:
+        cfg["auto_hide"] = bool(raw["auto_hide"])
     if "awake_secs" in raw and raw["awake_secs"] is not None:
         try:
             cfg["awake_secs"] = max(0, min(600, int(raw["awake_secs"])))
@@ -64,6 +70,42 @@ def normalize_config(raw, base=None):
     if "reduced_motion" in raw:
         cfg["reduced_motion"] = bool(raw["reduced_motion"])
     return cfg
+
+
+def _short_count(n):
+    n = max(0, int(n))
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}".removesuffix(".0") + "M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}".removesuffix(".0") + "k"
+    return str(n)
+
+
+def format_token_summary(tokens):
+    """Format a `tokens` / `session_summary` dict into a crisp 1-line display string."""
+    if not isinstance(tokens, dict):
+        return ""
+    raw_label = tokens.get("label")
+    if isinstance(raw_label, str) and raw_label.strip():
+        text = " ".join(raw_label.split())
+        return text if len(text) <= 84 else text[:83].rstrip() + "…"
+    try:
+        inp = max(0, int(tokens.get("input_tokens") or 0))
+        out = max(0, int(tokens.get("output_tokens") or 0))
+        total = max(0, int(tokens.get("total_tokens") or (inp + out)))
+        img = max(0, int(tokens.get("image_tokens") or 0))
+        tools = max(0, int(tokens.get("tool_calls") or 0))
+    except (TypeError, ValueError):
+        return ""
+    if total <= 0:
+        return ""
+    prefix = "~" if tokens.get("estimated", True) else ""
+    parts = [f"{_short_count(inp)} in", f"{_short_count(out)} out"]
+    if img > 0:
+        parts.append(f"{_short_count(img)} img")
+    if tools > 0:
+        parts.append(f"{tools} tool" + ("" if tools == 1 else "s"))
+    return f"{prefix}{_short_count(total)} tokens · " + " · ".join(parts)
 
 
 def parse_message(line):
@@ -128,12 +170,28 @@ def approval_event(approval_id, allow, always=False):
     }
 
 
-def open_app_event(account=None):
-    return {"t": "open_app", "account": account if account else None}
+def open_app_event(account=None, session=None):
+    return {
+        "t": "open_app",
+        "account": account if account else None,
+        "session": session if session else None,
+    }
 
 
 def select_account_event(account):
     return {"t": "select_account", "account": str(account)}
+
+
+def session_end_event(account=None, session=None):
+    return {
+        "t": "session_end",
+        "account": account if account else None,
+        "session": session if session else None,
+    }
+
+
+def visibility_event(visible):
+    return {"t": "visibility", "visible": bool(visible)}
 
 
 def mute_event(muted):

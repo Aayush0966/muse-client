@@ -161,6 +161,10 @@ pub(crate) struct VoiceFixResult {
     pub(crate) text: String,
     pub(crate) changed: bool,
     pub(crate) model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) prompt_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) completion_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -794,7 +798,12 @@ fn build_user_prompt(
     parts.join("\n\n")
 }
 
-async fn call_ollama_fix(base_url: &str, model: &str, raw: &str, user_prompt: &str) -> Result<String, String> {
+async fn call_ollama_fix(
+    base_url: &str,
+    model: &str,
+    raw: &str,
+    user_prompt: &str,
+) -> Result<(String, Option<u64>, Option<u64>), String> {
     let client = HTTP_CLIENT.as_ref().ok_or("HTTP client unavailable")?;
     let raw_words = raw.split_whitespace().count();
     let num_predict = ((raw_words * 3) / 2 + 12).clamp(24, 256);
@@ -828,10 +837,13 @@ async fn call_ollama_fix(base_url: &str, model: &str, raw: &str, user_prompt: &s
     let text = resp.text().await.map_err(|e| format!("Ollama chat read failed: {e}"))?;
     let val: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("Ollama chat JSON invalid: {e}"))?;
-    val["message"]["content"]
+    let content = val["message"]["content"]
         .as_str()
         .map(String::from)
-        .ok_or_else(|| "Ollama reply missing message.content".into())
+        .ok_or_else(|| "Ollama reply missing message.content".to_string())?;
+    let prompt_tokens = val["prompt_eval_count"].as_u64();
+    let completion_tokens = val["eval_count"].as_u64();
+    Ok((content, prompt_tokens, completion_tokens))
 }
 
 // ------------------------------------------------ Public Entry Point ----
@@ -849,6 +861,8 @@ pub(crate) async fn fix_transcript(
         text: raw.to_string(),
         changed: false,
         model: None,
+        prompt_tokens: None,
+        completion_tokens: None,
     };
     if raw.trim().is_empty() || raw.chars().count() > MAX_INPUT_CHARS {
         return unchanged();
@@ -890,13 +904,15 @@ pub(crate) async fn fix_transcript(
     );
 
     match call_ollama_fix(&base_url, &model, raw.trim(), &user_prompt).await {
-        Ok(candidate) => {
+        Ok((candidate, prompt_tokens, completion_tokens)) => {
             let validated = validate_fix(raw, &candidate);
             let changed = validated != raw;
             VoiceFixResult {
                 text: validated,
                 changed,
                 model: Some(model),
+                prompt_tokens,
+                completion_tokens,
             }
         }
         Err(_) => unchanged(),

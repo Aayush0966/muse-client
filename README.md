@@ -37,10 +37,10 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 - Quick ask puts a question to either Muse from any program.
 
 **Top pill & voice** (Linux Wayland)
-- A slim bar docked at the top edge of your screen for quick prompts, live status, and one-tap approvals.
-- Optional hands-free local voice ("Hey Nova" via Nemotron ears and Kokoro speech), configurable in **Settings → Top pill & Voice**.
+- Stays hidden while listening silently for "Hey Nova" (or toggle anytime), appears on wake with live exact-command status and session token usage, and re-hides on sleep.
+- Each wake-to-sleep session runs in its own dedicated Work-mode chat; click **Open in Muse** to jump straight to that pill session.
 - Optional local Ollama word cleanup fixes speech-to-text mistakes (such as "orth" → "auth") using chat context, custom vocabulary, and one-click `qwen2.5:0.5b` download in Settings.
-- Risky and desktop actions triggered by voice always ask on the pill first.
+- Under full access, non-destructive actions run automatically while showing the exact command on the pill; destructive or breaking actions always ask first (`sudo` and password fields stay refused).
 
 **In your meetings** (Linux)
 
