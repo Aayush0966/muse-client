@@ -2947,6 +2947,11 @@ pub(crate) fn toggle_mute(app: &AppHandle) -> Result<PillStatus, String> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn toggle_mute(_app: &AppHandle) -> Result<PillStatus, String> {
+    Err("Top pill is only supported on Linux Wayland".into())
+}
+
 #[tauri::command]
 pub(crate) fn pill_set_mute(
     app: AppHandle,
