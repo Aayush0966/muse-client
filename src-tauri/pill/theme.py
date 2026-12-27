@@ -43,6 +43,9 @@ button.danger {{ background: {DANGER}; color: {IVORY}; font-weight: 600; }}
 button.danger:hover {{ background: {EMBER}; color: {INK}; }}
 button.quiet {{ background: alpha({IVORY}, .07); }}
 button.quiet:hover {{ background: alpha({IVORY}, .12); }}
+button.subtle {{ padding: 5px; color: {FAINT}; border-radius: 99px; }}
+button.subtle:hover {{ color: {IVORY}; background: alpha({IVORY}, .08); }}
+button.subtle.muted-on {{ color: {EMBER}; }}
 entry, text {{ caret-color: {GOLD}; }}
 entry {{ background: alpha({IVORY}, .055); color: {IVORY}; border: 1px solid alpha({IVORY}, .09); border-radius: 14px;
   box-shadow: none; padding: 9px 14px; font-size: 14px; min-height: 22px; }}
@@ -58,9 +61,9 @@ scrollbar.vertical:hover slider {{ background: alpha({IVORY}, .34); }}
 
 OVERLAY = CSS + f"""
 window.nova, window.nova > * {{ background: none; box-shadow: none; border: none; }}
-.sheet {{ color: {IVORY}; padding: 0 22px 18px 22px; }}
-.muse-says {{ font-size: 16.5px; line-height: 1.16; color: {IVORY}; }}
-.you-say {{ font-size: 13.5px; color: {MUTED}; background: alpha({IVORY}, .06); border-radius: 15px 15px 4px 15px; padding: 7px 13px; }}
+.sheet {{ color: {IVORY}; padding: 0 18px 15px 18px; }}
+.muse-says {{ font-size: 15px; line-height: 1.18; color: {IVORY}; }}
+.you-say {{ font-size: 13px; color: {MUTED}; background: alpha({IVORY}, .06); border-radius: 14px 14px 4px 14px; padding: 6px 11px; }}
 .went-wrong {{ font-size: 14px; color: {EMBER}; }}
 .question {{ font-size: 20px; line-height: 1.1; color: {IVORY}; }}
 .words {{ font-size: 14.5px; line-height: 1.24; color: {IVORY}; }}

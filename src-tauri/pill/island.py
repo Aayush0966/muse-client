@@ -99,14 +99,14 @@ class Face:
         if said != self.said:
             self.before, self.said = self.said, said
             self.turn.x, self.turn.v = 0.0, 0.0
-        self.turn.step(1, dt, 13, still)
-        self.lean.step(float(bool(text)), dt, 18, still)
+        self.turn.step(1, dt, 12, still)
+        self.lean.step(float(bool(text)), dt, 15, still)
         self.want = 77 + min(340, self.measure(*said)) if text else WIDTH.get(mode, 78)
         if mode == "speaking" and not still:
-            level = 0.5 + 0.22 * math.sin(self.t * 11) + 0.16 * math.sin(self.t * 17.3)
+            level = 0.45 + 0.18 * math.sin(self.t * 8.5) + 0.12 * math.sin(self.t * 13.1)
         elif mode != "listening":
             level = 0.0
-        self.level += (level - self.level) * (1 - math.exp(-dt * 16))
+        self.level += (level - self.level) * (1 - math.exp(-dt * 11))
 
     @staticmethod
     def style(title):
@@ -139,16 +139,17 @@ class Face:
             glow(c, mid, y + h + 6, max(40, min(w, 260) * 0.42), accent, (0.13 + 0.1 * self.level) * (1 - opened))
         if mode in ("working", "boot") and opened < 1:
             import cairo
-            p = (t * 0.55) % 1.5 - 0.25
-            g = cairo.LinearGradient(x + w * (p - 0.22), 0, x + w * (p + 0.22), 0)
-            for at, a in ((0, 0), (0.5, 0.95 * (1 - opened)), (1, 0)):
+            # Calm, unmistakable golden shimmer traveling along the lower edge while working.
+            p = (t * 0.45) % 1.45 - 0.22
+            g = cairo.LinearGradient(x + w * (p - 0.24), 0, x + w * (p + 0.24), 0)
+            for at, a in ((0, 0), (0.5, 0.92 * (1 - opened)), (1, 0)):
                 g.add_color_stop_rgba(at, *rgb(LIGHT, a))
             c.set_source(g)
-            c.rectangle(x, y + h - 1.6, w, 1.6)
+            c.rectangle(x, y + h - 2.0, w, 2.0)
             c.fill()
         self.waves(c, mid, y + h / 2, mode, w if opened < 0.05 else 0)
         self.eyes(c, mid + (x + 33 + 3 * opened - mid) * self.lean.x, y + h / 2 + 2 * opened, mode, danger=danger)
-        left, room = x + 56 + 5 * opened, w - 74 - 110 * opened
+        left, room = x + 56 + 5 * opened, w - 74 - 84 * opened
         for (text, title), seen, shift in (
             (self.before, max(0, 1 - 3.4 * self.turn.x), -14 * self.turn.x),
             (self.said, max(0, 1.4 * self.turn.x - 0.4) * self.lean.x ** 3, 9 * (1 - self.turn.x)),
@@ -170,8 +171,8 @@ class Face:
         for side in (-1, 1):
             for i in range(9):
                 fall = math.sin(math.pi * (i + 1.2) / 10.4) ** 0.8
-                beat = 0.5 + 0.5 * math.sin(t * 7.5 - i * 0.75 + side * 0.5 + 0.6 * math.sin(t * 3.1))
-                tall = 1 + fall * (1.5 + self.level * (4 + 8 * beat))
+                beat = 0.5 + 0.5 * math.sin(t * 5.4 - i * 0.65 + side * 0.4 + 0.45 * math.sin(t * 2.2))
+                tall = 1 + fall * (1.4 + self.level * (3.5 + 6.5 * beat))
                 x = mid + side * (25 + i * 5.1 * open_)
                 c.set_source_rgba(*rgb(LIGHT if mode == "speaking" else GOLD, open_ * (0.35 + 0.6 * fall)))
                 c.move_to(x, y - tall)
@@ -183,9 +184,10 @@ class Face:
         t = self.t
         beat = t % 5.9
         shut = max(0, *(1 - abs(beat - at) / 0.1 for at in BLINKS))
-        look = 1.7 * (math.tanh(6 * math.sin(0.8 * t)) - 0.15) if mode == "idle" else 0
+        look = 1.2 * (math.tanh(4 * math.sin(0.65 * t)) - 0.1) if mode == "idle" else 0
         if mode == "working":
-            look, shut = 2.2 * math.sin(2.6 * t), shut * 0.6
+            # Calm gentle drift while working (no frantic darting/juggling).
+            look, shut = 0.65 * math.sin(1.1 * t), shut * 0.25
         if mode in ("offline", "boot"):
             shut = 1
         if mode == "paused":

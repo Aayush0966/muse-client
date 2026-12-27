@@ -8,7 +8,7 @@ Pure standard library (no audio, no GTK, no desktop calls) so all of it is unit-
   open_app(account, session)  — bring muse-client main window to the front on that session
 Optional lifecycle hooks on `io`:
   on_wake()                   — called when a voice session wakes / sends a request (e.g. lazy TTS)
-  on_sleep()                  — called when the session sleeps (e.g. unload Kokoro TTS to free RAM)
+  on_sleep()                  — called when the session sleeps (e.g. unload ASR & Kokoro TTS to free RAM)
 """
 import re
 import time
@@ -22,11 +22,14 @@ WAKE = re.compile(rf"^(?:{CALL})?{NAME}\b[,!.?: \-]*", re.I)
 # Mid-sentence requires the full call so casually mentioning Nova does not wake it.
 LATER = re.compile(rf"\b{CALL}{NAME}\b[,!.?: \-]*", re.I)
 
-# Trailing fragments that mean the speaker is mid-thought.
+# Trailing fragments that mean the speaker is mid-thought (give ~2.6s breathing room).
 HANGING = re.compile(
-    r"(?:^|\b)(?:a|an|the|my|your|some|and|or|but|because|if|when|while|just|uh|um|uhm|er|can|could|would|will|"
-    r"should|can you|could you|would you|will you|i want|i need|i would like|i'd like|you to|me to|want to|need to|going to|let's|let me|"
-    r"open|launch|start|close|play|search|find|look for|show|show me|tell|tell me|give me|make|create|write|send|move|put|set|called|named|"
+    r"(?:^|\b)(?:a|an|the|my|your|some|and|or|but|so|because|if|when|while|just|uh|um|uhm|er|well|then|also|"
+    r"actually|like|maybe|whether|to|for|that|with|from|into|about|"
+    r"can|could|would|will|should|can you|could you|would you|will you|"
+    r"i want|i need|i would like|i'd like|you to|me to|want to|need to|going to|trying to|let's|let me|"
+    r"open|launch|start|close|play|search|find|look for|show|show me|tell|tell me|give me|make|create|write|"
+    r"send|move|put|set|check|fix|update|explain|help me|run|called|named|"
     r"for the|(?:can|could|should|if|and|when|that) (?:i|we))$",
     re.I,
 )
@@ -87,6 +90,8 @@ DESTRUCTIVE_HINT = re.compile(
 
 PILL_TEXT_MAX_CHARS = 165
 PILL_TEXT_MAX_LINES = 3
+DEFAULT_COMMIT_DELAY = 0.35      # Extra quiet debounce on top of Nemotron's 1.5s endpoint (~1.85s total)
+INCOMPLETE_COMMIT_DELAY = 2.6    # Wait ~2.6s after incomplete words ("and", "but", "so", "uh", "to", ...)
 
 
 def clean(s):
@@ -106,7 +111,13 @@ def unfinished(text):
     text = clean(text).replace("’", "'")
     if not text:
         return 0
-    if HANGING.search(text) and text.lower() not in ("play", "start", "close"):
+    low = text.lower()
+    if low in ("play", "start", "close"):
+        return 0
+    # Asking sentences like "what is this for" or "how do you do that" can end with a preposition/pronoun.
+    if ASKING.match(text) and re.search(r"\b(?:for|to|with|at|in|on|from|about|that)\s*$", low):
+        return 0
+    if HANGING.search(text):
         return 2
     return int(bool(LOOSE.search(text)) and not ASKING.match(text))
 
@@ -203,10 +214,19 @@ class Approval:
 class Dialog:
     """State machine for the Muse top-of-screen pill."""
 
-    def __init__(self, io, clock=time.monotonic, awake=30):
+    def __init__(
+        self,
+        io,
+        clock=time.monotonic,
+        awake=30,
+        commit_delay=DEFAULT_COMMIT_DELAY,
+        incomplete_delay=INCOMPLETE_COMMIT_DELAY,
+    ):
         self.io = io
         self.now = clock
         self.awake = awake
+        self.commit_delay = max(0.0, float(commit_delay))
+        self.incomplete_delay = max(self.commit_delay, float(incomplete_delay))
         self.state = "idle"
         self.clean_mic = False
         self.busy = False
@@ -219,6 +239,11 @@ class Dialog:
         self.held = ""
         self.held_at = 0.0
         self.nudged = False
+        # Turn-commit debounce buffer: prevents premature working/juggling while user is still speaking.
+        self.pending_text = ""
+        self.pending_at = 0.0
+        self.pending_wait = 0.0
+        self.pending_called = False
         self.quiet_from = 0.0
         # Reply text is NEVER auto-shown; stored in `last_reply` and shown in `card` ONLY on user click.
         self.last_reply = None  # (text, error_bool)
@@ -244,10 +269,10 @@ class Dialog:
             return "review"
         if self.talking:
             return "speaking"
-        if self.partial or self.held:
-            return "listening"
         if self.busy:
             return "working"
+        if self.partial or self.held or self.pending_text:
+            return "listening"
         if self.attentive():
             return "listening"
         if self.now() < self.glow:
@@ -259,7 +284,7 @@ class Dialog:
 
     def stay(self):
         was_awake = self.attentive()
-        self.open = self.now() + (self.awake or 9)
+        self.open = self.now() + (self.awake or 12)
         if not was_awake:
             hook = getattr(self.io, "on_wake", None)
             if callable(hook):
@@ -272,8 +297,8 @@ class Dialog:
         self.hush()
         self.stay()
 
-    def end_session(self):
-        """Notify Rust that the current pill session has ended so the next wake starts a fresh chat."""
+    def reset_session(self):
+        """Explicitly end the current pill session (NOT called on short sleep/auto-hide)."""
         if self.session_active or self.current_session:
             session_id = self.current_session
             if session_id:
@@ -283,13 +308,13 @@ class Dialog:
             self.io.emit(session_end_event(account=self.active_account, session=session_id))
 
     def sleep(self):
+        """Go back to quiet wake-word sleep while preserving the current pill chat session for reuse."""
         self.open = 0.0
         self.held = ""
+        self.pending_text = ""
         self.partial = ""
         self.glow = 0.0
         self.card = None
-        self.last_reply = None
-        self.end_session()
         hook = getattr(self.io, "on_sleep", None)
         if callable(hook):
             hook()
@@ -301,33 +326,53 @@ class Dialog:
             return False
         if self.last_reply is not None:
             self.card = self.last_reply
+            self.stay()
             return True
         return False
 
     def is_engaged(self):
-        """True whenever the pill has live UI/voice activity and should be visible under auto_hide."""
+        """True whenever the pill has live UI/voice activity and MUST stay visible under auto_hide."""
         return bool(
             self.approvals
             or self.busy
             or self.talking
             or self.partial
             or self.held
+            or self.pending_text
             or self.attentive()
             or self.card is not None
         )
 
+    def _clear_pending(self):
+        self.pending_text = ""
+        self.pending_at = 0.0
+        self.pending_wait = 0.0
+        self.pending_called = False
+
     def tick(self):
-        if self.open and (self.busy or self.talking or self.approvals or self.card is not None):
+        # Commit buffered voice turn ONLY after quiet debounce with ZERO active partials.
+        if self.pending_text and not self.partial and not self.talking:
+            if self.now() - self.pending_at >= self.pending_wait:
+                text = self.pending_text
+                was_called = self.pending_called
+                self._clear_pending()
+                self.take(text, text.casefold(), True, was_called, via="voice", immediate=True)
+
+        if self.held and not self.partial and not self.talking:
+            elapsed = self.now() - self.held_at
+            if elapsed >= self.incomplete_delay:
+                level = unfinished(self.held)
+                if level < 2 or len(self.held.split()) >= 3:
+                    text, self.held = self.held, ""
+                    self.take(text, text.casefold(), True, False, via="voice", immediate=True)
+                elif elapsed >= 4.0 and not self.nudged:
+                    self.nudged = True
+                    self.say("Go on, I'm listening.", remember=False)
+
+        if self.open and (self.busy or self.talking or self.approvals or self.card is not None or self.partial or self.held or self.pending_text):
             self.stay()
         elif self.open and not self.attentive():
             self.sleep()
-        if self.held and not self.talking and self.now() - self.held_at > 4.0:
-            if unfinished(self.held) < 2:
-                text, self.held = self.held, ""
-                self.take(text, text.casefold(), True, False, via="voice")
-            elif not self.nudged:
-                self.nudged = True
-                self.say("Go on, I'm listening.", remember=False)
 
     # Talking
 
@@ -339,16 +384,16 @@ class Dialog:
             self.reply = clean_text
         self.speaking = clean_text
         self.talking = True
+        self.stay()
         self.io.speak(clean_text)
 
     def said(self, ok=True):
-        """TTS playback finished naturally."""
+        """TTS playback finished naturally — refresh sleep timer AFTER speaking completes."""
         self.quiet_from = self.now()
         self.talking = False
         self.speaking = ""
         self.held_at = self.now()
-        if self.awake:
-            self.stay()
+        self.stay()
 
     def hush(self):
         if self.talking:
@@ -378,10 +423,13 @@ class Dialog:
             return
 
         if partial:
-            active = wake or self.attentive() or self.busy or bool(self.approvals)
+            active = wake or self.attentive() or self.busy or bool(self.approvals) or bool(self.pending_text) or bool(self.held)
             self.partial = text if active and line else ""
             if wake or self.partial:
+                # User is still talking: push back pending/held commit timers and refresh sleep timer.
                 self.held_at = self.now()
+                if self.pending_text:
+                    self.pending_at = self.now()
                 self.stay()
             return
 
@@ -391,27 +439,38 @@ class Dialog:
         active = wake or self.attentive()
         if active:
             self.stay()
-        if self.held and active:
-            if not order and not self.approvals:
-                text = clean(self.held + " " + text)
-            self.held = ""
-            key = text.casefold()
+
+        # Merge any earlier debounced or unfinished fragments when not an instant order/approval.
+        if active and not order and not self.approvals:
+            prefix = self.pending_text or self.held
+            if prefix:
+                was_called = self.pending_called or wake
+                self._clear_pending()
+                self.held = ""
+                text = clean(prefix + " " + text)
+                key = text.casefold()
+                wake = was_called
+
         if active and not order and not self.approvals and unfinished(text):
             self.held = text
             self.held_at = self.now()
             self.nudged = False
             return
-        self.take(text, key, active, wake, via="voice")
+
+        self.take(text, key, active, wake, via="voice", immediate=False)
 
     def typed(self, text):
-        """Typed input needs no wake word and sends `via: "text"`."""
+        """Typed input needs no wake word, bypasses voice debounce, and sends `via: "text"`."""
         cleaned = clean(WAKE.sub("", clean(text)))
         if not cleaned or self.state != "idle":
             return
         self.hush()
-        self.take(cleaned, cleaned.casefold(), True, True, via="text")
+        self._clear_pending()
+        self.held = ""
+        self.stay()
+        self.take(cleaned, cleaned.casefold(), True, True, via="text", immediate=True)
 
-    def take(self, text, key, active, was_called, via="voice"):
+    def take(self, text, key, active, was_called, via="voice", immediate=True):
         engaged = active or self.busy or bool(self.approvals)
         if not engaged and not (self.card and key in HIDE):
             return
@@ -433,9 +492,6 @@ class Dialog:
         if self.approvals:
             self.decide(text, key, via=via)
             return
-        if self.busy:
-            self.steer(text, key, was_called, via=via)
-            return
         if not key:
             self.stay()
             return
@@ -447,6 +503,18 @@ class Dialog:
             return
         if key in AGAIN:
             self.say(self.reply or "I have not said anything yet.", remember=False)
+            return
+        # Voice requests wait for a brief quiet debounce before entering `working` so mid-sentence
+        # pauses never trigger premature thinking/juggling.
+        if via == "voice" and not immediate and not self.busy and self.commit_delay > 0:
+            self.pending_text = text
+            self.pending_at = self.now()
+            self.pending_wait = self.commit_delay
+            self.pending_called = was_called
+            self.stay()
+            return
+        if self.busy:
+            self.steer(text, key, was_called, via=via)
             return
         self.request(text, via=via)
 
@@ -463,7 +531,8 @@ class Dialog:
         self.busy = True
         self.session_active = True
         self.problem = False
-        self.step = "Thinking"
+        self.step = "Thinking…"
+        self.stay()
         self.lines.append(("you", clamp_pill_text(text, max_chars=180, max_lines=3)))
         self.io.emit(say_event(text, account=self.active_account, via=via))
 
@@ -474,6 +543,7 @@ class Dialog:
             return
         if via == "text" or was_called or (self.awake and len(key.split()) > 1):
             self.session_active = True
+            self.stay()
             self.lines.append(("you", clamp_pill_text(text, max_chars=180, max_lines=3)))
             self.io.emit(say_event(text, account=self.active_account, via=via))
 
@@ -484,12 +554,9 @@ class Dialog:
         elif NO.fullmatch(key):
             self.verdict(False, always=False)
         elif len(key.split()) > 1 and CORRECTION.match(key):
-            # Explicit spoken correction ("no, make it five o'clock"): deny pending action and steer.
             self.verdict(False, always=False, quiet=True)
             self.lines.append(("you", clamp_pill_text(text, max_chars=180, max_lines=3)))
             self.io.emit(say_event(text, account=self.active_account, via=via))
-        # Any other loose sentence (e.g. "okay", "yes but later", "I said yes to him yesterday")
-        # MUST NOT approve.
 
     def verdict(self, allow, always=False, quiet=False):
         """Resolve the current approval by voice or button click."""
@@ -497,6 +564,7 @@ class Dialog:
             return
         item = self.approvals.pop(0)
         self.hush()
+        self.stay()
         allow_always = bool(always) and bool(allow) and not item.destructive
         if not quiet:
             self.lines.append(("you", "Allowed" if allow else "Denied"))
@@ -506,7 +574,7 @@ class Dialog:
 
     def stop(self):
         self.hush()
-        # Unblock any pending approval as denied before signalling stop so local tool calls exit cleanly.
+        self._clear_pending()
         while self.approvals:
             item = self.approvals.pop(0)
             self.io.emit(approval_event(item.id, False, always=False))
@@ -563,7 +631,8 @@ class Dialog:
                 self.busy = True
                 self.session_active = True
                 self.problem = False
-                self.step = label or "Thinking"
+                self.step = label or "Working…"
+                self.stay()
             elif state == "error":
                 self.busy = False
                 self.step = ""
@@ -572,8 +641,8 @@ class Dialog:
                 if label:
                     compact_err = clamp_pill_text(label)
                     self.lines.append(("error", compact_err))
-                    # Store error for click-to-reveal without auto-popping a card.
                     self.last_reply = (compact_err, True)
+                self.stay()
             else:
                 self.busy = False
                 self.step = ""
@@ -590,6 +659,7 @@ class Dialog:
                 self.glow = 0.0
                 return
             self.glow = self.now() + 1.8
+            self.stay()
             if text:
                 compact = clamp_pill_text(text)
                 self.lines.append(("error" if is_error else "muse", compact))
@@ -606,7 +676,6 @@ class Dialog:
                 else:
                     self.say(to_speak)
         elif kind == "session_summary":
-            # Accepted silently for protocol backward compatibility; never rendered on the pill.
             session = msg.get("session")
             if isinstance(session, str) and session.strip():
                 self.last_session = session.strip()
@@ -616,13 +685,13 @@ class Dialog:
             item = Approval(msg)
             if item.chat_session:
                 self._track_session(item.chat_session)
-            # Deduplicate by exact id.
             for idx, existing in enumerate(self.approvals):
                 if existing.id == item.id:
                     self.approvals[idx] = item
                     return
             was_empty = not self.approvals
             self.approvals.append(item)
+            self.stay()
             self.lines.append(("muse", f"Approve: {item.title}"))
             if was_empty:
                 hook = getattr(self.io, "on_wake", None)

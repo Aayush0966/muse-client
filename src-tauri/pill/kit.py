@@ -159,8 +159,8 @@ class Glyph(Gtk.DrawingArea):
             c.stroke()
 
 
-def tool(kind, act, tip, *classes):
-    return button("", act, *(classes or ("icon",)), tip=tip, child=Glyph(kind))
+def tool(kind, act, tip, *classes, size=18):
+    return button("", act, *(classes or ("icon",)), tip=tip, child=Glyph(kind, size=size))
 
 
 def animate(widget, step):
@@ -269,6 +269,8 @@ class Island(Gtk.Widget):
         self.h = Spring(HEIGHT)
         self.open = Spring(0)
         self.pull = Spring(0)
+        self.alpha = Spring(1)
+        self.alpha_target = 1.0
         self.hover = False
         self.mode = "idle"
         self.danger = False
@@ -309,22 +311,32 @@ class Island(Gtk.Widget):
 
     @property
     def moving(self):
-        return bool(self.w.v or self.h.v or self.open.v or self.pull.v or any(v.seen.v for v in self.views.values()))
+        return bool(
+            self.w.v
+            or self.h.v
+            or self.open.v
+            or self.pull.v
+            or self.alpha.v
+            or abs(self.alpha.x - self.alpha_target) > 0.005
+            or any(v.seen.v for v in self.views.values())
+        )
 
     def advance(self, dt):
         still, now = FAST[0], time.monotonic()
         w, h = self.goal()
-        bounce = 0.8 if self.at else 0.95
-        self.w.step(w, dt, 19, still, bounce)
-        self.h.step(h, dt, 19, still, bounce)
-        self.open.step(float(bool(self.at)), dt, 17, still)
-        self.pull.step(float(self.hover and not self.at), dt, 22, still, 0.7)
+        # Silky critically-damped springs: smooth glide without harsh bounce or jitter.
+        bounce = 0.92 if self.at else 0.98
+        self.w.step(w, dt, 16, still, bounce)
+        self.h.step(h, dt, 16, still, bounce)
+        self.open.step(float(bool(self.at)), dt, 15, still)
+        self.pull.step(float(self.hover and not self.at), dt, 18, still, 0.88)
+        self.alpha.step(self.alpha_target, dt, 18 if self.alpha_target > 0.5 else 24, still, 1.0)
         for name, view in self.views.items():
             on = name == self.at and now >= view.after
             if name == self.at and not on:
                 view.seen.v = view.seen.v or 0.001
             else:
-                view.seen.step(float(on), dt, 17 if on else 62, still)
+                view.seen.step(float(on), dt, 16 if on else 48, still)
             if name != self.at and view.seen.x < 0.01 and view.widget.get_child_visible():
                 view.widget.set_child_visible(False)
 
@@ -341,10 +353,14 @@ class Island(Gtk.Widget):
                 view.widget.allocate(view.width, view.height, -1, Gsk.Transform().translate(spot))
 
     def do_snapshot(self, s):
+        vis = max(0.0, min(1.0, self.alpha.x))
+        if vis <= 0.004:
+            return
+        s.push_opacity(vis)
         x, y, w, h = self.bounds()
         opened = max(0, min(1, self.open.x))
-        shape = rounded(x, y, w, h, 19 + 9 * opened)
-        s.append_outset_shadow(shape, ink("#000000", 0.3 + 0.14 * opened), 0, 4 + 12 * opened, 0, 14 + 26 * opened)
+        shape = rounded(x, y, w, h, 19 + 7 * opened)
+        s.append_outset_shadow(shape, ink("#000000", 0.3 + 0.14 * opened), 0, 4 + 10 * opened, 0, 14 + 22 * opened)
         s.append_outset_shadow(shape, ink("#000000", 0.32), 0, 1, 0, 3)
         s.push_rounded_clip(shape)
         s.append_texture(self.body, rect(x, y, w, h))
@@ -352,9 +368,9 @@ class Island(Gtk.Widget):
             seen = max(0, min(1, view.seen.x))
             if seen > 0.004 and view.widget.get_child_visible():
                 s.save()
-                k = 0.965 + 0.035 * seen
+                k = 0.97 + 0.03 * seen
                 mid = self.size[0] / 2
-                s.translate(Graphene.Point().init(mid * (1 - k), TOP * (1 - k) - 6 * (1 - seen)))
+                s.translate(Graphene.Point().init(mid * (1 - k), TOP * (1 - k) - 5 * (1 - seen)))
                 s.scale(k, k)
                 s.push_opacity(seen)
                 self.snapshot_child(view.widget, s)
@@ -379,3 +395,4 @@ class Island(Gtk.Widget):
                 strong = min(strong, 0.2)
         s.append_inset_shadow(shape, ink(accent, strong), 0, 0, 1, 0)
         s.append_inset_shadow(shape, ink(LIGHT, 0.1), 0, 1, 0, 1)
+        s.pop()

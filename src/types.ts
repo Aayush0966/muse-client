@@ -169,6 +169,7 @@ export type PillStatus = {
   running: boolean;
   visible: boolean;
   muted: boolean;
+  snooze_until_ms: number | null;
   last_error: string | null;
   config: PillConfig;
 };

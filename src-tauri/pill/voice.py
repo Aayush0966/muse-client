@@ -255,9 +255,9 @@ def capture():
 
 
 def endpoint():
-    value = float(os.getenv("MUSE_PILL_ENDPOINT_MS", os.getenv("NOVA_ENDPOINT_MS", "800")))
-    if not 300 <= value <= 2000:
-        raise ValueError("Endpoint must be 300 to 2000 ms")
+    value = float(os.getenv("MUSE_PILL_ENDPOINT_MS", os.getenv("NOVA_ENDPOINT_MS", "1500")))
+    if not 300 <= value <= 4000:
+        raise ValueError("Endpoint must be 300 to 4000 ms")
     return value / 1000
 
 
@@ -311,7 +311,7 @@ class KeywordWake:
 
 class Nemotron:
     QUIET, OLD, LONG = 10, 160, 500
-    MORE, THINKING = 12, 26
+    MORE, THINKING = 20, 24     # extra 50ms frames: +1.0s after wake word alone, +1.2s (~2.7s total) after unfinished phrase
 
     def __init__(self, models_dir):
         import sherpa_onnx

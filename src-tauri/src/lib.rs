@@ -1447,6 +1447,7 @@ pub fn run() {
             pill::pill_toggle,
             pill::pill_restart,
             pill::pill_download_kws,
+            pill::pill_set_mute,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

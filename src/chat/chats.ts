@@ -249,6 +249,7 @@ export function createChats(
 
   function drawTabs(tabs: ChatTab[]) {
     openTabs = tabs;
+    if (chatPicker.isOpen()) renderMenu();
     strip.hidden = tabs.length < 2;
     if (strip.hidden) return;
     const key = JSON.stringify(tabs.map((t) => [t.session, t.title, t.working, t.phase, t.unread, t.active, t.temporary]));
@@ -442,16 +443,19 @@ export function createChats(
 
   function renderMenu() {
     const activeId = current() ?? "";
-    const sideItems = sessions.map((s) => ({
-      id: s.id,
-      title: s.title || "New chat",
-      category: classifySession(s),
-      working: !!s.working,
-      unread: !!s.has_unread,
-      open: !!s.open,
-      temporary: !!s.temporary,
-      active: s.id === activeId,
-    }));
+    const sideItems = sessions.map((s) => {
+      const tab = openTabs.find((t) => (t.session ?? "") === s.id);
+      return {
+        id: s.id,
+        title: s.title || tab?.title || "New chat",
+        category: classifySession(s),
+        working: !!s.working || !!tab?.working || tab?.phase === "working" || tab?.phase === "waiting",
+        unread: !!s.has_unread || !!tab?.unread,
+        open: !!s.open || !!tab,
+        temporary: !!s.temporary || !!tab?.temporary,
+        active: s.id === activeId,
+      };
+    });
 
     // Counts per category across all side chats.
     const counts: Record<ChatCategory, number> = { chats: 0, pill: 0, meetings: 0, asked: 0, workflows: 0 };

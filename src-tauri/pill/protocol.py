@@ -16,6 +16,7 @@ INBOUND_TYPES = frozenset({
     "approval",
     "approval_cleared",
     "session_summary",
+    "mute",
     "show",
     "hide",
     "quit",
@@ -206,8 +207,12 @@ def visibility_event(visible):
     return {"t": "visibility", "visible": bool(visible)}
 
 
-def mute_event(muted):
-    return {"t": "mute", "muted": bool(muted)}
+def mute_event(muted, snooze_secs=None):
+    return {
+        "t": "mute",
+        "muted": bool(muted),
+        "snooze_secs": int(snooze_secs) if (muted and snooze_secs) else None,
+    }
 
 
 def ping_event(ts=None):

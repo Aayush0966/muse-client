@@ -443,15 +443,45 @@ impl Account {
             .change(|t| {
                 let mut view = t.view.clone();
                 let key = apptools::key(view.session.as_deref());
+                let now = Instant::now();
+                let now_ms = ops::now_ms();
                 progress::merge_drafts(&mut view.messages, &t.drafts, &view.session, |at| before_stop(t, &key, at));
-                view.status = t.statuses.get(&key).filter(|s| live_busy(t, &key, s)).cloned();
                 let mine: Vec<&Activity> = t.log.iter().filter(|a| a.session == view.session).collect();
                 view.activity = mine[mine.len().saturating_sub(SHOWN_ACTIVITY)..].iter().map(|a| (*a).clone()).collect();
-                view.tabs = tabs(t, Instant::now());
-                let (phase, since) = phase_of(t, &view.session.clone(), Instant::now());
+                view.tabs = tabs(t, now);
+                let (phase, since) = phase_of(t, &view.session.clone(), now);
                 view.phase = phase.as_str();
                 view.working_since_ms = since;
                 view.working = phase.active();
+                // Prefer an active running tool's exact redacted command/action over
+                // generic server status text, and ensure a busy status is always
+                // present whenever the chat phase is Working (e.g. mid-turn switch).
+                let tool_label = active_tool_pill_label(&t.log, &view.session);
+                view.status = if let Some(label) = tool_label {
+                    Some(progress::Status {
+                        busy: true,
+                        text: label,
+                        emoji: None,
+                        at_ms: now_ms,
+                        code: "tool".into(),
+                        session: view.session.clone(),
+                    })
+                } else {
+                    t.statuses
+                        .get(&key)
+                        .filter(|s| live_busy(t, &key, s))
+                        .cloned()
+                        .or_else(|| {
+                            (phase == progress::Phase::Working).then(|| progress::Status {
+                                busy: true,
+                                text: "Thinking…".into(),
+                                emoji: None,
+                                at_ms: since.unwrap_or(now_ms),
+                                code: "working".into(),
+                                session: view.session.clone(),
+                            })
+                        })
+                };
                 view.temporary = view.session.as_ref().is_some_and(|s| t.temp.contains(s));
                 view
             })
@@ -463,6 +493,9 @@ impl Account {
     fn publish(&self, app: &AppHandle) {
         let target = EventTarget::webview(crate::webview_label(&self.id));
         let _ = app.emit_to(target, "chat://state", self.snapshot(app));
+        if let Some((phase, since, activity, name)) = self.change(|t| account_status(t, Instant::now())) {
+            crate::tabs::sync_account_status(app, &self.id, phase, since, activity, name);
+        }
     }
 
     /// Write the tool list and the app's memory of this Muse.
@@ -555,13 +588,16 @@ impl Account {
                 // even when nothing on screen changed.
                 let mut show = false;
                 let mut pill_status: Option<(Option<String>, String)> = None;
-                if record["event"].as_str() == Some("delta.tool_start") {
-                    if let Some(label) = active_tool_pill_label(&t.log, &session) {
-                        pill_status = Some((session.clone(), label));
+                if matches!(record["event"].as_str(), Some("delta.tool_start" | "delta.tool_done")) {
+                    show = t.open.contains(&session);
+                    if record["event"].as_str() == Some("delta.tool_start") {
+                        if let Some(label) = active_tool_pill_label(&t.log, &session) {
+                            pill_status = Some((session.clone(), label));
+                        }
                     }
                 }
                 if let Some(status) = status {
-                    show = t.open.contains(&status.session);
+                    show = show || t.open.contains(&status.session);
                     let key = apptools::key(status.session.as_deref());
                     let was_busy = t.statuses.get(&key).is_some_and(|s| s.busy);
                     if status.busy && !status.text.trim().is_empty() {
@@ -577,15 +613,19 @@ impl Account {
                         }
                         t.drafts.retain(|d| d.session != status.session);
                         // A genuine busy -> idle transition completes any pending
-                        // send wait (e.g. cancelled server-side or push-only reply).
+                        // send wait ONLY when no app tool is running or pending for
+                        // that chat (otherwise a ```muse-app turn would flash idle).
                         if was_busy {
                             let now = Instant::now();
+                            let mark = t.memory.marks.get(&key).copied();
                             if t.view.session == status.session {
-                                if t.sent.is_some() && t.replied.is_none() {
+                                let has_due = !apptools::due(mark, &t.view.messages, t.newest, now_ms).0.is_empty();
+                                if !t.acting && !has_due && t.sent.is_some() && t.replied.is_none() {
                                     t.replied = Some(now);
                                 }
                             } else if let Some(state) = t.chats.get_mut(&status.session) {
-                                if state.sent.is_some() && state.replied.is_none() {
+                                let has_due = !apptools::due(mark, &state.messages, state.newest, now_ms).0.is_empty();
+                                if !state.acting && !has_due && state.sent.is_some() && state.replied.is_none() {
                                     state.replied = Some(now);
                                 }
                             }
@@ -738,13 +778,19 @@ fn account_status(track: &mut Track, now: Instant) -> (progress::Phase, Option<i
         None
     };
     let activity = if phase == progress::Phase::Working {
-        track
-            .statuses
+        sessions
             .iter()
-            .filter(|(k, s)| live_busy(track, k, s))
-            .map(|(_, s)| s)
-            .max_by_key(|s| s.at_ms)
-            .map(|s| s.text.clone())
+            .rev()
+            .find_map(|s| active_tool_pill_label(&track.log, s))
+            .or_else(|| {
+                track
+                    .statuses
+                    .iter()
+                    .filter(|(k, s)| live_busy(track, k, s))
+                    .map(|(_, s)| s)
+                    .max_by_key(|s| s.at_ms)
+                    .map(|s| s.text.clone())
+            })
     } else {
         None
     };
@@ -802,16 +848,25 @@ fn live_busy(track: &Track, key: &str, status: &progress::Status) -> bool {
     status.busy && ops::now_ms() - status.at_ms < limit && !before_stop(track, key, status.at_ms)
 }
 
-/// A Muse tool still running, recent, and not one the user stopped.
+/// A tool (Muse-side or local app tool) still running, recent, and not stopped.
 fn tool_live(track: &Track, entry: &Activity) -> bool {
-    entry.source == "muse"
+    matches!(entry.source.as_str(), "muse" | "app")
         && entry.state == "running"
         && (entry.at_ms == 0 || ops::now_ms() - entry.at_ms < STATUS_MS)
         && !before_stop(track, &apptools::key(entry.session.as_deref()), entry.at_ms)
 }
 
 fn is_working(track: &Track, now: Instant) -> bool {
-    working_now(track, &track.view.session, &track.view.messages, track.sent, track.replied, track.acting, now)
+    working_now(
+        track,
+        &track.view.session,
+        &track.view.messages,
+        track.newest,
+        track.sent,
+        track.replied,
+        track.acting,
+        now,
+    )
 }
 
 /// Is this chat working, on screen or not?
@@ -820,7 +875,16 @@ fn chat_working(track: &Track, session: &Option<String>, now: Instant) -> bool {
         return is_working(track, now);
     }
     match track.chats.get(session) {
-        Some(state) => working_now(track, session, &state.messages, state.sent, state.replied, state.acting, now),
+        Some(state) => working_now(
+            track,
+            session,
+            &state.messages,
+            state.newest,
+            state.sent,
+            state.replied,
+            state.acting,
+            now,
+        ),
         // Not opened yet: only a live status can say.
         None => {
             let key = apptools::key(session.as_deref());
@@ -908,6 +972,7 @@ fn working_now(
     track: &Track,
     session: &Option<String>,
     messages: &[Message],
+    newest: i64,
     sent: Option<Instant>,
     replied: Option<Instant>,
     acting: bool,
@@ -934,11 +999,13 @@ fn working_now(
     // takes: the old five-minute cap flipped the status to "Ready" with no
     // reply and no message, so a stalled run looked finished.
     let awaiting = replied.is_none() && sent.is_some();
-    // A Muse tool started but not finished yet: the reply may already be
-    // done (or old), so this is the only thing saying work is still going.
-    // `settle` marks it done when Muse goes idle or the run is stopped.
+    // A Muse or app tool started but not finished yet, or unhandled app-tool
+    // requests waiting for pick_up: keep working active continuously with zero
+    // mid-turn flash to Idle.
     let tool_running = track.log.iter().any(|a| &a.session == session && tool_live(track, a));
-    drafting || awaiting || busy || tool_running || acting || (recent(replied, SETTLE) && !said_idle)
+    let mark = track.memory.marks.get(&key).copied();
+    let pending_tools = !apptools::due(mark, messages, newest, now_ms).0.is_empty();
+    drafting || awaiting || busy || tool_running || acting || pending_tools || (recent(replied, SETTLE) && !said_idle)
 }
 
 /// The messages in a history read that are news.
@@ -976,7 +1043,9 @@ fn clear_responding_if_replied(track: &mut Track, session: &Option<String>, fres
 fn absorb(track: &mut Track, messages: Vec<Message>, newest: i64, now: Instant) -> Vec<Message> {
     let fresh = fresh_messages(&track.view.messages, track.primed, track.newest, &messages);
     if let Some(baseline) = track.baseline {
-        if track.replied.is_none() && messages.iter().any(|m| chat::has_reply(m, baseline)) {
+        if track.replied.is_none()
+            && messages.iter().any(|m| chat::has_reply(m, baseline) && m.requests.is_empty())
+        {
             track.replied = Some(now);
         }
     }
@@ -993,7 +1062,9 @@ fn absorb(track: &mut Track, messages: Vec<Message>, newest: i64, now: Instant) 
 fn absorb_state(state: &mut ChatState, messages: Vec<Message>, newest: i64, now: Instant) -> Vec<Message> {
     let fresh = fresh_messages(&state.messages, state.primed, state.newest, &messages);
     if let Some(baseline) = state.baseline {
-        if state.replied.is_none() && messages.iter().any(|m| chat::has_reply(m, baseline)) {
+        if state.replied.is_none()
+            && messages.iter().any(|m| chat::has_reply(m, baseline) && m.requests.is_empty())
+        {
             state.replied = Some(now);
         }
     }
@@ -1906,9 +1977,22 @@ async fn send_with_opts(
         } else {
             t.voice_turns.remove(&session);
         }
-        if t.statuses.get(&key).is_some_and(|s| !s.busy) {
-            t.statuses.remove(&key);
+        if t.statuses.get(&key).is_some_and(|s| !s.busy) || !t.statuses.contains_key(&key) {
+            t.statuses.insert(
+                key.clone(),
+                progress::Status {
+                    busy: true,
+                    text: "Thinking…".into(),
+                    emoji: None,
+                    at_ms: started_ms,
+                    code: "working".into(),
+                    session: session.clone(),
+                },
+            );
         }
+        t.working_since.entry(key).or_insert(started_ms);
+        t.view.connection = "online";
+        t.view.error = None;
         t.view.working = true;
     });
     account.persist();
@@ -2664,6 +2748,7 @@ pub(crate) async fn chat_delete(app: AppHandle, webview: tauri::Webview, session
         .unwrap_or((false, Vec::new()));
     keep(&account.id, "temp.json", &temp_list);
     crate::widgets::forget_chat(&account.id, &session);
+    crate::pill::on_session_deleted(&app, &account.id, &session);
     account.persist();
     account.publish(&app);
     if switched {
@@ -3626,11 +3711,26 @@ pub(crate) async fn pill_send(
         let key = apptools::key(Some(&session_id));
         t.memory_dirty = false;
         t.stopped.remove(&key);
+        // ops::send succeeded on the live gateway, so the account is online
+        // (avoids Phase::Reconnecting masking working=true on cold pill launch).
+        t.view.connection = "online";
+        t.view.error = None;
         // Pill turns always apply destructive-only protection under Approve all.
         t.voice_turns.insert(sess.clone());
-        if t.statuses.get(&key).is_some_and(|s| !s.busy) {
-            t.statuses.remove(&key);
+        if t.statuses.get(&key).is_some_and(|s| !s.busy) || !t.statuses.contains_key(&key) {
+            t.statuses.insert(
+                key.clone(),
+                progress::Status {
+                    busy: true,
+                    text: "Thinking…".into(),
+                    emoji: None,
+                    at_ms: started_ms,
+                    code: "working".into(),
+                    session: sess.clone(),
+                },
+            );
         }
+        t.working_since.entry(key).or_insert(started_ms);
         if t.view.session == sess {
             t.rounds = 0;
             t.baseline = Some(baseline);
@@ -4027,6 +4127,81 @@ mod tests {
         assert!(!track.open.contains(&Some("active-chat".into())));
         assert!(!track.chats.contains_key(&Some("active-chat".into())));
         assert!(track.open.contains(&None));
+    }
+
+    #[test]
+    fn switching_into_working_background_pill_chat_preserves_working_status_and_tools() {
+        let mut track = Track { limit: PAGE_SIZE, ..Track::default() };
+        track.open = vec![None];
+        track.view.session = None;
+        track.view.connection = "online";
+
+        // Start a background pill session while main is on screen.
+        register_pill_session(&mut track, "pill-live-1".into(), "Pill · run tests".into());
+        let sess = Some("pill-live-1".to_string());
+        let key = apptools::key(sess.as_deref());
+        let now_ms = ops::now_ms();
+        track.statuses.insert(
+            key.clone(),
+            progress::Status {
+                busy: true,
+                text: "Thinking…".into(),
+                emoji: None,
+                at_ms: now_ms,
+                code: "working".into(),
+                session: sess.clone(),
+            },
+        );
+        track.working_since.insert(key.clone(), now_ms);
+        {
+            let st = track.chats.get_mut(&sess).unwrap();
+            st.baseline = Some(0);
+            st.sent = Some(Instant::now());
+            st.replied = None;
+        }
+
+        // Background pill chat reports working at account level and in tab strip.
+        let now = Instant::now();
+        assert!(chat_working(&track, &sess, now));
+        let (acct_phase, acct_since, acct_activity, _) = account_status(&mut track, now);
+        assert_eq!(acct_phase, progress::Phase::Working);
+        assert!(acct_since.is_some());
+        assert_eq!(acct_activity.as_deref(), Some("Thinking…"));
+
+        // Intermediate assistant reply carrying a ```muse-app request must NOT mark replied.
+        let mut tool_msg = message(1, "assistant", true);
+        tool_msg.text = "Running tests now.".into();
+        tool_msg.requests = vec![json!({"tool": "run_command", "command": "cargo test --lib"})];
+        {
+            let st = track.chats.get_mut(&sess).unwrap();
+            absorb_state(st, vec![tool_msg], 1, now);
+            assert!(st.replied.is_none(), "intermediate tool request must not mark replied");
+        }
+        assert!(chat_working(&track, &sess, now));
+
+        // Running local app tool keeps tool_live true and updates exact activity.
+        track.log.push(Activity {
+            id: "app-1".into(),
+            session: sess.clone(),
+            at_ms: now_ms,
+            source: "app".into(),
+            name: "run_command".into(),
+            title: "Run command".into(),
+            detail: "cargo test --lib".into(),
+            state: "running".into(),
+            ..Activity::default()
+        });
+        assert!(tool_live(&track, track.log.last().unwrap()));
+        let (_, _, acct_activity_tool, _) = account_status(&mut track, now);
+        assert_eq!(acct_activity_tool.as_deref(), Some("Running: cargo test --lib"));
+
+        // Switching into the background pill chat mid-turn preserves working phase & since.
+        switch(&mut track, sess.clone());
+        assert_eq!(track.view.session, sess);
+        assert!(is_working(&track, now));
+        let (phase, since) = phase_of(&mut track, &sess, now);
+        assert_eq!(phase, progress::Phase::Working);
+        assert!(since.is_some());
     }
 
     #[test]

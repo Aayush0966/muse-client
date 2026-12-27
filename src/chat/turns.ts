@@ -104,6 +104,9 @@ export function plan<M extends Said>(messages: M[], steps: Step[], busy: boolean
       }
     });
     flush(working);
+    if (working && items[items.length - 1]?.kind !== "trail") {
+      items.push({ kind: "trail", id: "now", parts: [], running: true });
+    }
     turn = [];
   };
   let today = "";
@@ -120,8 +123,8 @@ export function plan<M extends Said>(messages: M[], steps: Step[], busy: boolean
     else turn.push(event);
     end = Math.max(end, event.end || at);
   }
-  // Nothing from Muse yet: say that it is on it.
-  if (busy && !turn.length && items.length) items.push({ kind: "head", id: "now" }, { kind: "trail", id: "now", parts: [], running: true });
+  // Nothing from Muse yet on this turn: always show that it is working.
+  if (busy && !turn.length) items.push({ kind: "head", id: "now" }, { kind: "trail", id: "now", parts: [], running: true });
   close(true);
   return items;
 }

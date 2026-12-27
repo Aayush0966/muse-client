@@ -16,8 +16,8 @@ header {
 }
 header .mark { --size: 56px; filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.4)); }
 header .thread { position: absolute; inset: 0 0 auto; }
-/* Only the sweep: the status beside it says the rest. */
-header .thread.busy { background: none; }
+/* Stays visibly lit in the theme's blend while Muse is working. */
+header .thread.busy { background: var(--blend); }
 .tools { display: flex; align-items: center; gap: 2px; min-width: 0; max-width: 66%; padding: 4px; border-radius: calc(var(--r) + 5px); background: var(--glass); box-shadow: var(--glass-edge); }
 #chat-picker { margin-right: 4px; }
 .icon { flex: none; display: grid; place-items: center; width: 38px; height: 38px; border-radius: var(--r); color: var(--text); transition: background var(--move), color var(--move); }
@@ -28,9 +28,9 @@ header .thread.busy { background: none; }
 .who span { display: block; color: var(--soft); font-size: 13.5px; line-height: 1.3; white-space: nowrap; }
 /* The one status line: what Muse is doing, in the header, nothing when ready. */
 #state { display: flex; align-items: center; gap: 7px; flex: 0 1 auto; min-width: 0; max-width: 34%; height: 38px; padding: 0 15px; border-radius: var(--r); background: var(--glass); box-shadow: var(--glass-edge); color: var(--soft); font-size: 14px; font-weight: 500; }
-/* While Muse works, its turn in the chat says so (trail.ts); here only what
-   the turn cannot say: it waits for you, or the connection is gone. */
-#state.work { display: none; }
+/* Always visible while Muse works, waits, or reconnects. */
+#state.work { color: var(--text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 48%, transparent); }
+#state.work .state-dot { background: var(--hue); box-shadow: 0 0 0 3px color-mix(in srgb, var(--hue) 24%, transparent); animation: pulse 1.2s ease-in-out infinite; }
 #state-text { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .state-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
 #state.wait { color: var(--wait); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--wait) 40%, transparent); }
@@ -1187,6 +1187,7 @@ body.viewer-full #viewer { width: 100vw !important; }
   .who { min-width: 44px; }
   .who h1, [data-density="compact"] .who h1 { font-size: 19px; }
   header .icon { width: 30px; height: 30px; }
+  #state { max-width: 100%; height: 28px; padding: 0 9px; font-size: 12px; }
   #chats-button { max-width: 96px; height: 30px; padding: 0 8px; font-size: 12.5px; }
   #artifacts-button { height: 30px; padding: 0 8px; }
   article.user > .body { max-width: 92%; padding: 10px 14px; }

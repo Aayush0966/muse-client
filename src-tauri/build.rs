@@ -118,6 +118,7 @@ const COMMANDS: &[&str] = &[
     "pill_toggle",
     "pill_restart",
     "pill_download_kws",
+    "pill_set_mute",
     "workflow_list",
     "workflow_save",
     "workflow_delete",

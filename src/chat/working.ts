@@ -76,8 +76,9 @@ export function statusLine(input: {
   if (asking) return { tone: "wait", text: "Needs your OK" };
   if (!busy) return null;
   if (reconnecting) return { tone: "work", text: "Catching up…", detail: "No news from Muse for a while; checking in" };
+  if (tool) return { tone: "work", text: tool, detail: `Using ${tool}` };
   const said = status?.trim().replace(/[.…]+$/, "") ?? "";
   if (said && !EMPTY.test(said)) return { tone: "work", text: said, detail: said };
-  if (tool) return { tone: "work", text: tool, detail: `Using ${tool}` };
-  return { tone: "work", text: "Working" };
+  if (/^thinking$/i.test(said)) return { tone: "work", text: "Thinking…" };
+  return { tone: "work", text: "Working…" };
 }

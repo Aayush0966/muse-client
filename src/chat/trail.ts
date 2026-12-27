@@ -10,11 +10,19 @@ const LIVE_LINES = 3;
 const time = (p: Part) => ("note" in p ? p.note.at_ms : p.step.at_ms);
 const note = (text: string) => el("p", "trail-note", text);
 
-export function trailView(id: string, parts: Part[], running: boolean, doing: string, open: Set<string>, stepsOpen: Set<string>): HTMLElement {
+export function trailView(
+  id: string,
+  parts: Part[],
+  running: boolean,
+  doing: string,
+  open: Set<string>,
+  stepsOpen: Set<string>,
+  sinceMs?: number | null,
+): HTMLElement {
   const wrap = el("details", `trail${running ? " running" : ""}`);
   const steps = parts.flatMap((p) => ("step" in p && p.step.source !== "think" ? [p.step] : []));
   const failed = steps.filter((s) => s.state === "failed").length;
-  const start = parts.length ? time(parts[0]) : Date.now();
+  const start = parts.length ? time(parts[0]) : (sinceMs ?? Date.now());
   const end = Math.max(start, ...parts.map((p) => ("note" in p ? p.note.at_ms : (p.step.done_ms ?? p.step.at_ms))));
   // Which messages are in here, for search.
   wrap.dataset.holds = parts.flatMap((p) => ("note" in p ? [p.note.id] : [])).join(" ");
@@ -26,9 +34,8 @@ export function trailView(id: string, parts: Part[], running: boolean, doing: st
   head.append(mark);
   if (running) {
     head.append(el("b", "", "Working"));
-    const clock = el("span", "trail-count", span(Date.now() - start));
-    if (parts.length) clock.dataset.clock = String(start);
-    else clock.textContent = "";
+    const clock = el("span", "trail-count", span(Math.max(0, Date.now() - start)));
+    clock.dataset.clock = String(start);
     head.append(clock);
   } else head.append(el("b", "", end - start >= 1000 ? `Worked for ${span(end - start)}` : "Worked"));
   const counts = [steps.length ? `${steps.length} step${steps.length === 1 ? "" : "s"}` : "", failed ? `${failed} failed` : ""].filter(Boolean).join(", ");
@@ -60,7 +67,7 @@ export function trailView(id: string, parts: Part[], running: boolean, doing: st
     return detail && detail.length < 90 && !detail.includes("\n") ? `${title}: ${detail}` : title;
   });
   const lines = said.filter((line, i) => line && line !== said[i - 1]).slice(-LIVE_LINES);
-  if (!lines.length && doing) lines.push(doing);
+  if (!lines.length && doing && !/^working[.…]*$/i.test(doing.trim())) lines.push(doing);
   const box = el("div", "trail-box");
   const live = el("div", "trail-live");
   live.append(...lines.map((line) => el("p", "", line)));

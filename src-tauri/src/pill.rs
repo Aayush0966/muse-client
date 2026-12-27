@@ -8,8 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-#[cfg(target_os = "linux")]
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -24,6 +23,13 @@ const CONFIG_FILE: &str = "pill.json";
 const BUNDLE_HASH_FILE: &str = ".bundle.sha256";
 const MAX_SPEAKABLE_CHARS: usize = 180;
 const MAX_PILL_DISPLAY_CHARS: usize = 180;
+/// Reuse the same dedicated pill chat across turns until idle for 20 minutes
+/// (or deleted / app restart / explicit reset) instead of creating a new chat
+/// on every utterance or brief auto-hide.
+const PILL_SESSION_IDLE_TTL: Duration = Duration::from_secs(20 * 60);
+/// Default timed mic snooze when toggling mic mute from tray (15 minutes).
+#[cfg(target_os = "linux")]
+const DEFAULT_SNOOZE_SECS: u64 = 15 * 60;
 pub(crate) const KWS_MODEL_NAME: &str = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01";
 #[cfg(target_os = "linux")]
 const KWS_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2";
@@ -146,6 +152,7 @@ pub(crate) struct PillStatus {
     pub(crate) running: bool,
     pub(crate) visible: bool,
     pub(crate) muted: bool,
+    pub(crate) snooze_until_ms: Option<u64>,
     pub(crate) last_error: Option<String>,
     pub(crate) config: PillConfig,
 }
@@ -632,6 +639,11 @@ pub(crate) enum PillCommand {
         panel: bool,
     },
     Hide,
+    Mute {
+        muted: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        snooze_secs: Option<u64>,
+    },
     Quit,
 }
 
@@ -698,6 +710,8 @@ pub(crate) enum PillEvent {
     },
     Mute {
         muted: bool,
+        #[serde(default)]
+        snooze_secs: Option<u64>,
     },
     Ping {
         #[serde(default)]
@@ -1397,9 +1411,12 @@ struct PillSessionState {
     /// Active dedicated pill chat session id for the current awake session
     /// (`None` until the first utterance after wake, cleared on `session_end`).
     active_session: Option<String>,
-    /// Most recent pill chat session id (kept after `session_end` so "Open in
-    /// Muse" still opens the pill chat right after a session sleeps).
+    /// Most recent pill chat session id (kept after reset so "Open in Muse"
+    /// still opens the pill chat right after a session ends).
     last_session: Option<String>,
+    /// Last time a turn ran or finished in `active_session`, for 20-minute
+    /// idle-session reuse across turns and brief auto-hides.
+    last_activity: Option<Instant>,
     tokens: SessionTokens,
     counted_seq: i64,
     counted_muse_tools: HashSet<String>,
@@ -1407,6 +1424,32 @@ struct PillSessionState {
 }
 
 impl PillSessionState {
+    fn reusable_session(&self, now: Instant) -> Option<String> {
+        let sid = self.active_session.as_ref()?;
+        let fresh = self
+            .last_activity
+            .is_none_or(|at| now.saturating_duration_since(at) < PILL_SESSION_IDLE_TTL);
+        fresh.then(|| sid.clone())
+    }
+
+    fn touch(&mut self, now: Instant) {
+        self.last_activity = Some(now);
+    }
+
+    fn clear_if_deleted(&mut self, deleted_session: &str) {
+        if self.active_session.as_deref() == Some(deleted_session) {
+            self.active_session = None;
+            self.last_activity = None;
+            self.tokens = SessionTokens::default();
+            self.counted_seq = 0;
+            self.counted_muse_tools.clear();
+            self.emitted_summary_tokens = 0;
+        }
+        if self.last_session.as_deref() == Some(deleted_session) {
+            self.last_session = None;
+        }
+    }
+
     fn reset_for_sleep(&mut self) -> Option<(Option<String>, TokenSummary)> {
         let ended_session = self.active_session.take();
         if let Some(sid) = &ended_session {
@@ -1419,12 +1462,29 @@ impl PillSessionState {
         } else {
             None
         };
+        self.last_activity = None;
         self.tokens = SessionTokens::default();
         self.counted_seq = 0;
         self.counted_muse_tools.clear();
         self.emitted_summary_tokens = 0;
         pending_summary
     }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn compute_snooze_until_ms(muted: bool, snooze_secs: Option<u64>, now_ms: u64) -> Option<u64> {
+    if !muted {
+        return None;
+    }
+    snooze_secs
+        .filter(|&s| s > 0)
+        .map(|s| now_ms.saturating_add(s.saturating_mul(1000)))
 }
 
 #[derive(Default)]
@@ -1439,6 +1499,9 @@ struct PillInner {
     running: bool,
     visible: bool,
     muted: bool,
+    snooze_until_ms: Option<u64>,
+    #[cfg(target_os = "linux")]
+    mute_seq: u64,
     selected_account: Option<String>,
     last_error: Option<String>,
     live_ears: Option<(bool, String, String)>,
@@ -1507,6 +1570,7 @@ fn build_status(app: &AppHandle) -> PillStatus {
             running: false,
             visible: false,
             muted: false,
+            snooze_until_ms: None,
             last_error: Some("pill state unavailable".into()),
             config,
         };
@@ -1561,6 +1625,7 @@ fn build_status(app: &AppHandle) -> PillStatus {
         running: inner.running,
         visible: inner.running && inner.visible,
         muted: inner.muted,
+        snooze_until_ms: inner.muted.then_some(inner.snooze_until_ms).flatten(),
         last_error: inner.last_error.clone(),
         config: inner.config.clone(),
     }
@@ -2223,15 +2288,78 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
             }
             sync_accounts(app);
         }
-        PillEvent::Mute { muted } => {
-            if let Ok(mut inner) = app.state::<Pill>().0.lock() {
-                if inner.generation == generation {
-                    inner.muted = muted;
-                }
-            }
-            emit_changed(app);
+        PillEvent::Mute { muted, snooze_secs } => {
+            apply_mute_state(app, Some(generation), muted, snooze_secs, false);
         }
         PillEvent::Ping { .. } => {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_mute_state(
+    app: &AppHandle,
+    expected_gen: Option<u64>,
+    muted: bool,
+    snooze_secs: Option<u64>,
+    notify_pill: bool,
+) {
+    let clean_snooze = if muted { snooze_secs.filter(|&s| s > 0) } else { None };
+    let snooze_until_ms = compute_snooze_until_ms(muted, clean_snooze, now_epoch_ms());
+    let timer_seq = {
+        let state = app.state::<Pill>();
+        let Ok(mut inner) = state.0.lock() else { return };
+        if let Some(gen_id) = expected_gen {
+            if inner.generation != gen_id {
+                return;
+            }
+        }
+        inner.muted = muted;
+        inner.snooze_until_ms = snooze_until_ms;
+        inner.mute_seq = inner.mute_seq.wrapping_add(1);
+        if notify_pill && inner.running {
+            send_command_locked(
+                &inner,
+                &PillCommand::Mute {
+                    muted,
+                    snooze_secs: clean_snooze,
+                },
+            );
+        }
+        clean_snooze.map(|secs| (inner.mute_seq, secs))
+    };
+    emit_changed(app);
+
+    if let Some((seq, secs)) = timer_seq {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            let should_unmute = {
+                let state = handle.state::<Pill>();
+                if let Ok(mut inner) = state.0.lock() {
+                    if inner.mute_seq == seq && inner.muted {
+                        inner.muted = false;
+                        inner.snooze_until_ms = None;
+                        if inner.running {
+                            send_command_locked(
+                                &inner,
+                                &PillCommand::Mute {
+                                    muted: false,
+                                    snooze_secs: None,
+                                },
+                            );
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if should_unmute {
+                emit_changed(&handle);
+            }
+        });
     }
 }
 
@@ -2260,7 +2388,16 @@ async fn run_pill_turn(
         .0
         .lock()
         .ok()
-        .and_then(|inner| inner.sessions.get(&account).and_then(|s| s.active_session.clone()));
+        .and_then(|mut inner| {
+            let s = inner.sessions.get_mut(&account)?;
+            if let Some(sid) = s.reusable_session(Instant::now()) {
+                Some(sid)
+            } else {
+                // Idle TTL elapsed: start a fresh pill chat cleanly.
+                let _ = s.reset_for_sleep();
+                None
+            }
+        });
 
     let sent = crate::gateway::service::pill_send(&app, &account, &text, existing_session.as_deref()).await;
     let (session_id, baseline, started_ms, full_sent) = match sent {
@@ -2306,12 +2443,13 @@ async fn run_pill_turn(
         } else if state.counted_seq < baseline {
             state.counted_seq = baseline;
         }
+        state.touch(Instant::now());
         state.tokens.record_user_prompt(&full_sent);
         send_command_locked(
             &inner,
             &PillCommand::Status {
                 state: "working".into(),
-                label: "Thinking...".into(),
+                label: "Thinking…".into(),
                 account: Some(account.clone()),
                 session: Some(session_id.clone()),
             },
@@ -2320,7 +2458,8 @@ async fn run_pill_turn(
 
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut quiet_since: Option<Instant> = None;
-    let mut last_label = String::new();
+    let mut last_label = "Thinking…".to_string();
+    let mut last_working_emit = Instant::now();
 
     while Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2405,20 +2544,23 @@ async fn run_pill_turn(
             );
             return;
         }
-        if poll.working {
-            if let Some(label) = poll.status_label.filter(|l| !l.trim().is_empty()) {
-                if label != last_label {
-                    last_label = label.clone();
-                    send_command(
-                        &app,
-                        &PillCommand::Status {
-                            state: "working".into(),
-                            label,
-                            account: Some(account.clone()),
-                            session: Some(session_id.clone()),
-                        },
-                    );
-                }
+        if poll.working || poll.acting || poll.has_pending_requests {
+            let label = poll
+                .status_label
+                .filter(|l| !l.trim().is_empty())
+                .unwrap_or_else(|| "Thinking…".to_string());
+            if label != last_label || last_working_emit.elapsed() >= Duration::from_secs(4) {
+                last_label = label.clone();
+                last_working_emit = Instant::now();
+                send_command(
+                    &app,
+                    &PillCommand::Status {
+                        state: "working".into(),
+                        label,
+                        account: Some(account.clone()),
+                        session: Some(session_id.clone()),
+                    },
+                );
             }
         }
         let has_final = !poll.final_replies.is_empty();
@@ -2437,6 +2579,7 @@ async fn run_pill_turn(
                         inner.answered = Some((account.clone(), Instant::now()));
                     }
                     let sess_state = inner.sessions.entry(account.clone()).or_default();
+                    sess_state.touch(Instant::now());
                     let sum = sess_state.tokens.summary();
                     sess_state.emitted_summary_tokens = sum.total_tokens;
                     sum
@@ -2492,6 +2635,16 @@ async fn run_pill_turn(
 }
 
 // ------------------------------------------------- Public Backend Hooks ----
+
+/// Clear active/last pill session tracking when the user deletes that chat
+/// from the chat list so the next pill turn starts a fresh conversation.
+pub(crate) fn on_session_deleted(app: &AppHandle, account: &str, session: &str) {
+    if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+        if let Some(state) = inner.sessions.get_mut(account) {
+            state.clear_if_deleted(session);
+        }
+    }
+}
 
 /// Start the pill on app launch if enabled in config and supported on this host.
 pub(crate) fn start(app: &AppHandle) {
@@ -2761,9 +2914,15 @@ pub(crate) fn toggle(app: &AppHandle) -> Result<PillStatus, String> {
                 inner.visible = false;
                 send_command_locked(&inner, &PillCommand::Hide);
             }
-        } else if let Ok(mut inner) = app.state::<Pill>().0.lock() {
-            inner.visible = true;
-            send_command_locked(&inner, &PillCommand::Show { panel: false });
+        } else {
+            let was_muted = app.state::<Pill>().0.lock().is_ok_and(|i| i.muted);
+            if was_muted {
+                apply_mute_state(app, None, false, None, true);
+            }
+            if let Ok(mut inner) = app.state::<Pill>().0.lock() {
+                inner.visible = true;
+                send_command_locked(&inner, &PillCommand::Show { panel: false });
+            }
         }
         emit_changed(app);
         // What it was asking goes elsewhere, or comes to it.
@@ -2773,6 +2932,42 @@ pub(crate) fn toggle(app: &AppHandle) -> Result<PillStatus, String> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = config;
+        Err("Top pill is only supported on Linux Wayland".into())
+    }
+}
+
+/// Toggle pill mic mute/snooze (used by the system tray menu).
+#[cfg(target_os = "linux")]
+pub(crate) fn toggle_mute(app: &AppHandle) -> Result<PillStatus, String> {
+    let muted_now = app.state::<Pill>().0.lock().is_ok_and(|i| i.muted);
+    if muted_now {
+        pill_set_mute(app.clone(), false, None)
+    } else {
+        pill_set_mute(app.clone(), true, Some(DEFAULT_SNOOZE_SECS))
+    }
+}
+
+#[tauri::command]
+pub(crate) fn pill_set_mute(
+    app: AppHandle,
+    muted: bool,
+    snooze_secs: Option<u64>,
+) -> Result<PillStatus, String> {
+    let (_, env) = ensure_config_loaded(&app);
+    if !env.supported() {
+        #[cfg(target_os = "linux")]
+        return Err(missing_support_reason(&env));
+        #[cfg(not(target_os = "linux"))]
+        return Err("Top pill is only supported on Linux Wayland".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        apply_mute_state(&app, None, muted, snooze_secs, true);
+        Ok(build_status(&app))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (muted, snooze_secs);
         Err("Top pill is only supported on Linux Wayland".into())
     }
 }
@@ -3393,8 +3588,16 @@ mod tests {
         let select: PillEvent = serde_json::from_str(r#"{"t":"select_account","account":"a2"}"#).unwrap();
         assert_eq!(select, PillEvent::SelectAccount { account: "a2".into() });
 
-        let mute: PillEvent = serde_json::from_str(r#"{"t":"mute","muted":true}"#).unwrap();
-        assert_eq!(mute, PillEvent::Mute { muted: true });
+        let mute: PillEvent = serde_json::from_str(r#"{"t":"mute","muted":true,"snooze_secs":900}"#).unwrap();
+        assert_eq!(mute, PillEvent::Mute { muted: true, snooze_secs: Some(900) });
+
+        let mute_legacy: PillEvent = serde_json::from_str(r#"{"t":"mute","muted":false}"#).unwrap();
+        assert_eq!(mute_legacy, PillEvent::Mute { muted: false, snooze_secs: None });
+
+        let mute_cmd = serde_json::to_value(&PillCommand::Mute { muted: true, snooze_secs: Some(900) }).unwrap();
+        assert_eq!(mute_cmd["t"], "mute");
+        assert_eq!(mute_cmd["muted"], true);
+        assert_eq!(mute_cmd["snooze_secs"], 900);
 
         let ping: PillEvent = serde_json::from_str(r#"{"t":"ping","ts":123456}"#).unwrap();
         assert_eq!(ping, PillEvent::Ping { ts: 123456 });
@@ -3534,13 +3737,47 @@ drwxr-xr-x user/user 0 2024-01-01 00:00 sherpa-onnx-kws-zipformer-gigaspeech-3.3
         let chat_json = std::fs::read_to_string(caps.join("light-chat.json")).unwrap();
         let quick_json = std::fs::read_to_string(caps.join("quick.json")).unwrap();
         assert!(default_json.contains("allow-pill-download-kws"));
+        assert!(default_json.contains("allow-pill-set-mute"));
         assert!(!chat_json.contains("allow-pill-download-kws"));
+        assert!(!chat_json.contains("allow-pill-set-mute"));
         assert!(!quick_json.contains("allow-pill-download-kws"));
+        assert!(!quick_json.contains("allow-pill-set-mute"));
         // Voice fix commands must be completely gone from every capability file.
         for text in [&default_json, &chat_json, &quick_json] {
             assert!(!text.contains("allow-voice-fix"));
             assert!(!text.contains("allow-fix-dictation"));
         }
+    }
+
+    #[test]
+    fn pill_session_reuses_within_idle_ttl_and_resets_after_expiry_or_delete() {
+        let mut st = PillSessionState::default();
+        let t0 = Instant::now();
+        st.active_session = Some("pill-chat-1".into());
+        st.last_session = Some("pill-chat-1".into());
+        st.touch(t0);
+
+        // Follow-up within 20 minutes reuses the exact same pill chat.
+        assert_eq!(st.reusable_session(t0 + Duration::from_secs(60)).as_deref(), Some("pill-chat-1"));
+        assert_eq!(
+            st.reusable_session(t0 + PILL_SESSION_IDLE_TTL - Duration::from_secs(1)).as_deref(),
+            Some("pill-chat-1")
+        );
+        // After 20 minutes idle, session expires so next turn starts fresh.
+        assert_eq!(st.reusable_session(t0 + PILL_SESSION_IDLE_TTL), None);
+
+        // Deleting the pill chat clears active & last session immediately.
+        st.clear_if_deleted("other-chat");
+        assert_eq!(st.active_session.as_deref(), Some("pill-chat-1"));
+        st.clear_if_deleted("pill-chat-1");
+        assert_eq!(st.active_session, None);
+        assert_eq!(st.last_session, None);
+
+        // Timed snooze deadline math.
+        assert_eq!(compute_snooze_until_ms(true, Some(900), 1_000_000), Some(1_900_000));
+        assert_eq!(compute_snooze_until_ms(true, Some(0), 1_000_000), None);
+        assert_eq!(compute_snooze_until_ms(true, None, 1_000_000), None);
+        assert_eq!(compute_snooze_until_ms(false, Some(900), 1_000_000), None);
     }
 
     #[test]

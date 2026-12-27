@@ -98,7 +98,9 @@ pub(crate) fn build(app: &tauri::App) -> Result<(), String> {
         .text("hide", "Hide");
     #[cfg(target_os = "linux")]
     {
-        menu_builder = menu_builder.text("pill", "Toggle Top Pill");
+        menu_builder = menu_builder
+            .text("pill", "Toggle Top Pill")
+            .text("pill_mute", "Mute / Unmute Pill Mic");
     }
     let menu = menu_builder
         .separator()
@@ -127,6 +129,14 @@ pub(crate) fn build(app: &tauri::App) -> Result<(), String> {
                 tauri::async_runtime::spawn(async move {
                     if let Err(e) = crate::pill::toggle(&handle) {
                         crate::debug::error(&format!("Muse pill toggle: {e}"));
+                    }
+                });
+            }
+            "pill_mute" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = crate::pill::toggle_mute(&handle) {
+                        crate::debug::error(&format!("Muse pill mute toggle: {e}"));
                     }
                 });
             }

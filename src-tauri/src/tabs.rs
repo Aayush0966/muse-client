@@ -328,6 +328,19 @@ fn set_web_status(
     }
 }
 
+/// Immediately push an account's updated status into the tab bar / Now screen
+/// without waiting for the background monitor interval.
+pub(crate) fn sync_account_status(
+    app: &AppHandle,
+    id: &str,
+    phase: crate::gateway::progress::Phase,
+    since: Option<i64>,
+    activity: Option<String>,
+    muse_name: Option<String>,
+) {
+    set_web_status(app, id, phase, since, activity, muse_name);
+}
+
 /// A "finished" notification is only worth it for work that took a while.
 const WORTH_REPORTING: Duration = Duration::from_secs(8);
 /// Idle samples in a row before the work counts as finished.

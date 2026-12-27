@@ -160,7 +160,7 @@ class DialogBase(unittest.TestCase):
     def setUp(self):
         self.t = 100.0
         self.io = Mock()
-        self.d = dialog.Dialog(self.io, clock=lambda: self.t, awake=30)
+        self.d = dialog.Dialog(self.io, clock=lambda: self.t, awake=30, commit_delay=0.0)
 
     def emitted(self):
         return [c.args[0] for c in self.io.emit.call_args_list]
@@ -202,12 +202,13 @@ class WakeWordAndBargeInTests(DialogBase):
         self.d.heard("open terminal")
         self.assertEqual(self.says(), [])
 
-    def test_go_to_sleep_stops_and_sleeps(self):
+    def test_go_to_sleep_stops_and_sleeps_without_resetting_session(self):
         self.d.heard("Hey Nova, check my calendar")
         self.assertTrue(self.d.busy)
         self.d.heard("go to sleep")
         self.assertFalse(self.d.attentive())
-        self.assertEqual([m["t"] for m in self.emitted()[-2:]], ["stop", "session_end"])
+        # Must emit stop, and MUST NOT emit session_end on short sleep (session reused across turns)
+        self.assertEqual([m["t"] for m in self.emitted()], ["say", "stop"])
 
     def test_typed_input_uses_text_via_and_selected_account(self):
         self.d.handle_backend({
@@ -636,6 +637,8 @@ class GracefulDegradationAndDiscoveryTests(unittest.TestCase):
 
                 # Wake word lazily spawns Kokoro with MUSE_PILL_SINK inherited & same process group!
                 rt._from_mic(rt.mic, ["final", "Hey Nova check status"])
+                now[0] += 0.5
+                rt.tick()
                 self.assertEqual(events, ["echo.start", "voice.spawn", "speech.spawn"])
                 self.assertEqual(seen_sink, ["muse_pill_voice"])
                 self.assertIsNotNone(rt.tts)
@@ -803,6 +806,8 @@ class AutoHideCompactAndTokensTests(unittest.TestCase):
         self.assertTrue(rt.visible)
 
         rt._from_mic(rt.mic, ["final", "Hey Nova check git status"])
+        self.t += 0.5
+        rt.tick()
         self.assertTrue(rt.dialog.busy)
 
         # Rust reports working status with exact command & dedicated pill session id
@@ -846,17 +851,17 @@ class AutoHideCompactAndTokensTests(unittest.TestCase):
         open_events = [e for e in self._events() if e["t"] == "open_app"]
         self.assertEqual(open_events[-1], {"t": "open_app", "account": "work@example.com", "session": "pill-42"})
 
-        # Advance past awake_secs quiet timeout -> emits session_end and auto-hides!
+        # Advance past awake_secs quiet timeout -> auto-hides WITHOUT emitting session_end (reuses session!)
         self.t += 35.0
         rt.tick()
         self.assertFalse(rt.visible)
         self.assertEqual(self.vis_log[-1], False)
         session_ends = [e for e in self._events() if e["t"] == "session_end"]
-        self.assertEqual(len(session_ends), 1)
-        self.assertEqual(session_ends[0]["session"], "pill-42")
+        self.assertEqual(session_ends, [])
+        self.assertEqual(rt.dialog.current_session, "pill-42")
         rt.close()
 
-    def test_dismiss_idle_hides_immediately_and_emits_session_end(self):
+    def test_dismiss_idle_hides_immediately_and_preserves_session(self):
         rt = self._make_runtime()
         rt.start(watch_stdin=False)
         self.assertFalse(rt.visible)
@@ -870,8 +875,8 @@ class AutoHideCompactAndTokensTests(unittest.TestCase):
         rt.dismiss_idle()
         self.assertFalse(rt.visible)
         session_ends = [e for e in self._events() if e["t"] == "session_end"]
-        self.assertEqual(len(session_ends), 1)
-        self.assertEqual(session_ends[0]["session"], "pill-7")
+        self.assertEqual(session_ends, [])
+        self.assertEqual(rt.dialog.current_session, "pill-7")
         rt.close()
 
     def test_auto_hide_false_stays_visible_when_idle(self):
@@ -1195,6 +1200,187 @@ class KwsTwoStageTests(unittest.TestCase):
             self.assertIsNone(rt.tts)
             self.assertTrue(tts_procs[0].terminated and tts_procs[0].waited)
             rt.close()
+
+
+class PillUxBugfixTests(unittest.TestCase):
+    def _make_runtime(self):
+        class MissingVoice:
+            @staticmethod
+            def status():
+                return "missing"
+
+            @staticmethod
+            def model_path():
+                return ""
+
+            @staticmethod
+            def kws_path():
+                return ""
+
+            @staticmethod
+            def command():
+                raise RuntimeError("missing")
+
+        class MissingSpeech:
+            @staticmethod
+            def status():
+                return "missing"
+
+            @staticmethod
+            def voice_path():
+                return ""
+
+            @staticmethod
+            def command():
+                raise RuntimeError("missing")
+
+        class NoEcho:
+            def start(self):
+                return False
+
+            def stop(self):
+                pass
+
+        self.t = 100.0
+        self.buf = io.StringIO()
+        self.loop = FakeLoop()
+        rt = pill.Runtime(
+            loop=self.loop,
+            writer=protocol.Writer(self.buf),
+            clock=lambda: self.t,
+            voice_backend=MissingVoice,
+            speech_backend=MissingSpeech,
+            echo_cls=NoEcho,
+        )
+        return rt
+
+    def _events(self):
+        return [json.loads(line) for line in self.buf.getvalue().splitlines()]
+
+    def test_voice_endpoint_defaults_to_1500ms_and_never_jumps_into_working_mid_sentence(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MUSE_PILL_ENDPOINT_MS", None)
+            os.environ.pop("NOVA_ENDPOINT_MS", None)
+            self.assertGreaterEqual(voice.endpoint(), 1.5)
+
+        t = [100.0]
+        io_mock = Mock()
+        d = dialog.Dialog(io_mock, clock=lambda: t[0], awake=30)
+
+        # Incomplete phrase ("and", "but", "so", "uh", "um", "to", "for", "that", "if", "with")
+        for word in ("and", "but", "so", "uh", "um", "to", "for", "that", "if", "with"):
+            self.assertGreater(dialog.unfinished(f"open the file {word}"), 0, word)
+
+        # User speaks with a mid-sentence pause -> MUST stay listening, NOT working!
+        d.heard("Hey Nova check the logs and")
+        self.assertFalse(d.busy)
+        self.assertEqual(d.mode(), "listening")
+        t[0] += 1.5
+        d.tick()
+        self.assertFalse(d.busy)  # Still waiting (~2.6s incomplete delay)
+        # User continues speaking with a partial -> resets timer, never jumps into working!
+        d.heard("show me errors", partial=True)
+        self.assertEqual(d.mode(), "listening")
+        d.heard("show me the last five errors")
+        # Even after final, brief 0.35s commit_delay holds in case user adds more
+        self.assertFalse(d.busy)
+        self.assertEqual(d.mode(), "listening")
+        # If another partial arrives during debounce window, commit is cancelled & merged
+        t[0] += 0.2
+        d.heard("from today", partial=True)
+        d.tick()
+        self.assertFalse(d.busy)
+        d.heard("from today")
+        # After quiet debounce passes, commits ONE combined turn
+        t[0] += 0.4
+        d.tick()
+        self.assertTrue(d.busy)
+        self.assertEqual(d.mode(), "working")
+        says = [c.args[0] for c in io_mock.emit.call_args_list if c.args[0]["t"] == "say"]
+        self.assertEqual(len(says), 1)
+        self.assertEqual(says[0]["text"], "check the logs and show me the last five errors from today")
+
+    def test_pill_never_disappears_while_working_speaking_approval_panel_or_typing(self):
+        rt = self._make_runtime()
+        rt.start(watch_stdin=False)
+        self.assertFalse(rt.visible)
+
+        # Working keeps pill visible indefinitely even past awake_secs
+        rt.handle_stdin({"t": "status", "state": "working", "label": "Running: cargo test", "session": "pill-1"})
+        self.assertTrue(rt.visible)
+        self.assertEqual(rt.dialog.mode(), "working")
+        self.t += 90.0
+        rt.tick()
+        self.assertTrue(rt.visible)
+        self.assertEqual(rt.dialog.mode(), "working")
+
+        # Ambient mic partial while working MUST NOT hide working mode
+        rt.dialog.partial = "hmm"
+        self.assertEqual(rt.dialog.mode(), "working")
+        rt.dialog.partial = ""
+
+        # While TTS is playing, pill stays visible and timer refreshes AFTER speech ends
+        rt.handle_stdin({"t": "reply", "text": "Tests passed.", "speak": "Tests passed.", "session": "pill-1"})
+        self.assertTrue(rt.visible)
+        self.t += 50.0
+        rt.tick()
+        self.assertTrue(rt.visible)
+        self.loop.run_timeouts()  # TTS finishes -> refreshes awake_secs AFTER speaking
+        self.assertTrue(rt.visible)
+
+        # User activity (click/keystroke) refreshes sleep timer
+        self.t += 20.0
+        rt.on_user_activity()
+        self.t += 20.0
+        rt.tick()
+        self.assertTrue(rt.visible)
+
+        # Open panel never auto-hides
+        rt.panel_open = True
+        self.t += 120.0
+        rt.tick()
+        self.assertTrue(rt.visible)
+
+        # Click outside collapses panel smoothly
+        rt.collapse_open_view()
+        self.assertFalse(rt.panel_open)
+        rt.close()
+
+    def test_mic_snooze_and_close_pill_icons_and_inbound_unmute(self):
+        rt = self._make_runtime()
+        rt.start(watch_stdin=False)
+
+        # Snooze mic for 15 min -> emits mute with snooze_secs=900 and hides pill
+        rt.handle_stdin({"t": "show", "panel": True})
+        self.assertTrue(rt.visible)
+        rt.snooze_mic(900)
+        self.assertTrue(rt.user_muted)
+        self.assertFalse(rt.visible)
+        mute_events = [e for e in self._events() if e["t"] == "mute"]
+        self.assertEqual(mute_events[-1], {"t": "mute", "muted": True, "snooze_secs": 900})
+
+        # Snooze auto-unmutes after 900s
+        self.t += 901.0
+        rt.tick()
+        self.assertFalse(rt.user_muted)
+        mute_events = [e for e in self._events() if e["t"] == "mute"]
+        self.assertEqual(mute_events[-1], {"t": "mute", "muted": False, "snooze_secs": None})
+
+        # Inbound mute/unmute from Rust Settings/Tray works symmetrically
+        rt.handle_stdin({"t": "mute", "muted": True, "snooze_secs": 600})
+        self.assertTrue(rt.user_muted)
+        self.assertFalse(rt.visible)
+        rt.handle_stdin({"t": "mute", "muted": False, "snooze_secs": None})
+        self.assertFalse(rt.user_muted)
+
+        # Close (`×`) icon hides pill cleanly without muting mic or emitting session_end
+        rt.handle_stdin({"t": "show", "panel": True})
+        self.assertTrue(rt.visible)
+        rt.close_pill()
+        self.assertFalse(rt.visible)
+        self.assertFalse(rt.user_muted)
+        self.assertEqual([e for e in self._events() if e["t"] == "session_end"], [])
+        rt.close()
 
 
 if __name__ == "__main__":

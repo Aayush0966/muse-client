@@ -53,8 +53,9 @@ function ReadinessRow({
 /** Settings for the top-of-screen Wayland pill and local voice loop (pill.rs). */
 export function PillSettings() {
   const [status, setStatus] = useState<PillStatus | null>(null);
-  const [busy, setBusy] = useState<"toggle" | "restart" | "refresh" | "kws" | null>(null);
+  const [busy, setBusy] = useState<"toggle" | "restart" | "refresh" | "kws" | "mute" | null>(null);
   const [error, setError] = useState("");
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const reqId = useRef(0);
 
   const refresh = useCallback(async () => {
@@ -75,6 +76,13 @@ export function PillSettings() {
   }, [refresh]);
 
   useTauriEvent("pill://changed", () => void refresh());
+
+  useEffect(() => {
+    if (!status?.snooze_until_ms) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(id);
+  }, [status?.snooze_until_ms]);
 
   const save = async (patch: Partial<PillConfig>) => {
     if (!status) return;
@@ -104,6 +112,27 @@ export function PillSettings() {
     try {
       const updated = await invoke<PillStatus>(command);
       if (seq === reqId.current) setStatus(updated);
+    } catch (e) {
+      if (seq === reqId.current) {
+        setError(String(e));
+        void refresh();
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const setMute = async (muted: boolean, snoozeSecs: number | null = null) => {
+    if (busy) return;
+    const seq = ++reqId.current;
+    setBusy("mute");
+    setError("");
+    try {
+      const updated = await invoke<PillStatus>("pill_set_mute", { muted, snoozeSecs });
+      if (seq === reqId.current) {
+        setStatus(updated);
+        setNowMs(Date.now());
+      }
     } catch (e) {
       if (seq === reqId.current) {
         setError(String(e));
@@ -175,37 +204,53 @@ export function PillSettings() {
     awakeOptions.push({ value: String(config.awake_secs), label: `${config.awake_secs}s` });
   }
 
+  const snoozeMins =
+    status.muted && status.snooze_until_ms && status.snooze_until_ms > nowMs
+      ? Math.max(1, Math.ceil((status.snooze_until_ms - nowMs) / 60_000))
+      : null;
+  const muteNote = status.muted
+    ? snoozeMins !== null
+      ? `Mic snoozed (${snoozeMins} min left).`
+      : "Microphone muted."
+    : "";
+
   // Readiness rows derived from live pill_status.
   const serviceTone: BadgeTone =
     status.last_error && !status.running
       ? "bad"
-      : status.running
-        ? "good"
-        : config.enabled
-          ? "wait"
-          : "off";
+      : status.running && status.muted
+        ? "wait"
+        : status.running
+          ? "good"
+          : config.enabled
+            ? "wait"
+            : "off";
   const serviceBadge =
     status.last_error && !status.running
       ? "Error"
-      : status.running && status.visible
-        ? "Running"
-        : status.running
-          ? "Hidden"
-          : config.enabled
-            ? "Stopped"
-            : "Off";
+      : status.running && status.muted
+        ? snoozeMins !== null
+          ? `Snoozed (${snoozeMins}m)`
+          : "Muted"
+        : status.running && status.visible
+          ? "Running"
+          : status.running
+            ? "Hidden"
+            : config.enabled
+              ? "Stopped"
+              : "Off";
   const serviceDetail =
     status.running && status.visible
       ? status.muted
-        ? "Visible at the top of your screen · Microphone muted."
+        ? `Visible at the top of your screen · ${muteNote}`
         : "Visible at the top of your screen."
       : status.running
         ? config.auto_hide && config.voice_enabled
           ? status.muted
-            ? "Hidden — waiting silently in the background · Microphone muted."
+            ? `Hidden in the background · ${muteNote}`
             : 'Hidden — listening silently in the background for "Hey Nova".'
           : status.muted
-            ? "Running in the background, currently hidden · Microphone muted."
+            ? `Running in the background, currently hidden · ${muteNote}`
             : "Running in the background, currently hidden."
         : !status.supported
           ? "Waiting for Wayland and GTK4 Layer Shell."
@@ -317,6 +362,28 @@ export function PillSettings() {
                   {status.last_error && <em className="error">{status.last_error}</em>}
                 </div>
                 <div className="pill-actions">
+                  {status.muted ? (
+                    <button
+                      type="button"
+                      className="button primary small"
+                      disabled={busy !== null}
+                      onClick={() => void setMute(false, null)}
+                    >
+                      {busy === "mute" ? "Unmuting…" : "Unmute mic"}
+                    </button>
+                  ) : (
+                    status.running &&
+                    config.voice_enabled && (
+                      <button
+                        type="button"
+                        className="button quiet small"
+                        disabled={busy !== null}
+                        onClick={() => void setMute(true, 900)}
+                      >
+                        {busy === "mute" ? "Snoozing…" : "Snooze 15m"}
+                      </button>
+                    )
+                  )}
                   <button
                     type="button"
                     className="button small"

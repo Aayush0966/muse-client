@@ -118,18 +118,26 @@ const STOP_HOLD_MS = 1500;
 const holding = () => Date.now() - stoppedAt < STOP_HOLD_MS;
 setInterval(() => {
   if (work.since === null) return;
+  const prevReconnecting = work.reconnecting;
   const tick = onTick(work, Date.now());
   work = tick.state;
+  if (work.reconnecting !== prevReconnecting) render();
   // Silent stream while working: resync on our own instead of hanging
   // until the user asks "done?". join() re-subscribes and re-reads state.
   if (tick.resync) void join().catch(() => {});
 }, 1000);
 
 /** Muse is running something the user can stop: from Rust's unified phase,
-    plus a message still on its way. Offline alone is not work. */
+    working flag, running steps, plus a message still on its way. */
 function busyNow(v: View): boolean {
   if (holding()) return false;
-  return v.phase === "working" || v.phase === "waiting" || pending.some((p) => !p.stopped);
+  return (
+    !!v.working ||
+    v.phase === "working" ||
+    v.phase === "waiting" ||
+    !!v.activity?.some((s) => s.state === "running") ||
+    pending.some((p) => !p.stopped)
+  );
 }
 /** The name the user gave this account. */
 let account = "";
@@ -970,7 +978,7 @@ function place(nodes: Node[]) {
   }
 }
 
-function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolean, doing: string) {
+function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolean, doing: string, sinceMs: number | null) {
   // A browser task is re-sent as it progresses; only the latest card stays.
   const latest = new Map<string, number>();
   for (const m of messages) if (m.card?.id) latest.set(m.card.id, m.seq);
@@ -1042,7 +1050,9 @@ function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolea
     else if (item.kind === "message") sayMessage(item.message, item.first);
     else {
       const says = item.running ? doing : "";
-      keep(`trail-${item.id}`, JSON.stringify([item, says]), () => trailView(item.id, item.parts, item.running, says, unfolded, unfolded));
+      keep(`trail-${item.id}`, JSON.stringify([item, says, item.running ? sinceMs : null]), () =>
+        trailView(item.id, item.parts, item.running, says, unfolded, unfolded, sinceMs),
+      );
     }
   }
   for (const entry of pending) {
@@ -1282,24 +1292,28 @@ function render(toEnd = false) {
   $("thread").classList.toggle("busy", busy);
   $("temp-banner").hidden = !view.temporary;
   document.body.classList.toggle("temporary", !!view.temporary);
-  const running = view.activity?.find((s) => s.state === "running");
+  const running = [...(view.activity ?? [])].reverse().find((s) => s.state === "running");
+  const toolLabel =
+    running?.detail && running.detail.length < 70 && !running.detail.includes("\n")
+      ? `${running.title}: ${running.detail}`
+      : (running?.title ?? null);
   const line = statusLine({
     connection: view.connection,
     busy,
     asking: !!view.local?.length || view.approvals.length > 0,
     status: view.status ? [view.status.emoji, view.status.text].filter(Boolean).join(" ") : null,
-    tool: running?.title ?? null,
+    tool: toolLabel,
     reconnecting: work.reconnecting,
   });
   paintState(line);
   paintComposer();
   const doing = line?.text ?? "";
-  drawLog(view.messages, view.activity ?? [], view.more, busy, doing);
+  drawLog(view.messages, view.activity ?? [], view.more, busy, doing, work.since);
   const asks = view.messages.filter((m) => m.role === "user" && m.tool_result === null && m.at_ms);
   drawActivity($("activity-list"), tasks(asks, view.activity ?? [], busy), doing);
   const out = view.connection === "signed_out" || view.connection === "expired";
   const empty = $("empty");
-  empty.hidden = out || view.messages.length > 0 || pending.length > 0;
+  empty.hidden = out || busy || view.messages.length > 0 || pending.length > 0;
   $("starters").hidden = view.connection !== "online";
   const [title, about] =
     view.connection === "online"
@@ -1434,10 +1448,17 @@ for (const option of modeMenu.querySelectorAll<HTMLButtonElement>("[data-mode]")
 }
 
 function show(next: View) {
-  work = onEvent(work, busyNow(next), Date.now());
-  if (next.working_since_ms && work.since !== null) work = { ...work, since: next.working_since_ms };
   const switched = view !== null && view.session !== next.session;
   const opened = view === null || switched;
+  const nextBusy = busyNow(next);
+  if (switched) {
+    work = nextBusy
+      ? { since: next.working_since_ms ?? Date.now(), lastEvent: Date.now(), lastResync: 0, reconnecting: false }
+      : idleWork(Date.now());
+  } else {
+    work = onEvent(work, nextBusy, Date.now());
+    if (next.working_since_ms && work.since !== null) work = { ...work, since: next.working_since_ms };
+  }
   if (switched) {
     if (dictating) stopDictation(true, false);
     pending = [];
