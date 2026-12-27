@@ -144,6 +144,7 @@ class Runtime:
 
         # Visibility state shared between Runtime (headless/testable) and GTK Surface.
         self.visible = None
+        self.last_activity = clock()
         self.manual_show = False
         self.manual_hide = False
         self.panel_open = False
@@ -181,8 +182,12 @@ class Runtime:
             self._send_mic_ctrl("S")
         self._stop_tts(sync=True)
 
+    def _touch_activity(self):
+        self.last_activity = self.clock()
+
     def on_user_activity(self):
-        """Refresh sleep timer on any click or keystroke so the pill never disappears mid-interaction."""
+        """Pill click/keystroke resets idle hide; main-chat typing never reaches here."""
+        self._touch_activity()
         if self.dialog.open or self.panel_open or self.dialog.card is not None:
             self.dialog.stay()
 
@@ -212,13 +217,29 @@ class Runtime:
         # Auto-unmute when a timed mic snooze expires.
         if self.user_muted and self.snooze_until and self.clock() >= self.snooze_until:
             self.set_mute(False, emit_event=True)
-        was_open = bool(self.dialog.open)
-        # Keep dialog awake while the user has the input panel open or TTS queue is still playing.
-        if (self.panel_open or self.playing or self.waiting) and self.dialog.open:
-            self.dialog.stay()
+        active = bool(
+            self.playing or self.waiting or self.dialog.busy or self.dialog.talking
+            or self.dialog.approvals or self.dialog.partial or self.dialog.held
+            or self.dialog.pending_text
+        )
+        if active:
+            self._touch_activity()
+            if self.dialog.open:
+                self.dialog.stay()
         self.dialog.tick()
-        if was_open and not self.dialog.open and not self.panel_open and self.cfg["auto_hide"]:
-            self.manual_show = False
+        # Idle auto-hide: panel/card/manual show do not keep it alive. Only
+        # pill interaction (or live work/speech above) resets the clock, so
+        # typing in the main chat lets it hide and unload voice models.
+        if self.cfg["auto_hide"] and not active:
+            idle_for = self.clock() - self.last_activity
+            if idle_for >= (self.cfg["awake_secs"] or 30):
+                self.panel_open = False
+                self.dialog.card = None
+                self.manual_show = False
+                if self.dialog.open:
+                    self.dialog.sleep()
+                else:
+                    self.on_sleep()
         self.sync_visibility()
 
     def on_click(self):
@@ -410,12 +431,13 @@ class Runtime:
                 self.close_pill()
         elif kind == "show":
             open_panel = bool(msg.get("panel", False))
+            self._touch_activity()
             self.manual_show = True
             self.manual_hide = False
             if open_panel:
                 self.dialog.card = None
                 self.panel_open = True
-                self.dialog.stay()
+            self.dialog.stay()
             self.on_show(open_panel)
             self.sync_visibility()
         elif kind == "hide":
@@ -429,6 +451,7 @@ class Runtime:
             self.on_hide()
             self.sync_visibility()
         else:
+            self._touch_activity()
             self.dialog.handle_backend(msg)
             if self.dialog.is_engaged():
                 self.manual_hide = False
@@ -619,10 +642,12 @@ class Runtime:
                 self._send_mic_ctrl("W")
             self.emit_ready()
         elif topic == "wake":
+            self._touch_activity()
             self.dialog.wake()
             self.manual_hide = False
             self.sync_visibility()
         elif topic in ("partial", "final"):
+            self._touch_activity()
             was_engaged = self.dialog.is_engaged()
             self.dialog.heard(str(value), partial=(topic == "partial"))
             if self.dialog.is_engaged():
@@ -647,6 +672,7 @@ class Runtime:
         except (RuntimeError, OSError) as error:
             self.voice_reason = str(error)
             self.tts = None
+            self.emit_ready()
             return False
         child = self.tts
 
@@ -665,11 +691,20 @@ class Runtime:
         threading.Thread(target=read, daemon=True).start()
         return True
 
+    def _voice_failed(self, reason):
+        reason = str(reason or "voice engine unavailable").strip()
+        self.voice_reason = reason
+        self.emit_ready()
+        self.dialog.voice_failed(f"Voice reply failed: {reason}")
+        self._touch_activity()
+        self.sync_visibility()
+
     def speak(self, text):
         self.turn += 1
         if not self.cfg["voice_enabled"] or self.speech_mod.status():
-            turn = self.turn
-            self.loop.timeout_add(250, lambda: self._finished(turn))
+            reason = "Voice disabled in settings" if not self.cfg["voice_enabled"] else self.speech_mod.status()
+            self._voice_failed(reason)
+            self._finished(self.turn)
             return
         if self.dialog.approvals and not self.dialog.clean_mic:
             self._set_auto_mute(True)
@@ -681,6 +716,7 @@ class Runtime:
             return
         if not self._start_tts():
             self.waiting.clear()
+            self._voice_failed(self.voice_reason or "voice engine could not start")
             self._finished(self.turn)
             return
         text = self.waiting.pop(0)
@@ -688,8 +724,10 @@ class Runtime:
             self.tts.stdin.write(json.dumps([text, self.cfg["voice"], self.cfg["pace"]], ensure_ascii=False) + "\n")
             self.tts.stdin.flush()
             self.playing = True
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
             self.playing = False
+            self.waiting.clear()
+            self._voice_failed(str(error) or "could not send text to the voice engine")
             self._finished(self.turn)
 
     def _from_tts(self, child, line):
@@ -698,7 +736,13 @@ class Runtime:
         self.playing = False
         if line is None:
             self.tts = None
+            was_talking = self.dialog.talking or bool(self.waiting)
             self.waiting.clear()
+            if was_talking:
+                self._voice_failed("voice engine stopped")
+        elif line == "failed":
+            self.waiting.clear()
+            self._voice_failed("speech synthesis or playback failed")
         if self.waiting:
             self._next_tts()
         elif self.dialog.talking:
@@ -707,6 +751,7 @@ class Runtime:
 
     def _finished(self, turn):
         if turn == self.turn and not self.closed:
+            self._touch_activity()
             self._set_auto_mute(False)
             self.dialog.said()
             self.sync_visibility()

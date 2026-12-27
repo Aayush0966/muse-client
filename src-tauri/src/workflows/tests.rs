@@ -23,6 +23,8 @@ struct Fake {
     did: Mutex<Vec<String>>,
     asked: Mutex<Vec<(String, String)>>,
     healed: Mutex<Vec<Target>>,
+    /// Every published run snapshot: (run status, last step title, last step note, last step status).
+    published: Mutex<Vec<(Status, String, String, Status)>>,
     /// What to answer when a run waits for a choice.
     choice: Mutex<VecDeque<&'static str>>,
     signed_in: Mutex<bool>,
@@ -46,6 +48,9 @@ struct Watched<'a>(&'a Fake, &'a Control);
 
 impl Host for Watched<'_> {
     fn publish(&self, run: &Run) {
+        if let Some(last) = run.trail.last() {
+            self.0.published.lock().unwrap().push((run.status, last.title.clone(), last.note.clone(), last.status));
+        }
         let choosing = run.waiting.as_ref().is_some_and(|w| w.approval.is_none() && !w.options.is_empty());
         if choosing {
             if let Some(pick) = self.0.choice.lock().unwrap().pop_front() {
@@ -361,4 +366,34 @@ fn plain_words_pick_a_workflow_without_muse() {
     assert_eq!((picked.id.as_str(), picked.inputs["repo"].as_str(), picked.inputs["pr"].as_str()), ("check-pr", "Aayu/Muse-Client", "14"));
     assert!(super::pick_plainly("check mst", &flows).is_some_and(|p| p.id == "mst-check"));
     assert!(super::pick_plainly("anything new from school?", &flows).is_none());
+}
+
+#[test]
+fn live_progress_is_published_step_by_step_without_secrets() {
+    // Discord-shaped: approve, search by typing, type a secret, finish.
+    let inputs = json!([
+        {"name": "friend", "label": "Friend", "kind": "text", "required": true},
+        {"name": "code", "label": "Code", "kind": "secret", "required": true}
+    ]);
+    let steps = json!([
+        {"id": "yes", "kind": "approve", "title": "Send this message to {{friend}}?", "message": "Send?"},
+        {"id": "search", "kind": "app_type", "app": "vesktop", "title": "Search for {{friend}}", "text": "{{friend}}"},
+        {"id": "secret", "kind": "app_type", "app": "vesktop", "title": "Type the code", "text": "{{code}}"},
+        {"id": "done", "kind": "finish", "message": "Sent"}
+    ]);
+    let fake = Fake::default();
+    let run = play(&fake, flow(steps, inputs), &[("friend", "El"), ("code", "hunter22")]);
+    // Desktop steps fail against the pretend computer (no desktop host), so
+    // the run stops at search — but every live snapshot before that counts.
+    let seen = fake.published.lock().unwrap().clone();
+    assert!(seen.iter().all(|(_, t, n, _)| !t.contains("{{") && !t.contains("hunter22") && !n.contains("hunter22")), "{seen:?}");
+    // Start: filled title + live doing label, before the step runs.
+    assert_eq!(seen[0], (Status::Running, "Send this message to El?".into(), "Waiting for your approval…".into(), Status::Running));
+    // Waiting for the user is published as its own live state.
+    assert!(seen.iter().any(|(s, _, n, v)| *s == Status::Waiting && n.starts_with("Waiting for you:") && *v == Status::Waiting), "{seen:?}");
+    // Next step starts with its concrete live label.
+    assert!(seen.iter().any(|(s, t, n, v)| *s == Status::Running && t == "Search for El" && n == "Search for El…" && *v == Status::Running), "{seen:?}");
+    // Final publish is over: no live/running state left behind.
+    let last = seen.last().unwrap();
+    assert!(matches!(last.0, Status::Failed | Status::Stopped) && run.waiting.is_none(), "{seen:?}");
 }

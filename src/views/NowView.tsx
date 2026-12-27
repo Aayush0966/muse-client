@@ -240,7 +240,7 @@ function RunCard({ run, onOpen }: { run: Run; onOpen: () => void }) {
   return (
     <article className="now-card">
       <p className="now-line run-line">{choosing ? `${run.name} needs you` : run.name}</p>
-      <h2>{run.waiting?.title ?? run.trail[run.trail.length - 1]?.title ?? "Starting"}</h2>
+      <h2>{run.waiting?.title ?? run.trail[run.trail.length - 1]?.note ?? run.trail[run.trail.length - 1]?.title ?? "Starting"}</h2>
       <div className={`thread${run.waiting ? "" : " busy"}`} />
       <p className="now-note">{`Step ${run.trail.length}, of ${steps} on the path`}</p>
       <button className={`button${choosing ? " primary" : ""}`} onClick={onOpen}>{choosing ? "Open to answer" : "Watch it run"}</button>

@@ -138,11 +138,13 @@ function RunPill({ run, hue, onOpen }: { run: Run; hue: string; onOpen: (run: Ru
   if (isOver(run.status)) return null;
   const w = run.waiting;
   const goOn = w?.kind === "handoff" ? w.options[0] : undefined;
+  const last = run.trail[run.trail.length - 1];
+  const doing = w?.title ?? last?.note ?? last?.title ?? run.name;
   return (
     <div className="pill run-pill" style={{ "--hue": hue } as CSSProperties}>
       <button className="run-pill-open" onClick={() => onOpen(run)} title={`${run.name}: back to the workflow`}>
         <span className={w ? "dot wait" : "live-dot"} aria-hidden="true" />
-        <span role="status">{w?.title ?? run.trail[run.trail.length - 1]?.title ?? run.name}</span>
+        <span role="status">{doing}{run.trail.length > 0 && <small>{` · step ${run.trail.length} of ${run.flow.steps.length}`}</small>}</span>
       </button>
       {goOn && <button className="button primary small" onClick={() => void invoke("workflow_answer", { run: run.id, answer: goOn }).catch(console.error)}>{goOn}</button>}
     </div>

@@ -391,6 +391,14 @@ function RunPanel({ run, picked, onPick, onPage, onUrl, onReplay, onDesk }: {
   const list = useRef<HTMLOListElement>(null);
   const top = useRef<HTMLDivElement>(null);
   const [problem, setProblem] = useState("");
+  // Elapsed clocks tick while the run goes; they stop with it.
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (over) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [over]);
+  const current = run.trail[run.trail.length - 1];
   // Keep the newest step in sight, unless another was picked.
   useEffect(() => {
     if (!picked && !over) list.current?.lastElementChild?.scrollIntoView({ block: "nearest" });
@@ -409,11 +417,12 @@ function RunPanel({ run, picked, onPick, onPage, onUrl, onReplay, onDesk }: {
         <PagePicture run={run} onPage={onPage} />
         <div className={`run-state ${run.status}`} role="status">
           <strong><i className={`run-dot ${run.status}`} />{RUN_WORDS[run.status]}</strong>
-          <span>{over ? took(run.started, run.ended) : `since ${when(run.started).replace("today ", "")}`}</span>
+          <span>{over ? took(run.started, run.ended) : `${took(run.started, now)} · step ${run.trail.length} of ${run.flow.steps.length}`}</span>
+          {!over && current && <p role="status">{run.waiting ? `Waiting for you: ${run.waiting.title}` : current.note || current.title}</p>}
           {over && run.message && <p>{linked(run.message, onUrl)}</p>}
         </div>
         <ol className="run-log" ref={list}>
-          {run.trail.map((v, i) => <LogLine key={i} visit={v} on={picked === v.step} onPick={() => onPick(picked === v.step ? null : v.step)} />)}
+          {run.trail.map((v, i) => <LogLine key={i} visit={v} now={now} on={picked === v.step} onPick={() => onPick(picked === v.step ? null : v.step)} />)}
         </ol>
         {problem && <p className="error" role="alert">{problem}</p>}
       </div>
@@ -441,13 +450,14 @@ function linked(text: string, open: (url: string) => void): ReactNode[] {
   );
 }
 
-function LogLine({ visit, on, onPick }: { visit: Visit; on: boolean; onPick: () => void }) {
+function LogLine({ visit, now, on, onPick }: { visit: Visit; now: number; on: boolean; onPick: () => void }) {
   const more = visit.output.trim();
+  const live = visit.status === "running" || visit.status === "waiting";
   return (
     <li className={`${visit.status}${on ? " on" : ""}`}>
       <button onClick={onPick} aria-expanded={on}>
         <strong>{visit.title}</strong>
-        <time>{visit.ended ? took(visit.started, visit.ended).replace("under a second", "") : ""}</time>
+        <time>{visit.ended ? took(visit.started, visit.ended).replace("under a second", "") : live ? took(visit.started, now) : ""}</time>
         {visit.note && <span>{visit.note}</span>}
       </button>
       {on && more && <pre>{more.length > 6000 ? `${more.slice(0, 6000)}\n…` : more}</pre>}

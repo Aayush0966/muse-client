@@ -825,6 +825,7 @@ class AutoHideCompactAndTokensTests(unittest.TestCase):
         rt.handle_stdin({
             "t": "reply",
             "text": "Clean working tree on fix/pill-ux.",
+            "speak": "",
             "account": "work@example.com",
             "session": "pill-42",
             "tokens": {
@@ -877,6 +878,60 @@ class AutoHideCompactAndTokensTests(unittest.TestCase):
         session_ends = [e for e in self._events() if e["t"] == "session_end"]
         self.assertEqual(session_ends, [])
         self.assertEqual(rt.dialog.current_session, "pill-7")
+        rt.close()
+
+    def test_idle_hides_panel_card_and_manual_show_and_unloads(self):
+        rt = self._make_runtime()
+        rt.start(watch_stdin=False)
+        slept = []
+        rt.on_sleep = lambda: slept.append(True)
+        # Shown with panel, then no pill interaction at all
+        rt.handle_stdin({"t": "show", "panel": True})
+        self.assertTrue(rt.visible)
+        self.assertTrue(rt.panel_open)
+        self.t += 31.0
+        rt.tick()
+        self.assertFalse(rt.visible)
+        self.assertFalse(rt.panel_open)
+        self.assertFalse(rt.manual_show)
+        self.assertTrue(slept)  # voice models unload on sleep
+        # Reopening works and resets the idle clock
+        rt.handle_stdin({"t": "show", "panel": False})
+        self.assertTrue(rt.visible)
+        self.t += 20.0
+        rt.tick()
+        self.assertTrue(rt.visible)
+        self.t += 20.0
+        rt.tick()
+        self.assertFalse(rt.visible)
+        self.assertFalse(rt.manual_show)
+        # Reply card alone also idle-hides
+        rt.handle_stdin({"t": "show", "panel": False})
+        rt.dialog.card = ("Done.", False)
+        rt.dialog.stay()
+        rt.on_user_activity()
+        self.t += 31.0
+        rt.tick()
+        self.assertFalse(rt.visible)
+        self.assertIsNone(rt.dialog.card)
+        rt.close()
+
+    def test_typed_reply_never_speaks_and_voice_failure_is_visible(self):
+        rt = self._make_runtime()
+        rt.start(watch_stdin=False)
+        rt.handle_stdin({"t": "show", "panel": True})
+        # Typed turn: Rust sends speak="" -> no TTS attempt, no error card
+        rt.handle_stdin({"t": "reply", "text": "Typed answer.", "speak": "", "session": "pill-9"})
+        self.assertFalse(rt.dialog.talking)
+        self.assertIsNone(rt.dialog.card)
+        self.assertEqual(rt.dialog.last_reply, ("Typed answer.", False))
+        # Voice turn: speak text -> TTS attempted; missing engine shows error
+        rt.handle_stdin({"t": "reply", "text": "Spoken answer.", "speak": "Spoken answer.", "session": "pill-9"})
+        self.assertFalse(rt.dialog.talking)
+        self.assertIn("Voice reply failed", rt.dialog.card[0])
+        ready = [e for e in self._events() if e["t"] == "ready"]
+        self.assertFalse(ready[-1]["voice"])
+        self.assertIn("missing", ready[-1]["voice_reason"])
         rt.close()
 
     def test_auto_hide_false_stays_visible_when_idle(self):
@@ -1319,30 +1374,41 @@ class PillUxBugfixTests(unittest.TestCase):
         self.assertEqual(rt.dialog.mode(), "working")
         rt.dialog.partial = ""
 
-        # While TTS is playing, pill stays visible and timer refreshes AFTER speech ends
+        # Voice reply with missing TTS fails visibly, never silently
         rt.handle_stdin({"t": "reply", "text": "Tests passed.", "speak": "Tests passed.", "session": "pill-1"})
         self.assertTrue(rt.visible)
+        self.assertFalse(rt.dialog.talking)
+        self.assertIn("Voice reply failed", rt.dialog.card[0])
+        self.assertTrue(rt.dialog.card[1])
+
+        # While TTS is actually playing, pill stays visible past awake_secs
+        rt.dialog.card = None
+        rt.dialog.talking = True
+        rt.playing = True
         self.t += 50.0
         rt.tick()
         self.assertTrue(rt.visible)
-        self.loop.run_timeouts()  # TTS finishes -> refreshes awake_secs AFTER speaking
+        rt.playing = False
+        rt._finished(rt.turn)  # speech ends -> idle clock restarts here
         self.assertTrue(rt.visible)
 
-        # User activity (click/keystroke) refreshes sleep timer
+        # Pill activity (click/keystroke) refreshes the idle timer
         self.t += 20.0
         rt.on_user_activity()
         self.t += 20.0
         rt.tick()
         self.assertTrue(rt.visible)
 
-        # Open panel never auto-hides
+        # Open panel with no pill interaction idle-hides (main-chat typing
+        # sends no pill activity, so it cannot keep the pill alive)
         rt.panel_open = True
-        self.t += 120.0
+        rt.on_user_activity()
+        self.t += 20.0
         rt.tick()
         self.assertTrue(rt.visible)
-
-        # Click outside collapses panel smoothly
-        rt.collapse_open_view()
+        self.t += 20.0
+        rt.tick()
+        self.assertFalse(rt.visible)
         self.assertFalse(rt.panel_open)
         rt.close()
 
