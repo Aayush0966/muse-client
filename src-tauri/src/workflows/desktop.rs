@@ -140,21 +140,91 @@ print(json.dumps(out))
     Ok(parsed.as_array().into_iter().flatten().filter_map(|l| Some((l["text"].as_str()?.to_string(), l["y"].as_f64().unwrap_or(0.0)))).collect())
 }
 
-/// How alike two short names are, 0..1 (OCR reads qwerty as querty).
-fn alike(a: &str, b: &str) -> f64 {
-    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
+/// A quick-switcher row's identity: "@ Bona Rider qwerty_4019" is display
+/// name "Bona Rider" plus username "qwerty_4019" (the last token). A
+/// single-token row is both. Group rows ("Name, Name, …") and channel rows
+/// ("# general …") have no single identity and are never picked.
+fn row_identity(line: &str) -> Option<(String, String)> {
+    let line = line.trim();
+    if line.contains(',') || line.starts_with('#') {
+        return None;
     }
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for i in 1..=a.len() {
-        let mut cur = vec![i];
-        for j in 1..=b.len() {
-            cur.push((prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + usize::from(a[i - 1] != b[j - 1])));
+    let mut tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.first() == Some(&"@") {
+        tokens.remove(0);
+    }
+    let first = tokens.first_mut()?;
+    *first = first.strip_prefix('@').unwrap_or(first);
+    if tokens.iter().any(|t| norm(t).is_empty()) {
+        return None;
+    }
+    match tokens.len() {
+        0 => None,
+        1 => Some((tokens[0].to_string(), tokens[0].to_string())),
+        _ => Some((tokens[..tokens.len() - 1].join(" "), tokens[tokens.len() - 1].to_string())),
+    }
+}
+
+/// Exact recipient match only: the requested name must equal the row's whole
+/// display name or whole username (case- and punctuation-insensitive, an
+/// optional leading "@" aside). Never substring, prefix or fuzzy: "L" and
+/// "El" must not match Lohkey, and a similar name means stop and ask.
+fn row_matches(line: &str, text: &str) -> bool {
+    let want = norm(text.trim().strip_prefix('@').unwrap_or(text.trim()));
+    if want.is_empty() {
+        return false;
+    }
+    match row_identity(line) {
+        Some((display, username)) => norm(&display) == want || norm(&username) == want,
+        None => false,
+    }
+}
+
+/// Indices of rows exactly matching `text`, identical OCR duplicate rows
+/// counted once. More than one distinct exact row is ambiguous: the caller
+/// stops and asks instead of guessing.
+fn exact_rows(lines: &[String], text: &str) -> Vec<usize> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if row_matches(line, text) && !seen.contains(&norm(line)) {
+            seen.push(norm(line));
+            out.push(i);
         }
-        prev = cur;
     }
-    1.0 - prev[b.len()] as f64 / a.len().max(b.len()) as f64
+    out
+}
+
+/// The opened DM's identity (window title after "@") must exactly equal the
+/// picked row's display name or username before anything is typed.
+fn dm_matches_picked(dm: &str, picked_line: &str) -> bool {
+    match row_identity(picked_line) {
+        Some((display, username)) => {
+            let dm = norm(dm.trim().strip_prefix('@').unwrap_or(dm.trim()));
+            !dm.is_empty() && (dm == norm(&display) || dm == norm(&username))
+        }
+        None => false,
+    }
+}
+
+/// Only a "Search <identity>" field whose whole remainder exactly equals the
+/// requested name proves that DM is already open.
+fn search_line_matches(line: &str, text: &str) -> bool {
+    let want = norm(text.trim().strip_prefix('@').unwrap_or(text.trim()));
+    if want.is_empty() {
+        return false;
+    }
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    tokens.iter().position(|t| t.eq_ignore_ascii_case("search")).is_some_and(|i| {
+        i + 1 < tokens.len() && norm(&tokens[i + 1..].join(" ")) == want
+    })
+}
+
+fn ask_error(app: &str, text: &str, reason: &str, shown: &[String]) -> String {
+    format!(
+        "{reason} “{text}” in {app}; nothing sent. Shown instead (ask the user which one, do not guess):\n{}",
+        shown.iter().take(6).map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n")
+    )
 }
 
 fn check(app: &str, text: &str, mode: &str) -> Result<(String, String), String> {
@@ -168,15 +238,7 @@ fn check(app: &str, text: &str, mode: &str) -> Result<(String, String), String> 
         "search" => {
             // Only the "Search <username>" field proves whose DM is open;
             // the name mentioned in chat history must not count.
-            ocr_lines(&win, false)?.iter().any(|(line, _)| {
-                line.split_whitespace().collect::<Vec<_>>().windows(2).any(|w| {
-                    if !w[0].eq_ignore_ascii_case("search") {
-                        return false;
-                    }
-                    let (want, got) = (norm(text), norm(w[1]));
-                    got.starts_with(&want) || alike(&want, &got.chars().take(want.len()).collect::<String>()) > 0.7
-                })
-            })
+            ocr_lines(&win, false)?.iter().any(|(line, _)| search_line_matches(line, text))
         }
         _ => {
             let all = ocr_lines(&win, false)?.into_iter().map(|(l, _)| l).collect::<Vec<_>>().join(" ");
@@ -200,18 +262,13 @@ fn pick(app: &str, text: &str) -> Result<(String, String), String> {
             .map(|(line, _)| line)
             .collect();
         shown = lines.clone();
-        let at = lines.iter().position(|line| {
-            if !norm(line).contains(&want) {
-                return false;
-            }
-            if line.contains(',') && !text.contains(',') {
-                // A group row is "Name, Name, …". Allow an OCR junk comma
-                // when a username-like word contains the name (roshan__7).
-                return line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|t| norm(t).starts_with(&want) && norm(t) != want);
-            }
-            true
-        });
-        if let Some(index) = at {
+        let exact = exact_rows(&lines, text);
+        if exact.len() > 1 {
+            let _ = run("xdotool", &["key", "Escape"]);
+            let candidates: Vec<String> = exact.iter().map(|&i| lines[i].clone()).collect();
+            return Err(ask_error(app, text, "more than one exact match for", &candidates));
+        }
+        if let Some(&index) = exact.first() {
             for _ in 0..index {
                 run("xdotool", &["key", "Down"])?;
                 pause(250);
@@ -223,7 +280,7 @@ fn pick(app: &str, text: &str) -> Result<(String, String), String> {
             if dm.contains(',') {
                 return Err(format!("that opened a group, not “{text}”; nothing sent"));
             }
-            if norm(&lines[index]).contains(&norm(dm)) || norm(dm).contains(&want) {
+            if dm_matches_picked(dm, &lines[index]) {
                 return Ok((format!("Picked “{}” in {app}", super::short(&lines[index], 60)), lines[index].clone()));
             }
             return Err(format!("opened “{dm}”, which does not match “{text}”; nothing sent"));
@@ -231,10 +288,7 @@ fn pick(app: &str, text: &str) -> Result<(String, String), String> {
         pause(800);
     }
     let _ = run("xdotool", &["key", "Escape"]);
-    Err(format!(
-        "did not find “{text}” in {app}; nothing sent. Shown instead (ask the user which one, do not guess):\n{}",
-        shown.iter().take(6).map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n")
-    ))
+    Err(ask_error(app, text, "did not find an exact match for", &shown))
 }
 
 /// Run one desktop step. Returns (note, output kept for {{save}}).
@@ -266,10 +320,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ocr_names_are_alike_enough() {
-        assert!(norm("qwerty_4019").starts_with(&norm("Qwerty")));
-        assert!(alike("qwerty", "querty") > 0.7);
-        assert!(alike("roshan", "qwerty4019") < 0.7);
-        assert_eq!(norm("Bona Rider!"), "bonarider");
+    fn short_names_never_match_a_longer_name() {
+        // Regression: friend "L" (boss meant El) substring-matched Lohkey.
+        assert!(!row_matches("@ Lohkey lohkey0166", "L"));
+        assert!(!row_matches("@ Lohkey lohkey0166", "El"));
+        assert!(!row_matches("@ Lohkey lohkey0166", "Loh"));
+        assert!(!row_matches("@ Lohkey lohkey0166", "lohkey016"));
+        assert!(!search_line_matches("Search Lohkey", "L"));
+        assert!(!search_line_matches("Search lohkey0166", "El"));
+    }
+
+    #[test]
+    fn exact_display_name_and_username_match() {
+        assert!(row_matches("@ Lohkey lohkey0166", "Lohkey"));
+        assert!(row_matches("@ Lohkey lohkey0166", "lohkey0166"));
+        assert!(row_matches("@ Bona Rider qwerty_4019", "Bona Rider"));
+        assert!(row_matches("@ Bona Rider qwerty_4019", "bona rider"));
+        assert!(row_matches("@ Bona Rider qwerty_4019", "@qwerty_4019"));
+        assert!(row_matches("@ El el_99", "El"));
+        assert!(!row_matches("@ Bona Rider qwerty_4019", "Bona"));
+        assert!(!row_matches("@ Bona Rider qwerty_4019", "Rider"));
+        assert!(!row_matches("@ Bona Rider qwerty_4019", "qwerty"));
+    }
+
+    #[test]
+    fn similar_only_stops_and_lists_candidates() {
+        let lines = vec!["@ Lohkey lohkey0166".to_string(), "@ Roshan roshan__7".to_string()];
+        assert!(exact_rows(&lines, "El").is_empty());
+        let err = ask_error("vesktop", "El", "did not find an exact match for", &lines);
+        assert!(err.contains("nothing sent"));
+        assert!(err.contains("ask the user which one, do not guess"));
+        assert!(err.contains("- @ Lohkey lohkey0166"));
+        // Two distinct exact rows are ambiguous, not a pick.
+        let ambiguous = vec!["@ El el_99".to_string(), "@ Someone el".to_string()];
+        assert_eq!(exact_rows(&ambiguous, "El").len(), 2);
+    }
+
+    #[test]
+    fn group_and_channel_rows_are_rejected() {
+        assert!(!row_matches("El, Lohkey, Roshan", "El"));
+        assert!(!row_matches("# el announcements", "El"));
+        assert!(exact_rows(&["El, Lohkey".to_string()], "El").is_empty());
+    }
+
+    #[test]
+    fn opened_dm_must_exactly_match_the_picked_row() {
+        assert!(dm_matches_picked("Lohkey", "@ Lohkey lohkey0166"));
+        assert!(dm_matches_picked("lohkey0166", "@ Lohkey lohkey0166"));
+        assert!(dm_matches_picked("Bona Rider", "@ Bona Rider qwerty_4019"));
+        assert!(!dm_matches_picked("Lohkey", "@ El el_99"));
+        assert!(!dm_matches_picked("El", "@ Lohkey lohkey0166"));
+        assert!(search_line_matches("Search qwerty_4019", "qwerty_4019"));
+        assert!(search_line_matches("Search Bona Rider", "Bona Rider"));
+        assert!(!search_line_matches("Search Bona Rider", "Bona"));
     }
 }
