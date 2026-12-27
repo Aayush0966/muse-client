@@ -129,6 +129,47 @@ pub enum Act {
         #[serde(default)]
         target: Target,
     },
+    /// Desktop app steps: a real window (Vesktop…), by its window class.
+    /// Screenshot + OCR, keyboard only — mouse hover/clicks land offset on
+    /// a second monitor and hijack list selection.
+    AppFocus {
+        #[serde(default)]
+        app: String,
+    },
+    AppKey {
+        #[serde(default)]
+        app: String,
+        #[serde(default)]
+        key: String,
+    },
+    AppType {
+        #[serde(default)]
+        app: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        submit: bool,
+    },
+    /// Screenshot the window, OCR it, keep "yes"/"no": does it show `text`?
+    /// `mode`: "contains" (anywhere), "search" (the "Search <name>" field,
+    /// proving whose DM is open), "title" (window title).
+    AppCheck {
+        #[serde(default)]
+        app: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        mode: String,
+    },
+    /// Screenshot + OCR a list (quick switcher…), pick the exact row for
+    /// `text` with Down/Enter. Group rows (commas) never match a person.
+    /// No exact row: stops, listing what was shown, so the user is asked.
+    AppPick {
+        #[serde(default)]
+        app: String,
+        #[serde(default)]
+        text: String,
+    },
     Command {
         #[serde(default)]
         argv: Vec<String>,
@@ -302,6 +343,11 @@ impl Act {
             Act::Key { .. } => "key",
             Act::Wait { .. } => "wait",
             Act::Read { .. } => "read",
+            Act::AppFocus { .. } => "app_focus",
+            Act::AppKey { .. } => "app_key",
+            Act::AppType { .. } => "app_type",
+            Act::AppCheck { .. } => "app_check",
+            Act::AppPick { .. } => "app_pick",
             Act::Command { .. } => "command",
             Act::Check { .. } => "check",
             Act::Decide { .. } => "decide",
@@ -329,6 +375,11 @@ impl Act {
             Act::Select { target, option } => target.texts().into_iter().chain([option.as_str()]).collect(),
             Act::Key { key } => vec![key],
             Act::Wait { text, url, .. } => vec![text, url],
+            Act::AppFocus { app } => vec![app],
+            Act::AppKey { app, key } => vec![app, key],
+            Act::AppType { app, text, .. } => vec![app, text],
+            Act::AppCheck { app, text, mode } => vec![app, text, mode],
+            Act::AppPick { app, text } => vec![app, text],
             Act::Command { argv, cwd, until, .. } => {
                 let mut all: Vec<&str> = argv.iter().map(String::as_str).chain([cwd.as_str()]).collect();
                 if let Some(u) = until {
@@ -563,8 +614,8 @@ pub fn problems(flow: &Workflow) -> Vec<Problem> {
                 bad("A text in it is too long");
             }
             // Anywhere else it would be shown, logged or sent to Muse.
-            if flow.secret_in(text) && !matches!(&step.act, Act::Type { text: typed, .. } if typed == text) {
-                bad("A secret can only be typed into a page");
+            if flow.secret_in(text) && !matches!(&step.act, Act::Type { text: typed, .. } | Act::AppType { text: typed, .. } if typed == text) {
+                bad("A secret can only be typed into a page or an app");
             }
             for name in names(text) {
                 let first = name.split('.').next().unwrap_or_default();
@@ -581,6 +632,10 @@ pub fn problems(flow: &Workflow) -> Vec<Problem> {
             Act::Open { url } if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("{{")) => bad("Give the address of the page, starting with https://"),
             Act::Click { target, .. } | Act::Type { target, .. } | Act::Select { target, .. } if target.is_empty() => bad("Say what to use on the page: its words, or a selector"),
             Act::Key { key } if key.is_empty() => bad("Say which key to press"),
+            Act::AppFocus { app } | Act::AppKey { app, .. } | Act::AppType { app, .. } | Act::AppCheck { app, .. } | Act::AppPick { app, .. } if app.trim().is_empty() => bad("Say which app window, by its class (vesktop…)"),
+            Act::AppKey { key, .. } if key.trim().is_empty() => bad("Say which key to press in the app"),
+            Act::AppCheck { text, mode, .. } if text.trim().is_empty() || !matches!(mode.as_str(), "" | "contains" | "search" | "title") => bad("Say what the app should show, and how to look (contains, search or title)"),
+            Act::AppPick { text, .. } if text.trim().is_empty() => bad("Say which entry to pick in the app"),
             Act::Wait { text, url, .. } if text.is_empty() && url.is_empty() => bad("Say what to wait for"),
             Act::Command { argv, .. } if argv.first().is_none_or(|p| p.trim().is_empty()) => bad("Give the command to run"),
             Act::Command { argv, .. } if argv[0].contains("{{") => bad("The program itself must be fixed; only its arguments can use {{…}}"),
@@ -683,5 +738,23 @@ mod tests {
         let back = serde_json::to_value(&step).unwrap();
         assert_eq!((back["kind"].as_str(), back["target"]["text"].as_str()), (Some("click"), Some("Merge")));
         assert_eq!(slug("  Check a PR! "), "check-a-pr");
+    }
+
+    #[test]
+    fn desktop_steps_are_visual_and_checked() {
+        let flow: Workflow = serde_json::from_str(
+            r#"{"name":"Discord","inputs":[{"name":"friend","label":"Friend","kind":"text","default":"","required":true,"options":[],"hint":""}],
+            "steps":[
+              {"id":"a","kind":"app_focus","app":"vesktop"},
+              {"id":"b","kind":"app_check","app":"vesktop","text":"{{friend}}","mode":"search","save":"already"},
+              {"id":"c","kind":"app_pick","app":"vesktop","text":"{{friend}}"},
+              {"id":"d","kind":"finish","message":"done"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(flow.steps[1].act.kind(), "app_check");
+        assert_eq!(problems(&flow), vec![]);
+        let mut bad = flow.clone();
+        bad.steps[0].act = Act::AppFocus { app: String::new() };
+        assert!(problems(&bad).iter().any(|p| p.text.contains("which app")));
     }
 }
