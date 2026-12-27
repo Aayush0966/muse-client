@@ -87,6 +87,11 @@ Kinds and their fields:
 - write: prompt. Muse writes; result: the text
 - approve: message, detail. Waits for the user's yes. Put one right before commands that change something
 - handoff: message, signed_in (true goes on once no sign-in form is left), until_text. The user does something in the page
+- app_focus: app (window class, e.g. vesktop). Focuses a desktop app window; result: its title
+- app_key: app, key (ctrl+k, Return, Down, Escape…). Presses a key in that app
+- app_type: app, text, submit. Types into that app (keyboard only, no mouse)
+- app_check: app, text, mode (contains|search|title). Screenshots the app window and OCRs it; result: yes or no. "search" reads its "Search <name>" field, proving whose DM/chat is open
+- app_pick: app, text. Screenshots+OCRs a list in the app (quick switcher), picks the exact row for text with Down/Enter; group rows never match; no exact row stops listing what was shown. Result: the row picked
 - finish: message, failed
 Target: {"text": "the words on it"} or {"selector": "css"}, and "near": "words around it" when several say the same.
 Ops: is, is_not, contains, lacks, empty, not_empty, over, under.
@@ -137,7 +142,7 @@ mod tests {
 
     #[test]
     fn the_format_names_every_kind() {
-        for kind in ["open", "click", "type", "select", "key", "wait", "read", "command", "check", "decide", "write", "approve", "handoff", "finish"] {
+        for kind in ["open", "click", "type", "select", "key", "wait", "read", "app_focus", "app_key", "app_type", "app_check", "app_pick", "command", "check", "decide", "write", "approve", "handoff", "finish"] {
             assert!(HOW.contains(&format!("- {kind}:")), "{kind}");
         }
     }

@@ -9,6 +9,7 @@ export type Choice = { label: string; when: string; next: string };
 export type Target = { selector?: string; text?: string; tag?: string; role?: string; name?: string; test_id?: string; href?: string; near?: string };
 export type Kind =
   | "open" | "click" | "type" | "select" | "key" | "wait" | "read" | "command"
+  | "app_focus" | "app_key" | "app_type" | "app_check" | "app_pick"
   | "check" | "decide" | "write" | "approve" | "handoff" | "finish";
 export type Step = {
   id: string;
@@ -39,6 +40,8 @@ export type Step = {
   signed_in?: boolean;
   until_text?: string;
   failed?: boolean;
+  app?: string;
+  mode?: string;
 };
 export type Workflow = {
   id: string;
@@ -100,6 +103,11 @@ export const KINDS: Record<Kind, { name: string; icon: IconName; what: string }>
   key: { name: "Press a key", icon: "key", what: "Enter, Escape, Tab…" },
   wait: { name: "Wait for the page", icon: "clock", what: "Until the page shows something" },
   read: { name: "Read the page", icon: "skills", what: "Keeps what the page says" },
+  app_focus: { name: "Focus an app", icon: "workspace", what: "Brings a desktop app window to the front" },
+  app_key: { name: "Press a key in an app", icon: "key", what: "Ctrl+K, Enter, Escape… in a desktop app" },
+  app_type: { name: "Type in an app", icon: "cursor", what: "Types into a desktop app, keyboard only" },
+  app_check: { name: "Screenshot an app", icon: "search", what: "Reads the app window and keeps yes or no" },
+  app_pick: { name: "Pick from an app list", icon: "check", what: "Finds the exact row on screen and picks it" },
   command: { name: "Run a command", icon: "terminal", what: "Runs a program and keeps what it prints" },
   check: { name: "Check a value", icon: "fork", what: "Goes one way or another by a rule" },
   decide: { name: "Muse decides", icon: "now", what: "Muse reads and picks one of your options" },
@@ -134,6 +142,11 @@ export function stepTitle(step: Step): string {
     case "key": return `Press ${step.key || "a key"}`;
     case "wait": return `Wait until ${short(step.text || step.url || "it", 32)} ${step.gone ? "is gone" : "shows"}`;
     case "read": return step.target?.text ? `Read ${on}` : step.target?.selector ? "Read part of the page" : KINDS.read.name;
+    case "app_focus": return `Focus ${step.app || "an app"}`;
+    case "app_key": return `Press ${step.key || "a key"} in ${step.app || "an app"}`;
+    case "app_type": return `Type in ${step.app || "an app"}`;
+    case "app_check": return `Screenshot ${step.app || "an app"}: shows ${short(step.text || "it", 32)}?`;
+    case "app_pick": return `Pick ${short(step.text || "an entry", 32)} in ${step.app || "an app"}`;
     case "command": return step.argv?.length ? `Run ${short(step.argv.join(" "), 40)}` : KINDS.command.name;
     case "decide": return short(step.question || KINDS.decide.name, 60);
     case "write": return short(step.prompt || KINDS.write.name, 60);

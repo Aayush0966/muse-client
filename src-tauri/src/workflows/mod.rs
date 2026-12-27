@@ -12,6 +12,7 @@
 // - this file    the real `Host`, the runs in progress, the commands of the
 //                interface and the tools of Muse
 pub(crate) mod ask;
+pub(crate) mod desktop;
 pub(crate) mod engine;
 pub(crate) mod heal;
 pub(crate) mod model;
@@ -165,6 +166,14 @@ impl Host for AppHost {
         crate::tabs::rest(&self.app, tab);
         crate::tabs::request_attention(&self.app, tab, message.to_string());
         crate::notify::tab(&self.app, "A workflow needs you", message, tab);
+    }
+
+    fn desktop(&self, act: &Act) -> Result<(String, String), String> {
+        if !crate::agents::settings(&self.app).desktop_access {
+            return Err("Desktop access is off. Turn it on in Settings (Desktop access), then run it again.".into());
+        }
+        crate::debug::action(&format!("workflow desktop step: {}", act.kind()));
+        desktop::act(act)
     }
 
     fn vet(&self, argv: &[String], cwd: &str) -> Result<Vetted, String> {

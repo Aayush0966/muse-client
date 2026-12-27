@@ -160,6 +160,11 @@ pub trait Host: Sync {
     fn taken(&self, tab: &str) -> bool;
     /// Leave the page to the user and say why.
     fn hand_over(&self, tab: &str, message: &str);
+    /// A desktop app step (app_focus/app_key/app_type/app_check/app_pick),
+    /// already filled with values. Returns (note, output).
+    fn desktop(&self, _act: &Act) -> Result<(String, String), String> {
+        Err("desktop app steps need the real app".into())
+    }
     fn vet(&self, argv: &[String], cwd: &str) -> Result<Vetted, String>;
     fn command(&self, command: &Vetted, seconds: u32, control: &Control) -> Result<String, String>;
     /// Ask yes or no. `at` hears the question's id.
@@ -235,6 +240,11 @@ pub fn title(step: &Step) -> String {
         Act::Read { target } if target.is_empty() => "Read the page".into(),
         Act::Read { target } if target.text.is_empty() => "Read part of the page".into(),
         Act::Read { target } => format!("Read {}", on(target)),
+        Act::AppFocus { app } => format!("Focus {app}"),
+        Act::AppKey { app, key } => format!("Press {key} in {app}"),
+        Act::AppType { app, .. } => format!("Type in {app}"),
+        Act::AppCheck { app, text, .. } => format!("Screenshot {app}: shows {}?", short(text, 32)),
+        Act::AppPick { app, text } => format!("Pick {} in {app}", short(text, 32)),
         Act::Command { argv, .. } => format!("Run {}", short(&argv.join(" "), 40)),
         Act::Check { .. } => "Check".into(),
         Act::Decide { question, .. } => short(question, 60),
@@ -402,6 +412,19 @@ impl<'a, H: Host> Runner<'a, H> {
                     return Err(Halt::Failed("there is no text to read there".into()));
                 }
                 Ok(Did { note: format!("Read {} characters from {}", text.chars().count(), v["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("the page")), output: text, ..Did::default() })
+            }
+            Act::AppFocus { .. } | Act::AppKey { .. } | Act::AppType { .. } | Act::AppCheck { .. } | Act::AppPick { .. } => {
+                let filled = match &step.act {
+                    Act::AppFocus { app } => Act::AppFocus { app: fill(app, &self.vars)? },
+                    Act::AppKey { app, key } => Act::AppKey { app: fill(app, &self.vars)?, key: fill(key, &self.vars)? },
+                    Act::AppType { app, text, submit } => Act::AppType { app: fill(app, &self.vars)?, text: fill(text, &self.vars)?, submit: *submit },
+                    Act::AppCheck { app, text, mode } => Act::AppCheck { app: fill(app, &self.vars)?, text: fill(text, &self.vars)?, mode: fill(mode, &self.vars)? },
+                    Act::AppPick { app, text } => Act::AppPick { app: fill(app, &self.vars)?, text: fill(text, &self.vars)? },
+                    _ => unreachable!(),
+                };
+                self.stopping()?;
+                let (note, output) = self.host.desktop(&filled).map_err(|e| self.told(e))?;
+                Ok(Did { note, output, ..Did::default() })
             }
             Act::Command { argv, cwd, seconds, until } => self.command(argv, cwd, *seconds, until.as_ref()),
             Act::Check { branches } => {

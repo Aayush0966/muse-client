@@ -16,6 +16,11 @@ const FRESH: Record<Kind, Partial<Step>> = {
   key: { key: "Enter" },
   wait: { text: "", url: "", gone: false, seconds: 20 },
   read: { target: {}, save: "page" },
+  app_focus: { app: "vesktop" },
+  app_key: { app: "vesktop", key: "ctrl+k" },
+  app_type: { app: "vesktop", text: "", submit: false },
+  app_check: { app: "vesktop", text: "", mode: "contains", save: "seen" },
+  app_pick: { app: "vesktop", text: "", save: "picked" },
   command: { argv: [], cwd: "", seconds: 60, save: "result" },
   check: { branches: [{ label: "", left: "", op: "contains", right: "", next: END }] },
   decide: { question: "", about: "", options: [{ label: "Yes", when: "", next: "" }, { label: "No", when: "", next: END }] },
@@ -180,6 +185,28 @@ function StepFields({ flow, step, set }: { flow: Workflow; step: Step; set: (cha
       );
     case "read":
       return target(true);
+    case "app_focus":
+      return <Row label="App window class" hint="As Hyprland names it, e.g. vesktop for Discord. Desktop access must be on in Settings."><Text mono value={step.app ?? ""} placeholder="vesktop" onChange={(app) => set({ app })} /></Row>;
+    case "app_key":
+      return <><Row label="App window class"><Text mono value={step.app ?? ""} placeholder="vesktop" onChange={(app) => set({ app })} /></Row><Row label="Key"><Text mono value={step.key ?? ""} placeholder="ctrl+k" onChange={(key) => set({ key })} /></Row></>;
+    case "app_type":
+      return <><Row label="App window class"><Text mono value={step.app ?? ""} placeholder="vesktop" onChange={(app) => set({ app })} /></Row><Row label="What to type"><Text value={step.text ?? ""} onChange={(text) => set({ text })} /></Row><Toggle label="Press Enter after it" on={!!step.submit} onChange={(submit) => set({ submit })} /></>;
+    case "app_check":
+      return (
+        <>
+          <Row label="App window class"><Text mono value={step.app ?? ""} placeholder="vesktop" onChange={(app) => set({ app })} /></Row>
+          <Row label="Should it show"><Text value={step.text ?? ""} placeholder="{{friend}}" onChange={(text) => set({ text })} /></Row>
+          <Row label="Where to look" hint="Keeps yes or no. “Search field” proves whose DM is open.">
+            <select className="field" value={step.mode || "contains"} onChange={(e) => set({ mode: e.target.value })}>
+              <option value="contains">Anywhere on screen</option>
+              <option value="search">Its Search field</option>
+              <option value="title">Window title</option>
+            </select>
+          </Row>
+        </>
+      );
+    case "app_pick":
+      return <><Row label="App window class"><Text mono value={step.app ?? ""} placeholder="vesktop" onChange={(app) => set({ app })} /></Row><Row label="Exact entry to pick" hint="Reads the list on screen. No exact row: it stops and lists what was shown."><Text value={step.text ?? ""} placeholder="{{friend}}" onChange={(text) => set({ text })} /></Row></>;
     case "command":
       return (
         <>
@@ -450,7 +477,7 @@ export function EditPanel({ flow, picked, problems, account, muse, onPick, onCha
           {mine.map((p) => <p key={p.text} className="error">{p.text}</p>)}
           <Row label="Name"><Text value={step.title} placeholder={stepTitle(step)} onChange={(title) => set({ title })} /></Row>
           <StepFields flow={flow} step={step} set={set} />
-          {["read", "command", "write", "decide", "open"].includes(step.kind) && (
+          {["read", "command", "write", "decide", "open", "app_focus", "app_check", "app_pick"].includes(step.kind) && (
             <Row label="Keep the result as" hint={step.save ? `Later steps use it as {{${step.save}}}.` : "Name it to use it in later steps."}>
               <Text mono value={step.save} onChange={(save) => set({ save: save.toLowerCase().replace(/[^a-z0-9_]/g, "_") })} />
             </Row>
