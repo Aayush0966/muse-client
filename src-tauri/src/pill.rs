@@ -1066,6 +1066,12 @@ impl SessionTokens {
 
 // ------------------------------------------------ Speakable Text Helper ----
 
+/// Voice turns talk back; typed pill turns stay silent. Empty speak is
+/// explicit: Dialog must not fall back to speaking the reply text.
+fn pill_speak(via: &str, text: &str) -> Option<String> {
+    if via == "voice" { Some(speakable(text)) } else { Some(String::new()) }
+}
+
 /// Strip Markdown, fenced code blocks, inline code ticks, HTML/app wrappers,
 /// and URLs into short, natural spoken prose for Kokoro TTS.
 pub(crate) fn speakable(raw: &str) -> String {
@@ -2069,7 +2075,7 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
             sync_accounts(app);
             sync_approvals(app);
         }
-        PillEvent::Say { text, account, .. } => {
+        PillEvent::Say { text, account, via } => {
             let trimmed = text.trim().to_string();
             if trimmed.is_empty() {
                 return;
@@ -2080,7 +2086,7 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
                     app,
                     &PillCommand::Reply {
                         text: msg.clone(),
-                        speak: Some(msg),
+                        speak: pill_speak(&via, &msg),
                         account: None,
                         session: None,
                         error: true,
@@ -2123,7 +2129,7 @@ fn handle_event(app: &AppHandle, generation: u64, event: PillEvent) {
             };
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
-                run_pill_turn(handle, generation, turn_seq, target, trimmed).await;
+                run_pill_turn(handle, generation, turn_seq, target, trimmed, via).await;
             });
         }
         PillEvent::Stop { account } => {
@@ -2378,6 +2384,7 @@ async fn run_pill_turn(
     turn_seq: u64,
     account: String,
     text: String,
+    via: String,
 ) {
     if !is_turn_current(&app, generation, turn_seq) {
         return;
@@ -2404,12 +2411,11 @@ async fn run_pill_turn(
         Ok(quad) => quad,
         Err(err) => {
             if is_turn_current(&app, generation, turn_seq) {
-                let spoken = speakable(&err);
                 send_command(
                     &app,
                     &PillCommand::Reply {
                         text: clamp_pill_display(&err),
-                        speak: Some(spoken),
+                        speak: pill_speak(&via, &err),
                         account: Some(account.clone()),
                         session: existing_session.clone(),
                         error: true,
@@ -2569,7 +2575,6 @@ async fn run_pill_turn(
             if since.elapsed() >= Duration::from_millis(900) {
                 let raw_reply = poll.final_replies.join("\n\n");
                 let display = clamp_pill_display(&raw_reply);
-                let spoken = speakable(&raw_reply);
                 crate::gateway::service::pill_clear_voice_turn(&app, &account, &session);
                 let summary = {
                     let state = app.state::<Pill>();
@@ -2592,7 +2597,7 @@ async fn run_pill_turn(
                     &app,
                     &PillCommand::Reply {
                         text: display,
-                        speak: Some(spoken),
+                        speak: pill_speak(&via, &raw_reply),
                         account: Some(account.clone()),
                         session: Some(session_id.clone()),
                         error: false,
@@ -2616,12 +2621,25 @@ async fn run_pill_turn(
         }
     }
 
-    // Timeout fallback: finish cleanly without leaving the pill spinning forever.
+    // Timeout: say so visibly (and aloud for voice turns), never go silent.
     crate::gateway::service::pill_clear_voice_turn(&app, &account, &session);
     if is_turn_current(&app, generation, turn_seq) {
         if let Ok(mut inner) = app.state::<Pill>().0.lock() {
             inner.active_account = None;
         }
+        let msg = "That took too long, so I stopped waiting. Ask again or open the chat.";
+        send_command(
+            &app,
+            &PillCommand::Reply {
+                text: msg.into(),
+                speak: pill_speak(&via, msg),
+                account: Some(account.clone()),
+                session: Some(session_id.clone()),
+                error: true,
+                stopped: false,
+                tokens: None,
+            },
+        );
         send_command(
             &app,
             &PillCommand::Status {
@@ -3432,6 +3450,14 @@ mod tests {
         let clamped = clamp_pill_display(long);
         assert!(clamped.chars().count() <= MAX_PILL_DISPLAY_CHARS + 1, "len={}", clamped.chars().count());
         assert!(!clamped.contains("Fourth sentence"));
+    }
+
+    #[test]
+    fn only_voice_turns_talk_back() {
+        assert_eq!(pill_speak("voice", "Done."), Some("Done.".into()));
+        // Typed pill/main-chat turns: explicit empty speak, no fallback speech.
+        assert_eq!(pill_speak("text", "Done."), Some(String::new()));
+        assert_eq!(pill_speak("", "Done."), Some(String::new()));
     }
 
     #[test]

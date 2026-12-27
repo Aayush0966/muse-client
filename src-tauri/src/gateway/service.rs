@@ -1022,19 +1022,46 @@ fn fresh_messages(old: &[Message], primed: bool, newest: i64, messages: &[Messag
         .collect()
 }
 
-/// Clear a lingering "is responding" status once a finished assistant reply
-/// has landed in history and no draft or tool is still running for this chat.
+/// Clear a lingering busy status once a finished assistant reply has landed
+/// in history and nothing else is still running for this chat: no live
+/// draft, no running tool, no app-tool round acting or waiting. A composing
+/// status ("thinking"/"is responding") always clears — the reply it was
+/// composing is here. Any other busy status clears only when it predates
+/// the reply (small clock skew allowed): a busy status newer than the reply
+/// is background work that outlived it and must keep showing Working. Only
+/// this chat's status clears; another chat still working stays Working.
 fn clear_responding_if_replied(track: &mut Track, session: &Option<String>, fresh: &[Message], now_ms: i64) {
-    let finished_reply = fresh
+    let Some(reply_at) = fresh
         .iter()
-        .any(|m| m.role == "assistant" && m.done && m.requests.is_empty());
-    if !finished_reply {
+        .filter(|m| m.role == "assistant" && m.done && m.requests.is_empty())
+        .map(|m| m.at_ms)
+        .max()
+    else {
         return;
-    }
+    };
     let key = apptools::key(session.as_deref());
     let still_drafting = track.drafts.iter().any(|d| &d.session == session && progress::draft_live(d, now_ms));
     let tool_running = track.log.iter().any(|a| &a.session == session && tool_live(track, a));
-    if !still_drafting && !tool_running && track.statuses.get(&key).is_some_and(|s| s.busy && s.is_responding()) {
+    let (acting, pending_tools) = if *session == track.view.session {
+        let mark = track.memory.marks.get(&key).copied();
+        (track.acting, !apptools::due(mark, &track.view.messages, track.newest, now_ms).0.is_empty())
+    } else {
+        match track.chats.get(session) {
+            Some(state) => {
+                let mark = track.memory.marks.get(&key).copied();
+                (state.acting, !apptools::due(mark, &state.messages, state.newest, now_ms).0.is_empty())
+            }
+            None => (false, false),
+        }
+    };
+    if still_drafting || tool_running || acting || pending_tools {
+        return;
+    }
+    if track
+        .statuses
+        .get(&key)
+        .is_some_and(|s| s.busy && (s.is_responding() || s.at_ms <= reply_at + 5_000))
+    {
         track.statuses.remove(&key);
     }
 }
@@ -4453,6 +4480,116 @@ mod tests {
             },
         );
         assert!(!is_working(&track, start + SETTLE));
+    }
+
+    #[test]
+    fn thinking_status_clears_on_finished_reply_after_failed_steps() {
+        // Screenshot regression: 4 failed app steps, final reply landed, yet
+        // "Working 1m 57s / Thinking…" stayed up under the finished reply.
+        let start = Instant::now();
+        let now_ms = ops::now_ms();
+        let mut track = Track { limit: PAGE_SIZE, primed: true, newest: 1, ..Track::default() };
+        track.baseline = Some(1);
+        track.sent = Some(start);
+        for i in 0..4 {
+            track.log.push(Activity {
+                id: format!("app-{i}"),
+                session: None,
+                at_ms: now_ms,
+                source: "app".into(),
+                name: "close_tab".into(),
+                title: "Close tab".into(),
+                state: "failed".into(),
+                done_ms: Some(now_ms),
+                ..Activity::default()
+            });
+        }
+        track.statuses.insert(
+            apptools::key(None),
+            progress::Status {
+                busy: true,
+                text: "Thinking".into(),
+                emoji: None,
+                at_ms: now_ms,
+                code: "thinking".into(),
+                session: None,
+            },
+        );
+        // Another chat genuinely working at the same time.
+        let side = Some("side".to_string());
+        track.statuses.insert(
+            apptools::key(side.as_deref()),
+            progress::Status {
+                busy: true,
+                text: "Searching".into(),
+                emoji: None,
+                at_ms: now_ms,
+                code: "working".into(),
+                session: side.clone(),
+            },
+        );
+        assert!(is_working(&track, start));
+        let fresh = absorb(&mut track, vec![message(2, "assistant", true)], 2, start);
+        clear_responding_if_replied(&mut track, &None, &fresh, now_ms);
+        assert!(track.statuses.get(&apptools::key(None)).is_none(), "thinking clears once the reply lands");
+        assert!(!is_working(&track, start + SETTLE), "failed steps + finished reply is not work");
+        assert!(chat_working(&track, &side, start), "the other chat stays Working");
+
+        // A silent thinking status with no reply also expires instead of
+        // sticking for the full busy-status window.
+        track.statuses.insert(
+            apptools::key(None),
+            progress::Status {
+                busy: true,
+                text: "Thinking".into(),
+                emoji: None,
+                at_ms: now_ms - RESPONDING_MS - 1_000,
+                code: "thinking".into(),
+                session: None,
+            },
+        );
+        assert!(!is_working(&track, start + SETTLE));
+    }
+
+    #[test]
+    fn busy_status_predating_reply_clears_but_newer_background_work_stays() {
+        let start = Instant::now();
+        let now_ms = ops::now_ms();
+        let mut track = Track { limit: PAGE_SIZE, primed: true, newest: 1, ..Track::default() };
+        track.baseline = Some(1);
+        track.sent = Some(start);
+        track.statuses.insert(
+            apptools::key(None),
+            progress::Status {
+                busy: true,
+                text: "Working".into(),
+                emoji: None,
+                at_ms: now_ms - 60_000,
+                code: "working".into(),
+                session: None,
+            },
+        );
+        let fresh = absorb(&mut track, vec![message(2, "assistant", true)], 2, start);
+        clear_responding_if_replied(&mut track, &None, &fresh, now_ms);
+        assert!(track.statuses.get(&apptools::key(None)).is_none(), "stale busy from before the reply clears");
+        assert!(!is_working(&track, start + SETTLE));
+
+        // Background work reporting busy after the reply is real: keep it.
+        track.statuses.insert(
+            apptools::key(None),
+            progress::Status {
+                busy: true,
+                text: "Waiting for subagents".into(),
+                emoji: None,
+                at_ms: now_ms + 60_000,
+                code: "working".into(),
+                session: None,
+            },
+        );
+        let fresh = vec![message(2, "assistant", true)];
+        clear_responding_if_replied(&mut track, &None, &fresh, now_ms);
+        assert!(track.statuses.get(&apptools::key(None)).is_some(), "newer busy status is not cleared by an older reply");
+        assert!(is_working(&track, start + SETTLE));
     }
 
     #[test]

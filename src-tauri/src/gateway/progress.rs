@@ -21,10 +21,12 @@ const IDLE: &[&str] = &[
     "closed", "exited", "expired", "out_of_credits", "quota_exceeded", "rate_limited", "unknown",
 ];
 
-/// Status words that only mean Muse is writing out its reply text (not running
-/// a long background tool or subagent). Once the reply finishes or goes silent
-/// with no streaming draft, these clear instead of hanging for hours.
-const RESPONDING: &[&str] = &["responding", "is_responding", "replying", "is_replying", "streaming"];
+/// Status words that only mean Muse is composing its reply (thinking, then
+/// writing it out), not running a long background tool or subagent. Once the
+/// reply finishes or goes silent with no streaming draft, these clear
+/// instead of hanging for hours: a busy "Thinking" left under a finished
+/// reply kept the Working indicator up long after the turn ended.
+const RESPONDING: &[&str] = &["responding", "is_responding", "replying", "is_replying", "streaming", "thinking", "is_thinking"];
 
 fn normal(word: &str) -> String {
     word.trim().trim_end_matches(['.', '…']).to_lowercase().replace([' ', '-'], "_")

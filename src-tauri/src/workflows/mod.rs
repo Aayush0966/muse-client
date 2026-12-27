@@ -818,7 +818,17 @@ fn report(run: &Run) -> String {
         .collect();
     let state = match (&run.status, &run.waiting) {
         (_, Some(w)) => format!("waiting for the user: {}", w.title),
-        (Status::Running, _) => "still running; ask workflow_status in a while".into(),
+        (Status::Running, _) => {
+            // Live current step, so polling shows the same thing the app does.
+            let now = run.trail.last().map(|v| {
+                let doing = if v.note.is_empty() { &v.title } else { &v.note };
+                format!("now: {doing} (step {} of {}, {}s in)", run.trail.len(), run.flow.steps.len(), now_ms().saturating_sub(v.started) / 1000)
+            });
+            match now {
+                Some(now) => format!("still running; {now}; ask workflow_status in a while"),
+                None => "still running; ask workflow_status in a while".into(),
+            }
+        }
         (Status::Done, _) => format!("done: {}", run.message),
         (Status::Stopped, _) => "stopped".into(),
         _ => format!("failed: {}", run.message),

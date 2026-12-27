@@ -271,6 +271,51 @@ impl<'a, H: Host> Runner<'a, H> {
         self.secrets.iter().filter(|s| s.len() > 2).fold(text.to_string(), |t, s| t.replace(s.as_str(), "•••"))
     }
 
+    /// A step's title with its values filled in ("Search for El", never
+    /// "Search for {{friend}}"), secrets hidden.
+    fn filled_title(&self, step: &Step) -> String {
+        let raw = title(step);
+        self.hide(&fill(&raw, &self.vars).unwrap_or(raw))
+    }
+
+    /// What this step is doing right now, for the live run view: a human
+    /// label with the concrete target, never a secret value.
+    fn doing(&self, step: &Step) -> String {
+        let filled = |text: &str| self.hide(&fill(text, &self.vars).unwrap_or_else(|_| text.to_string()));
+        let on = |t: &Target| short(&filled(if t.text.is_empty() { &t.selector } else { &t.text }), 40);
+        let label = match &step.act {
+            Act::Open { url } => format!("Opening {}…", short(filled(url).split("://").last().unwrap_or_default(), 40)),
+            Act::Click { target, .. } => format!("Clicking “{}”", on(target)),
+            Act::Type { target, text, .. } => {
+                if self.run.flow.secret_in(text) {
+                    "Typing a secret…".into()
+                } else {
+                    format!("Typing into “{}”", on(target))
+                }
+            }
+            Act::Select { target, option } => format!("Choosing “{}” in “{}”", short(&filled(option), 24), on(target)),
+            Act::Key { key } => format!("Pressing {}…", filled(key)),
+            Act::Wait { text, url, gone, .. } => {
+                format!("Waiting for “{}” to {}…", short(&filled(if text.is_empty() { url } else { text }), 32), if *gone { "go away" } else { "show" })
+            }
+            Act::Read { .. } => "Reading the page…".into(),
+            // Desktop steps carry human titles ("Search for El", "Type the
+            // message"); those say it best and never echo typed values.
+            Act::AppFocus { app } => format!("Focusing {}…", filled(app)),
+            Act::AppKey { app, key } => format!("Pressing {} in {}…", filled(key), filled(app)),
+            Act::AppType { text, .. } if self.run.flow.secret_in(text) => "Typing a secret…".into(),
+            Act::AppType { .. } | Act::AppCheck { .. } | Act::AppPick { .. } => format!("{}…", self.filled_title(step)),
+            Act::Command { argv, .. } => format!("Running {}…", argv.first().map(|a| short(&filled(a), 40)).unwrap_or_default()),
+            Act::Check { .. } => "Checking…".into(),
+            Act::Decide { .. } => "Asking Muse to decide…".into(),
+            Act::Write { .. } => "Asking Muse to write…".into(),
+            Act::Approve { .. } => "Waiting for your approval…".into(),
+            Act::Handoff { .. } => "Waiting for you…".into(),
+            Act::Finish { .. } => "Finishing…".into(),
+        };
+        self.hide(&label)
+    }
+
     fn publish(&mut self) {
         let secret = |k: &str| self.run.flow.inputs.iter().any(|i| i.kind == InputKind::Secret && i.name == k);
         self.run.vars = self.vars.iter().filter(|(k, _)| !secret(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -302,7 +347,10 @@ impl<'a, H: Host> Runner<'a, H> {
             if self.run.trail.len() >= MOST_VISITS {
                 break (Status::Failed, format!("Stopped after {MOST_VISITS} steps: it goes round in a circle"));
             }
-            self.run.trail.push(Visit { step: step.id.clone(), title: self.hide(&title(&step)), kind: step.act.kind().into(), started: now_ms(), ..Visit::default() });
+            // Live from the first moment: filled title + what it is doing,
+            // published before the step runs so every surface can show it.
+            let (title, doing) = (self.filled_title(&step), self.doing(&step));
+            self.run.trail.push(Visit { step: step.id.clone(), title, kind: step.act.kind().into(), started: now_ms(), note: doing, ..Visit::default() });
             self.run.status = Status::Running;
             self.publish();
             let result = self.act(&step);
@@ -731,6 +779,7 @@ impl<'a, H: Host> Runner<'a, H> {
     fn wait_for(&mut self, waiting: Waiting) {
         self.run.status = Status::Waiting;
         self.visit().status = Status::Waiting;
+        self.visit().note = self.hide(&format!("Waiting for you: {}", waiting.title));
         self.run.waiting = Some(waiting);
         self.publish();
     }
@@ -738,6 +787,7 @@ impl<'a, H: Host> Runner<'a, H> {
     fn go_on(&mut self) {
         self.run.status = Status::Running;
         self.visit().status = Status::Running;
+        self.visit().note = format!("{}…", self.visit().title);
         self.run.waiting = None;
         self.publish();
     }

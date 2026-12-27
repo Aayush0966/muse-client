@@ -369,7 +369,7 @@ class Dialog:
                     self.nudged = True
                     self.say("Go on, I'm listening.", remember=False)
 
-        if self.open and (self.busy or self.talking or self.approvals or self.card is not None or self.partial or self.held or self.pending_text):
+        if self.open and (self.busy or self.talking or self.approvals or self.partial or self.held or self.pending_text):
             self.stay()
         elif self.open and not self.attentive():
             self.sleep()
@@ -386,6 +386,18 @@ class Dialog:
         self.talking = True
         self.stay()
         self.io.speak(clean_text)
+
+    def voice_failed(self, message):
+        """TTS could not speak: show it instead of failing silently."""
+        compact = clamp_pill_text(message)
+        self.talking = False
+        self.speaking = ""
+        self.problem = True
+        self.glow = self.now() + 2.0
+        self.lines.append(("error", compact))
+        self.last_reply = (compact, True)
+        self.card = (compact, True)
+        self.stay()
 
     def said(self, ok=True):
         """TTS playback finished naturally — refresh sleep timer AFTER speaking completes."""
