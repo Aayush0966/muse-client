@@ -46,10 +46,13 @@ export function WorkflowsView({ desk, ...shared }: Shared & { desk: Desk }) {
 
 // ---------------------------------------------------------- the library ----
 
-function Library({ flows, ...shared }: Shared & { flows: Listed[] }) {
+function Library({ flows: saved, ...shared }: Shared & { flows: Listed[] }) {
   const { onDesk } = shared;
   const [making, setMaking] = useState(false);
-  const [runs] = useCommand<RunLine[]>("workflow_runs", { workflow: null }, "workflow://changed");
+  const [showPersonal, setShowPersonal] = useState(false);
+  const flows = saved.filter(f => (f.made_by !== "muse") === showPersonal);
+  const [history] = useCommand<RunLine[]>("workflow_runs", { workflow: null }, "workflow://changed");
+  const runs = history?.filter(run => flows.some(f => f.id === run.workflow));
   return (
     <div className="page">
       <div className="page-column flows">
@@ -60,6 +63,12 @@ function Library({ flows, ...shared }: Shared & { flows: Listed[] }) {
           </div>
           {!making && <button className="button primary large" onClick={() => setMaking(true)}>New workflow</button>}
         </header>
+        {saved.some(f => f.made_by !== "muse") && (
+          <div className="segmented">
+            <button className={showPersonal ? "" : "on"} aria-pressed={!showPersonal} onClick={() => setShowPersonal(false)}>Made by Muse</button>
+            <button className={showPersonal ? "on" : ""} aria-pressed={showPersonal} onClick={() => setShowPersonal(true)}>My workflows</button>
+          </div>
+        )}
         {making && <Make {...shared} onClose={() => setMaking(false)} />}
         <div className="list">
           {flows.map((f) => {
@@ -79,7 +88,7 @@ function Library({ flows, ...shared }: Shared & { flows: Listed[] }) {
               </article>
             );
           })}
-          {flows.length === 0 && <p className="flow-none">No workflows are saved. Make one with New workflow.</p>}
+          {flows.length === 0 && <p className="flow-none">Ask Muse to create a workflow with New workflow.</p>}
         </div>
         {runs && runs.length > 0 && (
           <section className="group">

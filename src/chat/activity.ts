@@ -10,7 +10,7 @@ const SLOW_MS = 60_000;
 const opened = new Set<string>();
 /** Tasks the user folded or unfolded; the rest follow the default. */
 const chosen = new Map<string, boolean>();
-let drawnKey = "";
+const cards = new Map<string, { key: string; node: HTMLElement }>();
 
 /** Elapsed times move without new state: only their text changes. */
 function tick(root: HTMLElement) {
@@ -41,7 +41,7 @@ function taskView(task: Task, first: boolean, doing: string): HTMLElement {
   const tools = task.steps.filter(s => s.source !== "think");
   const completed = tools.filter(s => s.state === "done").length;
   const status = state === "running" ? "Working" : task.reply?.done ? "Answered"
-    : failed ? "Check steps" : task.shared ? "Activity" : task.sharedReply ? "Shared reply" : "Awaiting reply";
+    : failed ? "Check steps" : task.shared ? "Activity" : task.progress ? "Last update" : task.sharedReply ? "Shared reply" : "Awaiting reply";
   const count = tools.length ? `${completed}/${tools.length} steps complete` : "";
   head.append(el("b", "", task.title), el("span", "task-state",
     [status, count, failed ? `${failed} failed` : ""].filter(Boolean).join(" · ")));
@@ -76,24 +76,40 @@ function taskView(task: Task, first: boolean, doing: string): HTMLElement {
   }
   if (task.current) {
     const last = task.steps[task.steps.length - 1];
-    node.append(el("p", "task-now", doing));
+    if (doing) node.append(el("p", "task-now", doing));
     if (!running.length && last) node.append(live("No new step for", last.done_ms ?? last.at_ms, "p", "task-quiet"));
   }
   return node;
 }
 
 export function drawActivity(root: HTMLElement, list: Task[], doing: string) {
-  const key = JSON.stringify([list, doing]);
-  if (key === drawnKey) return;
-  drawnKey = key;
-  const at = root.scrollTop;
-  root.replaceChildren(
-    ...(list.length ? list.map((task, i) => taskView(task, i === 0, doing)) : [el("p", "task-none", "Nothing yet. Ask Muse something and each step shows here.")]),
-  );
-  root.scrollTop = at;
+  const active = list.filter(t => t.current);
+  const keep = new Set<string>();
+  const nodes = list.map((task, i) => {
+    const detail = active.length === 1 && active[0] === task ? doing : "";
+    const key = JSON.stringify([task, detail, i === 0]);
+    keep.add(task.id);
+    let card = cards.get(task.id);
+    if (card?.key !== key) {
+      card = { key, node: taskView(task, i === 0, detail) };
+      cards.set(task.id, card);
+    }
+    return card.node;
+  });
+  for (const id of cards.keys()) if (!keep.has(id)) {
+    cards.delete(id);
+    chosen.delete(id);
+  }
+  if (!nodes.length) nodes.push(el("p", "task-none", "Each task will appear here."));
+  const wanted = new Set(nodes);
+  for (const child of [...root.children]) if (!wanted.has(child as HTMLElement)) child.remove();
+  nodes.forEach((node, index) => {
+    const current = root.children.item(index);
+    if (current !== node) root.insertBefore(node, current);
+  });
   tick(root);
 }
 
 export function startClock(root: HTMLElement) {
-  setInterval(() => tick(root), 1000);
+  setInterval(() => { if (!document.hidden && root.offsetParent) tick(root); }, 1000);
 }

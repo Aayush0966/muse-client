@@ -1,3 +1,4 @@
+import { OpenChats } from "./Board";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useCommand, useLook, useTauriEvent } from "../hooks";
@@ -71,6 +72,7 @@ function Room({ usage }: { usage: Usage }) {
   if (percent === null) return null;
   return (
     <div className="now-room">
+      <span>{[usage.plan, usage.extra?.value, usage.note].filter(Boolean).join(" · ")}</span>
       <span>{percent >= 90 ? `Almost used up: ${percent}% of the plan` : `${percent}% of the plan used`}</span>
       <div className={`meter-track${percent >= 90 ? " high" : ""}`} role="meter" aria-label="Plan used" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
         <div style={{ width: percent > 0 ? `max(6px, ${percent}%)` : 0 }} />
@@ -337,7 +339,8 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
     return () => window.removeEventListener("keydown", onKey);
   }, [first]);
 
-  const [flows] = useCommand<Listed[]>("workflow_list", {}, "workflow://changed");
+  const [saved] = useCommand<Listed[]>("workflow_list", {}, "workflow://changed");
+  const flows = (saved ?? []).filter(f => f.made_by === "muse");
   const [past, reread] = useCommand<RunLine[]>("workflow_runs", { workflow: null }, "workflow://changed");
   useTauriEvent<Run>("workflow://run", (r) => {
     if (r.ended) void reread();
@@ -349,7 +352,7 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
   const needs = approvals.length + choosing.length + muses.filter((m) => m.waiting && !choosing.some((r) => r.tab === m.waiting?.tab_id)).length;
   const midnight = new Date().setHours(0, 0, 0, 0);
   // One you stopped or said no to is in its own history, not in your day.
-  const over = (past ?? []).filter((r) => r.ended && r.status !== "stopped");
+  const over = (past ?? []).filter((r) => r.ended && r.status !== "stopped" && flows.some(f => f.id === r.workflow));
   const done: Done[] = [
     ...finished
       .filter((f) => accounts.some((a) => a.id === f.account))
@@ -452,7 +455,8 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
       </div>
       {done.length > 0 && <Day done={done.slice(0, 5)} more={over.length} onMore={() => onView("workflows")} />}
       </div>
-      <Flows flows={flows ?? []} onDesk={onDesk} />
+      <OpenChats accounts={accounts} show={onShow} />
+      <Flows flows={flows} onDesk={onDesk} />
     </div>
   );
 }

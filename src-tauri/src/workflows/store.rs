@@ -10,6 +10,7 @@ use super::engine::{Run, Status};
 use super::model::{Workflow, slug};
 
 /// Bundled with the app, copied in once each (like the skills).
+#[cfg(test)]
 pub const LIBRARY: &[(&str, &str)] = &[
     ("check-pr", include_str!("../../library/workflows/check-pr.json")),
     ("merge-release", include_str!("../../library/workflows/merge-release.json")),
@@ -112,6 +113,7 @@ impl Store {
 
     /// Copy in bundled workflows that are new, and renew the ones the user
     /// never changed. One the user deleted stays deleted.
+    #[cfg(test)]
     pub fn seed(&self) {
         let list = self.root.join("seeded.json");
         let mut seeded: Vec<String> = read(&list).unwrap_or_default();
@@ -132,6 +134,8 @@ impl Store {
 
     pub fn list(&self) -> Vec<Workflow> {
         let mut all: Vec<Workflow> = files(&self.flows()).iter().filter_map(|p| read(p)).collect();
+        // Leave old bundled files intact for version history and existing runs.
+        all.retain(|flow| flow.made_by != "app");
         all.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         all
     }
@@ -258,9 +262,10 @@ mod tests {
     fn versions_go_up_and_come_back() {
         let store = store();
         store.seed();
-        assert_eq!(store.list().len(), LIBRARY.len());
+        assert!(store.list().is_empty());
         let first = store.get("check-pr").unwrap();
         let edited = store.save(Workflow { about: "Mine".into(), ..first.clone() }, "you", "words").unwrap();
+        assert_eq!(store.list().len(), 1);
         assert_eq!((edited.version, edited.made_by.as_str()), (first.version + 1, "you"));
         assert_eq!(store.versions("check-pr").unwrap()[0].about, first.about);
         // Saving the same again is not a new version.

@@ -65,3 +65,21 @@ test("Muse's answer can separate a natural-language request and preserve earlier
   assert.deepEqual(list.map(t => t.steps.map(s => s.id)), [["3"], ["4"], ["2"]]);
   assert.equal(list[2].reply.excerpt, "Passed");
 });
+
+test("On it stays active when a second request receives a progress update", () => {
+  const history = [msg(1, "Rename the repo"), msg(2, "On it, boss — renaming now.", "assistant"),
+    msg(3, "How is the other job?"), { ...msg(4, "Here’s where it stands", "assistant"), done: false }];
+  const list = tasks(history, [], true);
+  assert.equal(list.length, 2);
+  assert.ok(list.every(t => t.current && !t.reply.done));
+  const result = tasks([...history, msg(5, "Renamed and verified.", "assistant", "m1")], [], true);
+  assert.equal(result.find(t => t.id === "m1").current, false);
+  assert.equal(result.find(t => t.id === "m3").current, true);
+});
+
+test("two running tools stay independent even after a short reply", () => {
+  const list = tasks([msg(1, "Rename"), msg(2, "Checking now.", "assistant"), msg(4, "Build")],
+    [step(3, "Rename", "running"), step(5, "Task 2: Build", "running")], true);
+  assert.equal(list.length, 2);
+  assert.ok(list.every(t => t.current && t.steps.length === 1));
+});

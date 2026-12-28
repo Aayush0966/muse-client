@@ -1201,7 +1201,7 @@ body { --activity-width: clamp(338px, 28vw, 434px); --inset: clamp(10px, 2.5vw, 
 body::after {
   content: ""; position: fixed; z-index: -1; inset: 9px var(--inset) 15px;
   background: var(--sheet, var(--glass)); border-radius: var(--r-xl);
-  backdrop-filter: blur(25px); box-shadow: var(--glass-edge), var(--lift);
+   box-shadow: var(--glass-edge), var(--lift);
 }
 body { padding-block: 9px 15px; padding-left: var(--inset); }
 body:not(.activity-open, .viewer-open) { padding-right: var(--inset); }
@@ -1232,7 +1232,7 @@ article.user > .body { font-size: 17px; border-radius: 22px; }
 @container composer (max-width: 720px) { #add-task span { display: none; } }
 #chat-tabs { margin: 0 16px; padding: 10px 4px; border-bottom: 1px solid var(--line); }
 .chat-tab[aria-current=true] { background: var(--raised); color: var(--focus); box-shadow: var(--lift); }
-#activity { background: var(--sheet, var(--glass)); backdrop-filter: blur(24px); bottom: 15px; }
+#activity { background: var(--sheet, var(--glass));  bottom: 15px; }
 #activity h2 { font-size: 26px; letter-spacing: -.04em; }
 .task { position: relative; margin-bottom: 10px; border: 1px solid var(--line); }
 .task[open] { background: var(--raised); padding-bottom: 10px; }
@@ -1263,3 +1263,12 @@ article.user > .body { font-size: 17px; border-radius: 22px; }
   body:not(.viewer-open) #activity-toggle { display: flex; gap: 7px; width: auto; padding: 0 13px; }
   body:not(.viewer-open) #activity-label { display: inline; font-size: 14px; font-weight: 700; }
 }
+
+.project-tools { display: flex; gap: 6px; align-items: center; justify-content: flex-end; }
+.project-tools :is(select,button) { background: var(--panel); border: 0; border-radius: 14px; padding: 6px 10px; font-size: 13px; }
+.project-tools select { min-width: 0; flex: 1; }
+.project-tools .danger { color: var(--bad); }
+.project-name { max-width: 95px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.selection { flex: none; width: 18px; height: 18px; line-height: 16px; border: 1px solid var(--edge); border-radius: 6px; text-align: center; }
+.chat-row-main[aria-checked=true] .selection { color: var(--ink-on-hue); background: var(--focus); }
+#ask p { max-height: 36vh; overflow: auto; overflow-wrap: anywhere; }

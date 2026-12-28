@@ -13,9 +13,7 @@ import { Icon } from "./icons";
 const NAV: { view: View; label: string }[] = [
   { view: "now", label: "Today" },
   { view: "chat", label: "Chats" },
-  { view: "board", label: "Board" },
   { view: "workflows", label: "Workflows" },
-  { view: "usage", label: "Usage" },
 ];
 
 const MEETING = { view: "meetings" as View, label: "Meetings" };
@@ -85,7 +83,7 @@ export function TopBar({
     <header className="top">
       <button className="pill brand" title="Today" onClick={() => onView("now")}><i /><span>Muse</span></button>
       <nav className="pill top-nav" aria-label="Screens">
-        {[...NAV, MEETING].map((n) => (
+        {(meeting ? [...NAV, MEETING] : NAV).map((n) => (
           <button
             key={n.view}
             aria-current={view === n.view ? "page" : undefined}

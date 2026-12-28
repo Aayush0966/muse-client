@@ -84,10 +84,9 @@ fn store(app: &AppHandle) -> Result<Store, String> {
     Ok(Store::new(app.path().app_data_dir().map_err(|e| e.to_string())?.join("workflows")))
 }
 
-/// At start: the bundled workflows, and runs cut off when the app closed.
+/// At start: tidy runs cut off when the app closed.
 pub(crate) fn load(app: &AppHandle) {
     if let Ok(store) = store(app) {
-        store.seed();
         store.tidy();
     }
 }

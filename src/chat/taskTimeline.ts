@@ -11,6 +11,7 @@ export type Task = {
   reply?: { id: string; excerpt: string; done: boolean; number?: number };
   shared?: boolean;
   sharedReply?: boolean;
+  progress?: boolean;
 };
 
 const label = /^\s*(?:#{1,4}\s+)?(?:\*\*)?task\s+(\d+)\b(?:\*\*)?[\s.:–—-]*(?:\*\*)?\s*/i;
@@ -64,6 +65,12 @@ function makeTask(id: string, title: string, shared = false): Task {
 
 // A reply can target an earlier request. Untagged tool events have no parent
 // in the wire format, so show them once in a shared trail during overlap.
+// Message.done only means the text stream ended. An acknowledgement
+// does not finish the job, even when another prompt follows immediately.
+function inProgress(text: string) {
+  return /^(?:on it\b|working on (?:it|that)\b|(?:i['’]m|i am|i['’]ll|i will|let me)\s+(?:now\s+)?(?:check|look|run|start|work|rename|review|test|build|fix|investigat|updat|deploy|open|search|read|verify|compar))/i.test(text.trim().replace(/^[*#\s]+/, ""));
+}
+
 export function tasks(messages: Message[], steps: Step[], working: boolean): Task[] {
   const groups: Task[][] = [];
   const byRequest = new Map<string, Task[]>();
@@ -87,6 +94,7 @@ export function tasks(messages: Message[], steps: Step[], working: boolean): Tas
       const open = batch.filter(t => !t.reply?.done);
       const owner = batch[n - 1] ?? (batch.length === 1 ? batch[0] : !n && open.length === 1 ? open[0] : common());
       owner.steps.push(step);
+      if (step.state === "running" && owner.reply) owner.reply.done = false;
       continue;
     }
     const m = event.message;
@@ -107,7 +115,8 @@ export function tasks(messages: Message[], steps: Step[], working: boolean): Tas
       const targets = m.reply_to ? byRequest.get(m.reply_to) : batch;
       if (!targets?.length) continue;
       const bind = (task: Task, text: string, number?: number) => {
-        task.reply = { id: m.id, number, excerpt: text.trim().slice(0, 180) || "View reply", done: m.done };
+        task.progress = inProgress(text);
+        task.reply = { id: m.id, number, excerpt: text.trim().slice(0, 180) || "View reply", done: m.done && !task.progress };
       };
       const parts = sections(m.text);
       // A natural-language prompt can be divided by Muse's explicit headings.
@@ -129,16 +138,28 @@ export function tasks(messages: Message[], steps: Step[], working: boolean): Tas
         for (const p of parts) if (p.text.trim()) bind(targets[p.number - 1], p.text, p.number);
       } else {
         const open = targets.filter(t => !t.reply?.done);
+        const latest = open[open.length - 1];
+        if (latest && !latest.reply && open.slice(0, -1).every(t => t.progress)) {
+          bind(latest, m.text);
+          continue;
+        }
         bind(open.length === 1 ? open[0] : common(), m.text);
         if (open.length > 1 && m.done) for (const task of open) task.sharedReply = true;
       }
     }
   }
+  // The gateway can finish streaming a progress note while still running
+  // the latest request. Preserve earlier acknowledgements independently.
   if (working) {
     const open = batch.filter(t => !t.reply?.done);
-    if (open.length === 1) open[0].current = true;
-    else if (batch.length === 1) batch[0].current = true;
-    else if (!batch.length || (open.length && !open.some(t => t.steps.some(s => s.state === "running")))) common().current = true;
+    for (const task of open) {
+      task.current = !!task.progress || task.reply?.done === false || open.length === 1 ||
+        task.steps.some(s => s.state === "running");
+    }
+    const latest = batch[batch.length - 1];
+    if (latest && (batch.length === 1 || open.some(task => task.progress)) &&
+        !latest.reply?.number && !latest.steps.some(s => s.state === "failed")) latest.current = true;
+    if (!batch.length || (open.length > 1 && !open.some(t => t.current))) common().current = true;
   }
   return groups.reverse().flat();
 }

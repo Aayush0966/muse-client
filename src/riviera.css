@@ -2,7 +2,7 @@
 .app { --gutter: clamp(12px, 2.5vw, 48px); }
 .top { padding: 9px var(--gutter) 5px; gap: 12px; }
 .pill, .pill button, .button, .segmented, .segmented button { border-radius: 999px; }
-.pill { backdrop-filter: blur(24px); box-shadow: var(--glass-edge), var(--lift); }
+.pill {  box-shadow: var(--glass-edge), var(--lift); }
 .brand { gap: 8px; padding: 0 20px 0 14px; font: 24px var(--display); letter-spacing: -.04em; }
 .brand i, .bloom i { display: block; width: 31px; aspect-ratio: 1; background: var(--focus); mask: url("/scenes/bloom.svg") center / contain no-repeat; }
 .top-nav { margin-left: auto; }
@@ -16,7 +16,6 @@
 .finished { animation: arrive .35s ease-out; }
 .working-label { color: var(--soft); }
 @container (max-width: 1360px) {
-  .top-nav button:is([aria-label="Usage"],[aria-label="Board"]) > span { display: none; }
   .muse-name { display: none; }
 }
 @container (max-width: 1090px) {
@@ -51,7 +50,7 @@
 .now-board { padding-top: clamp(34px, 7vh, 86px); }
 .now-board:not(:has(.now-day)) { grid-template-columns: minmax(0, 1fr); max-width: 1020px; }
 .now-cards { gap: 18px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 272px), 1fr)); }
-.now-card { padding: 18px 20px; gap: 10px; border-radius: 22px; backdrop-filter: blur(24px); }
+.now-card { padding: 18px 20px; gap: 10px; border-radius: 22px;  }
 .now-gem { width: 44px; height: 44px; top: 14px; right: 16px; }
 .now-line { padding-right: 44px; font-size: 13px; margin-bottom: 0; }
 .now-card h2 { font-size: 23px; letter-spacing: -.035em; }
@@ -64,16 +63,16 @@
 }
 
 /* The same inset surface for screen-sized tools and settings. */
-.content > :is(.page, .chat-board, .desk, .meet-screen) {
+.content > :is(.page, .desk, .meet-screen) {
   margin: 10px var(--gutter) 20px;
   border-radius: var(--r-xl);
   background: var(--sheet, var(--glass));
-  backdrop-filter: blur(24px);
+
   box-shadow: var(--lift), var(--glass-edge);
   animation: arrive .25s ease-out;
 }
 .page-column, .page-column.with-sections { max-width: 1190px; padding-top: 32px; }
-.page-head h1, .chat-board h1, .desk-head h1 { letter-spacing: -.045em; }
+.page-head h1, .desk-head h1 { letter-spacing: -.045em; }
 .page-head h1 { font-size: 44px; }
 .group > h2 { letter-spacing: -.03em; }
 .group > h2 .segmented { font: 14px var(--sans); letter-spacing: normal; }
@@ -87,7 +86,7 @@
 .theme-card .theme-art .mark { --size: 42px; }
 .theme-card .theme-text strong { font-size: 20px; }
 @container (max-width: 850px) { .scenery { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-[data-scene] :is(.item, .board-grid article, .meet-card, .desk-side) { background: var(--raised); box-shadow: 0 0 0 1px var(--line); }
+[data-scene] :is(.item, .meet-card, .desk-side) { background: var(--raised); box-shadow: 0 0 0 1px var(--line); }
 [data-scene] .segmented button.on { background: var(--focus); color: var(--ink-on-hue); }
 [data-scene] .button.primary:not(:disabled) { color: var(--ink-on-hue); }
 
@@ -95,3 +94,11 @@
 .toolbar { background: var(--sheet, var(--glass)); border-radius: 16px 16px 0 0; }
 .page-tabs, .page-tabs button, .address { border-radius: 999px; }
 .page-tabs button[aria-selected=true] { background: var(--raised); box-shadow: var(--glass-edge); }
+.today-chats { width: min(100%, 1020px); margin-top: 16px; background: var(--raised); border-radius: 22px; padding: 14px 20px; box-shadow: var(--lift); }
+.today-chats h2 { font: 22px var(--title); margin-bottom: 6px; }
+.today-chats button { width: 100%; display: grid; grid-template-columns: 24px minmax(60px, 16%) 1fr auto; align-items: center; gap: 10px; padding: 10px; border-radius: 14px; }
+.today-chats button:hover { background: var(--soft-fill); }
+.today-chats :is(strong, span) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.today-chats small { color: var(--soft); font: 13px var(--sans); text-transform: capitalize; }
+.today-chats .working { color: var(--good); }
+.today-chats .waiting { color: var(--wait); }

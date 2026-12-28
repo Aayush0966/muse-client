@@ -435,11 +435,23 @@ function load(path: string): Promise<string> {
 const nearby = new IntersectionObserver(
   (entries) => {
     for (const entry of entries) {
-      if (!entry.isIntersecting) continue;
-      nearby.unobserve(entry.target);
       const img = entry.target as HTMLImageElement;
+      if (!entry.isIntersecting) {
+        // Keep the layout box, release decoded pixels and the file blob once
+        // a large image is well outside the reading window.
+        if (img.naturalWidth && img.naturalWidth * img.naturalHeight > 500_000) {
+          img.style.width = img.width + "px";
+          img.style.aspectRatio = img.naturalWidth + " / " + img.naturalHeight;
+          img.removeAttribute("src");
+          const path = img.dataset.path!;
+          const url = files.get(path);
+          files.delete(path);
+          url?.then(URL.revokeObjectURL, () => {});
+        }
+        continue;
+      }
       load(img.dataset.path!).then(
-        (url) => (img.src = url),
+        (url) => { if (img.isConnected && img.src !== url) img.src = url; },
         (e) => img.replaceWith(el("span", "missing", `Could not show ${img.alt}: ${e}`)),
       );
     }
@@ -526,6 +538,7 @@ function fileView(file: MuseFile): HTMLElement {
   caption.append(save);
   if (file.kind === "image") {
     const img = el("img");
+    img.decoding = "async";
     img.alt = file.name;
     img.addEventListener("load", () => {
       if (stuck) scroller.scrollTop = scroller.scrollHeight;
@@ -778,6 +791,9 @@ onViewerChange((shownTitle, dismissedTitle) => {
     dismissedArtifacts.set(dismissedTitle, art?.versions.length ?? 1);
   }
   syncActiveArtifactCards(shownTitle);
+  if (!shownTitle && view && document.body.classList.contains("activity-open")) {
+    drawActivity($("activity-list"), tasks(view.messages, view.activity ?? [], busyNow(view)), $("state-text").textContent ?? "");
+  }
 });
 
 function drawArtifactsMenu() {
@@ -978,7 +994,10 @@ const unfolded = new Set<string>();
     live iframes and players inside messages never reload. */
 function place(nodes: Node[]) {
   const keep = new Set<Node>(nodes);
-  for (const child of [...log.childNodes]) if (!keep.has(child)) child.remove();
+  for (const child of [...log.childNodes]) if (!keep.has(child)) {
+    if (child instanceof HTMLElement) child.querySelectorAll("img[data-path]").forEach(img => nearby.unobserve(img));
+    child.remove();
+  }
   let at = log.firstChild;
   for (const node of nodes) {
     if (node === at) at = at.nextSibling;
@@ -1280,7 +1299,10 @@ $("signin-web").addEventListener("click", (event) => {
 function render(toEnd = false) {
   if (!view) return;
   const atEnd = toEnd || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-  const fromBottom = scroller.scrollHeight - scroller.scrollTop;
+  // Only compensate for prepended history. Streaming below the viewport
+  // must never move someone reading an older answer.
+  const anchor = !atEnd && view.messages.length && log.firstElementChild;
+  const oldTop = anchor ? anchor.getBoundingClientRect().top : 0;
   pending = pending.filter(
     (p) =>
       !view!.messages.some(
@@ -1319,7 +1341,9 @@ function render(toEnd = false) {
   paintComposer();
   const doing = line?.text ?? "";
   drawLog(view.messages, view.activity ?? [], view.more, busy, doing, work.since);
-  drawActivity($("activity-list"), tasks(view.messages, view.activity ?? [], busy), doing);
+  if (document.body.classList.contains("activity-open") && !document.body.classList.contains("viewer-open")) {
+    drawActivity($("activity-list"), tasks(view.messages, view.activity ?? [], busy), doing);
+  }
   const out = view.connection === "signed_out" || view.connection === "expired";
   const empty = $("empty");
   empty.hidden = out || busy || view.messages.length > 0 || pending.length > 0;
@@ -1336,7 +1360,10 @@ function render(toEnd = false) {
   if (view.connection === "offline" && view.error) problem(view.error);
   else if ($("problem").textContent === lastError) problem(null);
   lastError = view.error;
-  scroller.scrollTop = atEnd ? scroller.scrollHeight : scroller.scrollHeight - fromBottom;
+  if (atEnd) scroller.scrollTop = scroller.scrollHeight;
+  else if (anchor && anchor.isConnected && anchor !== log.firstElementChild) {
+    scroller.scrollTop += anchor.getBoundingClientRect().top - oldTop;
+  }
   seek();
 }
 /** A search result to scroll to once its chat is loaded. */
@@ -1362,6 +1389,7 @@ function seek() {
 }
 
 const chats = createChats(
+  label,
   () => view?.session ?? null,
   (session, id) => {
     wanted = id ? { session, id, tries: 0 } : null;
@@ -1474,6 +1502,10 @@ function show(next: View) {
     pageCounts = null;
     dismissedArtifacts.clear();
     closeViewer(false);
+    nearby.disconnect();
+    widgetStates.clear();
+    unfolded.clear();
+    dayNodes.clear();
     drawn.clear();
     liveFrames.clear();
     stepNodes.clear();
@@ -1944,6 +1976,7 @@ $("older").addEventListener("click", () => void invoke("get_history").catch(prob
 function showActivity(open: boolean) {
   document.body.classList.toggle("activity-open", open);
   $("activity-toggle").setAttribute("aria-expanded", String(open));
+  if (open && view) render();
 }
 const activityChoice = () => localStorage.getItem("muse.activity");
 const roomy = window.matchMedia("(min-width: 820px)");
@@ -2073,7 +2106,24 @@ callEnd.addEventListener("click", (event) => {
 
 void listen<CallView | null>("call://state", (event) => renderCall(event.payload), { target });
 void invoke<CallView | null>("call_state").then(renderCall).catch(() => {});
-void listen<View>("chat://state", (event) => show(event.payload), { target });
+// State events are full snapshots. Coalesce bursts, but apply a session
+// switch immediately so the composer always targets the visible session.
+let queued: View | null = null;
+let paintFrame = 0;
+void listen<View>("chat://state", ({ payload }) => {
+  if (!view || payload.session !== view.session) {
+    queued = null;
+    show(payload);
+    return;
+  }
+  queued = payload;
+  if (!paintFrame) paintFrame = requestAnimationFrame(() => {
+    paintFrame = 0;
+    const next = queued;
+    queued = null;
+    if (next) show(next);
+  });
+}, { target });
 void listen("chat://compose", () => void join().catch(problem), { target });
 void listen("chat://toggle-mic", () => toggleDictation(), { target });
 void listen<Parameters<typeof heard>[0]>("dictation://text", (event) => heard(event.payload), { target });
@@ -2089,6 +2139,10 @@ void listen<string | null>(
     pageCounts = null;
     dismissedArtifacts.clear();
     closeViewer(false);
+    nearby.disconnect();
+    widgetStates.clear();
+    unfolded.clear();
+    dayNodes.clear();
     drawn.clear();
     liveFrames.clear();
     stepNodes.clear();

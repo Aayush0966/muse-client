@@ -127,6 +127,10 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
     if (mine !== reads || !next) return;
     // An empty new page is nothing to look at.
     pages = next.filter((p) => shortUrl(p.url) || p.shown);
+    if (look && look.tab !== main()?.tab_id) {
+      URL.revokeObjectURL(look.url);
+      look = null;
+    }
     draw();
     window.clearTimeout(timer);
     const left = pages.filter((p) => p.working_ms_left > 0).map((p) => p.working_ms_left);
