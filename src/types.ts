@@ -94,7 +94,7 @@ export type RelayView = {
   status: { state: "off" | "connecting" | "connected" | "disconnected"; since: number; error: string | null; calls: number };
 };
 /** `chat` is the open Muse's chat or page tab; the rest are drawn here. */
-export type View = "now" | "chat" | "meetings" | "workflows" | "usage" | "settings" | "debug";
+export type View = "board" | "now" | "chat" | "meetings" | "workflows" | "usage" | "settings" | "debug";
 /** A longer task a Muse finished (tabs.rs). */
 export type Finished = { account: string; title: string | null; at: number };
 // Mirrors State in src-tauri/src/update.rs.

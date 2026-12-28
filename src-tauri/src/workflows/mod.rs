@@ -430,6 +430,12 @@ async fn aside<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send +
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
+// The palette needs neither run history nor input values.
+#[tauri::command]
+pub(crate) async fn workflow_titles(app: AppHandle) -> Result<Vec<(String, String)>, String> {
+    aside(move || Ok(store(&app)?.list().into_iter().map(|flow| (flow.id, flow.name)).collect())).await
+}
+
 #[tauri::command]
 pub(crate) async fn workflow_list(app: AppHandle) -> Result<Vec<Listed>, String> {
     aside(move || {

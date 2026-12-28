@@ -491,6 +491,8 @@ impl Account {
     }
 
     fn publish(&self, app: &AppHandle) {
+        // Only invalidate. Reply text stays inside the main window's on-demand snapshot.
+        let _ = app.emit_to(EventTarget::webview("main"), "desk://changed", ());
         let target = EventTarget::webview(crate::webview_label(&self.id));
         let _ = app.emit_to(target, "chat://state", self.snapshot(app));
         if let Some((phase, since, activity, name)) = self.change(|t| account_status(t, Instant::now())) {
@@ -2912,6 +2914,77 @@ pub(crate) async fn chat_sessions(app: AppHandle, webview: tauri::Webview) -> st
     Ok(Value::Array(sessions))
 }
 
+fn desk_rows(t: &mut Track, previews: bool) -> Vec<Value> {
+    let now = ops::now_ms();
+    let mut rows = Vec::new();
+    for tab in tabs(t, Instant::now()) {
+        if tab.temporary { continue; }
+        let mut row = json!({"session": tab.session, "title": tab.title, "phase": tab.phase, "unread": tab.unread});
+        if previews {
+            let messages = if tab.active {
+                Some(&t.view.messages)
+            } else {
+                t.chats.get(&tab.session).map(|chat| &chat.messages)
+            };
+            let reply = messages.and_then(|list| list.iter().rev().find(|m| m.role == "assistant" && !m.text.is_empty()));
+            let draft = t.drafts.iter().rev().find(|d| d.session == tab.session && !d.text.is_empty()
+                && (d.done || progress::draft_live(d, now))
+                && !before_stop(t, &apptools::key(tab.session.as_deref()), d.at_ms));
+            let latest = reply.map(|m| (m.at_ms, &m.text)).into_iter()
+                .chain(draft.map(|d| (d.at_ms, &d.text))).max_by_key(|(at, _)| *at);
+            if let Some((at, text)) = latest {
+                let mut chars = text.chars();
+                let mut excerpt: String = chars.by_ref().take(1200).collect();
+                if chars.next().is_some() { excerpt.push('…'); }
+                row["reply"] = json!(excerpt);
+                row["at"] = json!(at);
+            }
+        }
+        rows.push(row);
+    }
+    if !previews {
+        for (session, title) in &t.titles {
+            if session.is_some() && !t.open.contains(session) && session != &t.view.session
+                && !session.as_ref().is_some_and(|s| t.temp.contains(s)) {
+                rows.push(json!({"session": session, "title": title}));
+            }
+        }
+    }
+    rows
+}
+
+#[tauri::command]
+pub(crate) async fn desk_chats(app: AppHandle, previews: bool) -> Value {
+    let state = app.state::<Light>();
+    let Ok(accounts) = state.0.lock() else { return json!({}) };
+    let live = accounts.clone();
+    drop(accounts);
+    let mut result = json!({});
+    for (id, agent) in live {
+        if signed_in(&id) {
+            result[id.as_str()] = Value::Array(agent.change(|t| desk_rows(t, previews)).unwrap_or_default());
+        }
+    }
+    result
+}
+
+#[tauri::command]
+pub(crate) async fn desk_switch(app: AppHandle, id: String, session: Option<String>) -> std::result::Result<(), String> {
+    let agent = account(&app, &id).map_err(text)?;
+    let changed = agent.change(|t| {
+        if session.as_ref().is_some_and(|s| t.temp.contains(s))
+            || !(t.open.contains(&session) || t.titles.contains_key(&session) || session == t.view.session) {
+            return false;
+        }
+        switch(t, session);
+        true
+    });
+    if changed != Some(true) { return Err("Chat is no longer available".into()); }
+    agent.publish(&app);
+    agent.wake.notify_one();
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn chat_switch(
     app: AppHandle,
@@ -4355,6 +4428,30 @@ mod tests {
         assert_eq!(track.view.session, None, "closing the shown tab shows the next open chat");
         close(&mut track, &None);
         assert_eq!(track.open, vec![None], "the last open chat stays");
+    }
+
+    #[test]
+    fn desk_previews_are_bounded_private_and_do_not_mark_chats_read() {
+        let side = Some("side".to_string());
+        let temp = Some("private".to_string());
+        let mut track = Track { open: vec![None, side.clone(), temp.clone()], ..Track::default() };
+        track.temp.insert("private".into());
+        track.titles.insert(temp, "Secret".into());
+        track.titles.insert(Some("closed".into()), "Closed chat".into());
+        let mut chat = ChatState::default();
+        chat.unread = true;
+        let mut reply = message(1, "assistant", true);
+        reply.text = "é".repeat(1300);
+        chat.messages = vec![reply, message(2, "user", true)];
+        track.chats.insert(side.clone(), chat);
+        let board = desk_rows(&mut track, true);
+        assert_eq!(board.len(), 2);
+        assert_eq!(board[1]["reply"].as_str().unwrap().chars().count(), 1201);
+        assert!(track.chats[&side].unread);
+        assert!(track.view.session.is_none());
+        let palette = desk_rows(&mut track, false);
+        assert_eq!(palette.len(), 3);
+        assert!(palette.iter().all(|row| row.get("reply").is_none() && row["title"] != "Secret"));
     }
 
     #[test]
