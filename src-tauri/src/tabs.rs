@@ -390,12 +390,29 @@ pub(crate) fn watching(app: &AppHandle, id: &str) -> bool {
         && super::in_view(app, &account, id)
 }
 
+/// An explicit stop must not turn the next idle samples into a completion.
+pub(crate) fn cancel_completion(app: &AppHandle, id: &str) {
+    with(app, |inner| {
+        if let Some(tab) = inner.tabs.get_mut(id) {
+            tab.web_since = None;
+            tab.idle_samples = 0;
+        }
+    });
+}
+
 fn sample_attention(app: &AppHandle, id: &str, phase: crate::gateway::progress::Phase) {
-    let (finished, name) = with(app, |inner| {
+    let (finished, settled, name) = with(app, |inner| {
         let tab = inner.tabs.entry(id.to_string()).or_default();
-        (track(tab, phase, Instant::now()), tab.muse_name.clone())
+        let was_busy = tab.web_since.is_some();
+        let finished = track(tab, phase, Instant::now());
+        let settled = was_busy && tab.web_since.is_none() && matches!(phase, crate::gateway::progress::Phase::Idle);
+        (finished, settled, tab.muse_name.clone())
     })
-    .unwrap_or((false, None));
+    .unwrap_or((false, false, None));
+    if settled {
+        // Short tasks deserve the same in-app checkmark without a desktop notification.
+        let _ = app.emit_to(tauri::EventTarget::webview("main"), "app://settled", id);
+    }
     if finished {
         // The Now screen lists what was finished today.
         let task = super::gateway::service::last_request(app, id);

@@ -84,7 +84,7 @@ impl Settings {
 }
 
 fn default_theme() -> String {
-    "tourmaline".to_string()
+    "riviera".to_string()
 }
 
 impl Default for Settings {

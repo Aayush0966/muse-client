@@ -51,7 +51,10 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
       img.alt = "";
       img.hidden = look?.tab !== p.tab_id;
       if (!img.hidden) img.src = look!.url;
-      window.append(img);
+      const state = p.attention ? "Needs you" : p.takeover ? "You have control" : p.shown ? "Open beside chat" : "Muse is browsing";
+      const caption = el("span", "browser-state", state);
+      if (img.hidden) window.append(el("span", "browser-host", hostOf(p) || nameOf(p)));
+      window.append(img, caption);
       main.append(window);
     }
     const words = el("span", "page-words");
@@ -72,7 +75,7 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
   }
 
   /** The page worth a look: one that needs the user, else the one Muse is in. */
-  const main = () => pages.find((p) => p.attention) ?? pages.find((p) => actionOf(p));
+  const main = () => pages.find(p => p.attention) ?? pages.find(p => actionOf(p)) ?? pages.find(p => p.working || p.shown);
 
   function draw() {
     const key = JSON.stringify([pages, all, look?.url]);
@@ -92,6 +95,8 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
       });
       root.append(more);
     }
+    const label = document.getElementById("activity-label");
+    if (label) label.textContent = first ? "Browser" : "Activity";
     badge.hidden = !first;
     badge.classList.toggle("wait", !!first?.attention);
   }
@@ -103,7 +108,7 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
     looking = true;
     try {
       const bytes = await invoke<ArrayBuffer>("chat_page_look", { tabId: first.tab_id });
-      if (!bytes?.byteLength) return;
+      if (!bytes?.byteLength || main()?.tab_id !== first.tab_id) return;
       const old = look?.url;
       look = { tab: first.tab_id, url: URL.createObjectURL(new Blob([bytes])) };
       draw();

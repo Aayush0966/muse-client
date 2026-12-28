@@ -39,7 +39,7 @@ export function passing(m: Said): boolean {
   if (m.role !== "assistant" || m.tool_result !== null || m.push || m.card || m.html !== null) return false;
   if (m.files.length || m.choices.length || m.voices.length) return false;
   const text = m.text.trim();
-  return !!text && text.length <= NOTE_CHARS && !text.includes("?") && !/\n\s*\n|```|^\s*(#|[-*] |\d+\. |>|\|)/m.test(text);
+  return !!text && !/^task\s+\d+/im.test(text) && text.length <= NOTE_CHARS && !text.includes("?") && !/\n\s*\n|```|^\s*(#|[-*] |\d+\. |>|\|)/m.test(text);
 }
 
 /** A note as plain words: no emphasis marks, links by their name. */

@@ -8,6 +8,8 @@ import { extractPaletteFromImageFile, wallpaperCssRules, type WallpaperTheme } f
 
 export type { WallpaperTheme };
 
+export const SCENES = ["Riviera", "Kyoto", "Lofoten", "Dolomites", "Namib", "Phewa", "Linen", "Slate"];
+export const sceneOf = (theme: string) => SCENES.find(s => s.toLowerCase() === theme.replace(/-dark$/, ""));
 export const THEMES = [
   { id: "tourmaline", label: "Tourmaline", about: "Rose, pearl and fresh green" },
   { id: "ruby", label: "Ruby", about: "Deep ruby, blush and pearl" },
@@ -27,7 +29,8 @@ const WALLPAPER_STYLE_ID = "muse-wallpaper-theme";
 
 /** The theme to paint for a saved choice. One from an older version, which no
     longer exists, becomes the default (default_theme in agents.rs). */
-export const themeOf = (saved: string | null | undefined) => (THEMES.find((t) => t.id === saved) ?? THEMES[0]).id;
+export const themeOf = (saved: string | null | undefined) =>
+  saved && (sceneOf(saved) || THEMES.some(t => t.id === saved)) ? saved : "riviera";
 
 export function loadWallpaperTheme(): WallpaperTheme | null {
   try {
@@ -92,6 +95,7 @@ function paint() {
     // The defaults will do until the settings load.
   }
   document.documentElement.dataset.theme = themeOf(theme);
+  document.documentElement.toggleAttribute("data-scene", !!sceneOf(themeOf(theme)));
   document.documentElement.dataset.density = compact ? "compact" : "comfortable";
   applyWallpaperTheme(loadWallpaperTheme());
 }

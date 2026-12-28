@@ -1,3 +1,4 @@
+@import "./scenes.css";
 /* The three gemstone themes (DESIGN.md). The only place colours, artwork,
    radii and fonts live. Settings > Themes sets data-theme on <html> in the app
    window, every chat, new tabs and quick ask. data-theme also works on any
@@ -291,4 +292,44 @@ button:disabled, select:disabled { cursor: not-allowed; opacity: 0.4; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
+
+/* Shared by the shell, conversation, browser and Quick Ask webviews. */
+[data-theme][data-scene] {
+  --sans: "DM-Sans", system-ui, sans-serif;
+  --display: Fraunces, Georgia, serif;
+  --display-weight: 400; --track: -.05em;
+  --title: var(--display); --title-weight: 400;
+  --r: 16px; --r-s: 10px; --r-l: 20px; --r-xl: 26px;
+  --bright: var(--text); --faint: var(--soft);
+  --high: color-mix(in srgb, var(--text) 10%, var(--raised));
+  --line: color-mix(in srgb, var(--text) 11%, transparent);
+  --edge: color-mix(in srgb, var(--text) 22%, transparent);
+  --soft-fill: color-mix(in srgb, var(--text) 7%, transparent);
+  --well: color-mix(in srgb, var(--text) 6%, var(--panel));
+  --glass: color-mix(in srgb, var(--raised) 91%, transparent);
+  --sheet: color-mix(in srgb, var(--canvas) 95%, transparent);
+  --scrim: rgba(12, 24, 39, .48);
+  --glass-edge: inset 0 0 0 1px color-mix(in srgb, var(--raised) 62%, var(--edge));
+  --lift: 0 8px 32px -14px rgba(12, 24, 39, .28), 0 1px 4px rgba(12, 24, 39, .05);
+  --prime-1: var(--focus); --prime-2: var(--focus); --prime-3: var(--focus);
+  --prime-edge: 0 2px 4px #12223312;
+  --muse-4: var(--good); --muse-5: var(--muse-2); --muse-6: var(--muse-1);
+  --wait: color-mix(in srgb, var(--muse-2) 76%, var(--text));
+  --blend: linear-gradient(90deg, var(--focus), var(--muse-2), var(--good));
+  --bubble: color-mix(in srgb, var(--focus) 10%, var(--canvas));
+  --sky: linear-gradient(var(--panel), var(--canvas));
+  --silk: var(--scene); --valley: var(--scene);
+  --veil: linear-gradient(var(--soft-fill), transparent);
+  --aura: var(--scene) center var(--horizon) / max(100vw, 202vh) auto no-repeat, var(--canvas);
+  --ribbon: url("/scenes/bloom.svg"); --gem-1: var(--ribbon); --gem-2: var(--ribbon);
+}
+[data-scene] .mark:not(:has(img), .theme-art .mark) {
+  background: var(--hue);
+  mask: url("/scenes/bloom.svg") center / contain no-repeat;
+}
+[data-scene] :is(.meet-ribbon, .now-gem:not(:has(img))) {
+  background: var(--focus);
+  mask: url("/scenes/bloom.svg") center / contain no-repeat;
+  filter: none;
 }

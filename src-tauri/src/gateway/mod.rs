@@ -8,6 +8,7 @@ pub mod conn;
 mod dictation;
 pub mod error;
 pub mod login;
+mod open_tabs;
 pub mod ops;
 pub(crate) mod progress;
 pub mod proto;

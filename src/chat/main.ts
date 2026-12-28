@@ -13,7 +13,8 @@ import { createChats, type ChatTab } from "./chats";
 import { copyButton, copyText, el, linksIn, markdown, setRunner } from "./markdown";
 import { createMentions, type Mention } from "./mention";
 import { createPicker } from "./picker";
-import { drawActivity, startClock, tasks } from "./activity";
+import { drawActivity, startClock } from "./activity";
+import { addTask, separateAnswers, tasks } from "./taskTimeline";
 import { idleWork, onEvent, onTick, statusLine, type WorkState } from "./working";
 import { canRun, run } from "./run";
 import { fileFeed, type FrameActions, framesIn, isSubmit, type Keep, type LiveFrameEl, LiveText, liveFrame, usesNetwork } from "./sandbox";
@@ -304,6 +305,8 @@ async function send(
       files: attached.map(({ name, mime, data }) => ({ name, mime, data })),
       mentions,
     });
+    const status = pendingNodes.get(entry)?.querySelector('[role="status"]');
+    if (status) status.textContent = "Sent · waiting for chat sync";
     return true;
   } catch (e) {
     pending = pending.filter((p) => p !== entry);
@@ -872,13 +875,18 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
       // Only an assistant message may carry widget blocks; a user's message,
       // a quote and a tool result never reach this branch. A block still
       // being written shows as code until it is complete.
-      body.append(markdown(message.text, open, (index, source, complete, lang, info) => liveBlock(message, answer, index, source, complete, lang, info)));
+      body.append(markdown(separateAnswers(message.text), open, (index, source, complete, lang, info) => liveBlock(message, answer, index, source, complete, lang, info)));
     }
     else body.textContent = message.text;
     links = linksIn(body);
     node.append(body);
   }
   for (const file of message.files) node.append(fileView(file));
+  if (message.role === "user" && message.files.length) {
+    const sent = el("span", "file-sent", "✓ Sent to Muse");
+    sent.title = "Attachment appears in the conversation history";
+    node.append(sent);
+  }
   if (message.card) node.append(cardView(message.card));
   if (message.html !== null) {
     // Interactive HTML: scripts run in a sandbox with no access to the
@@ -1091,7 +1099,9 @@ function sendingView(entry: Pending): HTMLElement {
       node.append(img);
     } else node.append(el("span", "note", `${file.name} · ${size(file.size)}`));
   }
-  node.append(el("span", "note", entry.files.length ? "Uploading…" : "Sending…"));
+  const status = el("span", "note", entry.files.length ? "Uploading…" : "Sending…");
+  status.setAttribute("role", "status");
+  node.append(status);
   return node;
 }
 
@@ -1309,8 +1319,7 @@ function render(toEnd = false) {
   paintComposer();
   const doing = line?.text ?? "";
   drawLog(view.messages, view.activity ?? [], view.more, busy, doing, work.since);
-  const asks = view.messages.filter((m) => m.role === "user" && m.tool_result === null && m.at_ms);
-  drawActivity($("activity-list"), tasks(asks, view.activity ?? [], busy), doing);
+  drawActivity($("activity-list"), tasks(view.messages, view.activity ?? [], busy), doing);
   const out = view.connection === "signed_out" || view.connection === "expired";
   const empty = $("empty");
   empty.hidden = out || busy || view.messages.length > 0 || pending.length > 0;
@@ -1786,6 +1795,14 @@ box.addEventListener("keydown", (event) => {
 });
 
 const composer = $<HTMLFormElement>("composer");
+$("add-task").onclick = () => {
+  box.value = addTask(box.value);
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  keepDraft();
+  grow();
+};
+
 composer.addEventListener("submit", (event) => {
   event.preventDefault();
   if (dictating) {
@@ -1796,6 +1813,11 @@ composer.addEventListener("submit", (event) => {
     micState();
   }
   const text = box.value.trim();
+  if (/^Task \d+:[ \t]*$/im.test(text) && !text.includes("```")) {
+    problem("Fill in each task or remove the empty line.");
+    box.focus();
+    return;
+  }
   if (!attachments.ready || (!text && !attachments.count && !mentions.count)) return;
   const target = replyTo?.id ?? null;
   const cited = quoted;

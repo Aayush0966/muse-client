@@ -155,6 +155,7 @@ struct Track {
     main_session_id: Option<String>,
     /// Whether `sessions.list` has populated `main_session_id` and thread titles.
     sessions_primed: bool,
+    layout: super::open_tabs::Layout,
     /// Whether an automatic decision succeeded, until Muse drops the approval.
     approval_attempts: HashMap<String, bool>,
     /// Text waiting to appear in the message box.
@@ -323,6 +324,7 @@ fn account(app: &AppHandle, id: &str) -> Result<Arc<Account>> {
         track: Mutex::new(Track {
             view: View { account: id.to_string(), connection: "connecting", work_mode, approval_mode, ..View::default() },
             open: vec![None],
+            layout: kept(id, "open-tabs.json"),
             limit: PAGE_SIZE,
             log: saved_activity(id),
             memory,
@@ -491,6 +493,17 @@ impl Account {
     }
 
     fn publish(&self, app: &AppHandle) {
+        // Serialize changes in tab order. Never overwrite the saved workspace
+        // with the initial main-only view while the gateway reconnects.
+        self.change(|t| {
+            if t.sessions_primed && !self.stopped.load(Ordering::Relaxed) {
+                let next = super::open_tabs::Layout::capture(t.layout.vm(), &t.open, &t.view.session, &t.temp);
+                if next != t.layout {
+                    keep(&self.id, "open-tabs.json", &next);
+                    t.layout = next;
+                }
+            }
+        });
         // Only invalidate. Reply text stays inside the main window's on-demand snapshot.
         let _ = app.emit_to(EventTarget::webview("main"), "desk://changed", ());
         let target = EventTarget::webview(crate::webview_label(&self.id));
@@ -1176,13 +1189,52 @@ async fn refresh_background(app: &AppHandle, account: &Account) {
 
 async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
     let mut gateway = account.gateway(app).await?;
-    let (session, limit, named, need_sessions) = account
-        .change(|t| (t.view.session.clone(), t.limit, t.view.name.is_some(), !t.sessions_primed))
+    // Resolve the saved selection before loading history, including untitled
+    // chats. A failed listing is retried and leaves the on-disk layout intact.
+    if account.change(|t| !t.sessions_primed) == Some(true) {
+        if let Ok(reply) = gateway.call("sessions.list", json!({})).await {
+            if let Some(sessions) = reply["sessions"].as_array() {
+                account.change(|t| {
+                    if t.sessions_primed || account.stopped.load(Ordering::Relaxed) { return; }
+                    let mut available = HashSet::new();
+                    for entry in sessions {
+                        let Some(id) = entry["session_id"].as_str() else { continue };
+                        if entry["is_thread"] == false {
+                            learn_main_session(t, id.to_string());
+                        } else if entry["is_thread"] == true && entry["archived"] != true {
+                            available.insert(id.to_string());
+                            if let Some(title) = entry["title"].as_str().filter(|s| !s.is_empty()) {
+                                t.titles.insert(Some(id.to_string()), title.to_string());
+                            }
+                        }
+                    }
+                    let layout = t.layout.restore(&gateway.vm, &available, &t.temp);
+                    // A deep link or an explicit switch during startup wins.
+                    if t.open == [None] && t.view.session.is_none() && t.sent.is_none() {
+                        switch(t, layout.active.clone());
+                        t.open = layout.open.clone();
+                        t.chats.retain(|id, _| t.open.contains(id));
+                    }
+                    if layout != t.layout {
+                        keep(&account.id, "open-tabs.json", &layout);
+                    }
+                    t.layout = layout;
+                    t.sessions_primed = true;
+                });
+                account.publish(app);
+            }
+        }
+    }
+    let (mut session, limit, named) = account
+        .change(|t| (t.view.session.clone(), t.limit, t.view.name.is_some()))
         .ok_or_else(|| Error::failed("chat", "state unavailable"))?;
     let (messages, newest) = match ops::history(&gateway, session.as_deref(), limit).await {
         // The side chat was deleted somewhere else.
         Err(e) if e.kind == Kind::Status(404) && session.is_some() => {
-            account.change(|t| switch(t, None));
+            if let Some(deleted) = session.take() {
+                account.change(|t| remove_deleted_session(t, &deleted));
+                account.publish(app);
+            }
             ops::history(&gateway, None, limit).await?
         }
         // The Muse computer is asleep or restarting: the tunnel stays open
@@ -1206,41 +1258,8 @@ async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
             Err(_) => None,
         }
     };
-    // Learn main_session_id and existing thread titles once on startup before
-    // `chat.subscribe` opens, so session-scoped events never mis-route to main.
-    let sessions_info = if need_sessions {
-        match gateway.call("sessions.list", json!({})).await {
-            Ok(reply) => {
-                let list = reply["sessions"].as_array().into_iter().flatten();
-                let main = list.clone().find_map(|s| {
-                    (s["is_thread"] == false).then(|| s["session_id"].as_str()).flatten().map(String::from)
-                });
-                let titles: Vec<(String, String)> = list
-                    .filter(|s| s["archived"] != Value::Bool(true) && s["is_thread"] == Value::Bool(true))
-                    .filter_map(|s| {
-                        let id = s["session_id"].as_str()?;
-                        let title = s["title"].as_str().filter(|t| !t.is_empty())?;
-                        Some((id.to_string(), title.to_string()))
-                    })
-                    .collect();
-                Some((main, titles))
-            }
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
     let fresh = account
         .change(|t| {
-            if let Some((main, titles)) = sessions_info {
-                t.sessions_primed = true;
-                if let Some(main_id) = main {
-                    learn_main_session(t, main_id);
-                }
-                for (id, title) in titles {
-                    t.titles.insert(Some(id), title);
-                }
-            }
             // The user switched chats while this was loading.
             if t.view.session != session {
                 return Vec::new();
@@ -1487,7 +1506,13 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
         if stopped(&account) {
             break;
         }
+        let mut request = request;
+        let task = apptools::take_task(&mut request);
         let (title, detail) = apptools::describe(Some(&app), &request);
+        let title = match task {
+            Some(number) => format!("Task {number}: {title}"),
+            None => title,
+        };
         let mut entry = Activity {
             id: format!("app-{}", &super::conn::request_id()[..12]),
             session: session.clone(),
@@ -2616,6 +2641,7 @@ pub(crate) async fn stop_session(
         }
         t.log_dirty = true;
     });
+    crate::tabs::cancel_completion(app, id);
     account.publish(app);
     crate::pill::sync_accounts(app);
     account.wake.notify_one();
@@ -2879,7 +2905,6 @@ pub(crate) async fn chat_sessions(app: AppHandle, webview: tauri::Webview) -> st
         .collect();
     let sessions: Vec<Value> = account
         .change(|t| {
-            t.sessions_primed = true;
             if let Some(main_id) = main {
                 learn_main_session(t, main_id);
             }

@@ -60,3 +60,7 @@ footer button { display: inline-flex; align-items: center; gap: 8px; height: 40p
 #ask:hover:not(:disabled) { filter: brightness(1.08); }
 #ask:disabled { background: var(--soft-fill); box-shadow: none; color: var(--faint); opacity: 1; }
 textarea:focus-visible { outline: none; }
+
+.quick { background: var(--sheet, var(--glass)); padding: 18px 22px; }
+.muse { border-radius: 999px; }
+.muse[aria-checked=true] { background: var(--raised); color: var(--focus); }

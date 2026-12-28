@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import "./fonts";
 import "./App.css";
+import "./riviera.css";
 import { Avatars, Favicon, Mark } from "./components/bits";
 import { Icon } from "./components/icons";
 import { Board } from "./views/Board";
@@ -93,7 +94,8 @@ export default function App() {
   const [shell, setShell] = useState<ShellState>(initialState);
   const { accounts, activeId } = shell;
   const [tabs, setTabs] = useState<TabStatus[]>([]);
-  const [view, setView] = useState<View>("now");
+  const [view, setView] = useState<View>(() => localStorage.getItem("muse-client.last-view") === "chat" ? "chat" : "now");
+  useEffect(() => { localStorage.setItem("muse-client.last-view", view); }, [view]);
   const [pins, setPins] = useState<string[]>([]);
   const [palette, setPalette] = useState(false);
   const [section, setSection] = useState("look");

@@ -1194,3 +1194,72 @@ body.viewer-full #viewer { width: 100vw !important; }
   .approval dl { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   #call-card { right: 10px; bottom: 10px; }
 }
+
+/* Match the inset workspace to the shell above the webview. */
+body { --activity-width: clamp(338px, 28vw, 434px); --inset: clamp(10px, 2.5vw, 48px); }
+[data-scene] body::before { background-size: max(100vw, calc(202vh + 130px)) auto; }
+body::after {
+  content: ""; position: fixed; z-index: -1; inset: 9px var(--inset) 15px;
+  background: var(--sheet, var(--glass)); border-radius: var(--r-xl);
+  backdrop-filter: blur(25px); box-shadow: var(--glass-edge), var(--lift);
+}
+body { padding-block: 9px 15px; padding-left: var(--inset); }
+body:not(.activity-open, .viewer-open) { padding-right: var(--inset); }
+@media (min-width: 820px) {
+  body.activity-open:not(.viewer-open)::after { right: calc(var(--activity-width) + var(--activity-gap) * 2); }
+  body.activity-open:not(.viewer-open) { padding-right: calc(var(--activity-width) + var(--activity-gap) * 2); }
+}
+@media (min-width: 1000px) {
+  body.viewer-open::after { right: var(--viewer-width, min(900px, 52vw)); }
+}
+header { border-bottom: 1px solid var(--line); padding-inline: 20px; }
+header .mark { --size: 38px; filter: none; }
+header .thread { inset: auto 12px 0; }
+.who h1 { font: 700 18px var(--sans); letter-spacing: -.035em; }
+.tools { box-shadow: none; background: transparent; }
+.tools, .picker-button, .icon, #send, .chat-tab, #state { border-radius: 999px; }
+main > *, #approvals, footer { max-width: 966px; }
+article.assistant > .body { font-size: 18px; line-height: 1.65; max-width: 82ch; }
+article.user > .body { font-size: 17px; border-radius: 22px; }
+.body h3 { font: 400 26px/1.25 var(--display); letter-spacing: -.035em; }
+.body h3:not(:first-child) { border-top: 1px solid var(--line); padding-top: 18px; }
+.file-sent { color: var(--good); font-size: 13px; }
+#composer { background: var(--raised); border-radius: 24px; }
+#composer textarea { font-size: 17px; }
+#composer:focus-within { box-shadow: inset 0 0 0 1px var(--edge), var(--lift); }
+#add-task { padding: 0 10px; height: 34px; border-radius: 20px; font-size: 14px; color: var(--focus); white-space: nowrap; }
+#add-task:hover { background: var(--soft-fill); }
+@container composer (max-width: 720px) { #add-task span { display: none; } }
+#chat-tabs { margin: 0 16px; padding: 10px 4px; border-bottom: 1px solid var(--line); }
+.chat-tab[aria-current=true] { background: var(--raised); color: var(--focus); box-shadow: var(--lift); }
+#activity { background: var(--sheet, var(--glass)); backdrop-filter: blur(24px); bottom: 15px; }
+#activity h2 { font-size: 26px; letter-spacing: -.04em; }
+.task { position: relative; margin-bottom: 10px; border: 1px solid var(--line); }
+.task[open] { background: var(--raised); padding-bottom: 10px; }
+.task-head { gap: 5px; padding: 12px; }
+.task-head b { font-size: 15px; }
+.task-head b::before { content: "›"; display: inline-block; margin-right: 8px; color: var(--focus); }
+.task[open] .task-head b::before { transform: rotate(90deg); }
+.task.done .task-state { color: var(--good); }
+.task-progress { display: block; margin: 0 12px 10px; width: calc(100% - 24px); height: 4px; accent-color: var(--focus); }
+.task-answer { display: block; margin: 6px 10px; padding: 10px 12px; border-radius: 13px; width: calc(100% - 20px); background: var(--panel); overflow-wrap: anywhere; }
+.task-answer:hover { color: var(--focus); }
+#activity .step { border-left: 1px solid var(--edge); margin: 0 10px; }
+#activity .page-look { background: var(--panel); }
+.page-card.featured { border-radius: 18px; border: 1px solid var(--edge); }
+.page-card.featured .page-main { padding: 6px; }
+.page-card.featured .page-look { border-radius: 14px; }
+#chats-menu.chats-popover, #viewer, .approval, .artifact-card, .question { border-radius: var(--r-l); }
+@media (max-width: 819px) {
+  body { --inset: 8px; }
+  header { padding-inline: 10px; }
+  main { padding-inline: 14px; }
+  article.assistant > .body { font-size: 16.5px; }
+}
+.browser-state { position: absolute; top: 10px; left: 10px; background: var(--raised); color: var(--focus); font-size: 12px; font-weight: 700; padding: 5px 10px; border-radius: 16px; }
+.browser-host { position: absolute; inset: 42% 10px auto; color: var(--soft); text-align: center; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#activity-label { display: none; }
+@media (min-width: 1150px) {
+  body:not(.viewer-open) #activity-toggle { display: flex; gap: 7px; width: auto; padding: 0 13px; }
+  body:not(.viewer-open) #activity-label { display: inline; font-size: 14px; font-weight: 700; }
+}

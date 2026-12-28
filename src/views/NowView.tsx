@@ -377,7 +377,8 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
   return (
     <div className="now">
       <div className="now-silk" aria-hidden="true" />
-      <h1>What needs doing?</h1>
+      <div className="bloom" aria-hidden="true"><i /></div>
+      <h1>Where to?</h1>
       <p className="now-summary">{summary([...muses.filter((m) => m.status.tone === "work").map((m) => nameOf(m.account.id)), ...runs.filter((r) => !r.waiting).map((r) => `“${r.name}”`)], needs, doneToday, ready.filter((m) => m.status.text === "Ready").map((m) => nameOf(m.account.id)))}</p>
       <form
         className="now-start"
@@ -392,7 +393,7 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
           autoFocus
           value={text}
           aria-label="New task"
-          placeholder={way === "workflow" ? "Check pull request 14 in owner/repo" : ready.length ? "Describe the result you want" : "Sign in to a Muse to start"}
+          placeholder={way === "workflow" ? "Check pull request 14 in owner/repo" : ready.length ? "What would you like to get done?" : "Sign in to a Muse to start"}
           disabled={way === "muse" && ready.length === 0}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
@@ -405,7 +406,7 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
         <Segmented
           label="How it is done"
           value={way}
-          options={[{ value: "muse", label: "AI" }, { value: "workflow", label: "Workflow" }]}
+          options={[{ value: "muse", label: "Muse" }, { value: "workflow", label: "Workflow" }]}
           onChange={(w) => {
             setWay(w);
             localStorage.setItem(STORAGE_WAY, w);
@@ -449,7 +450,7 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
           );
         })}
       </div>
-      <Day done={done.slice(0, 5)} more={over.length} onMore={() => onView("workflows")} />
+      {done.length > 0 && <Day done={done.slice(0, 5)} more={over.length} onMore={() => onView("workflows")} />}
       </div>
       <Flows flows={flows ?? []} onDesk={onDesk} />
     </div>

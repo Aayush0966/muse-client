@@ -193,6 +193,7 @@ const RULES: &str = r#"The app ends each of the user's messages with a line hold
 
 How long to answer, in both modes: let the question decide. A status, a yes or no, a small fact: one or two lines. Why, how, compare, explain, plan, teach: a full answer with the reasons, the steps and an example where one helps, in normal sentences. Always the answer first, facts exact, no filler. Do not cut what the user needs to be brief, and do not pad to look thorough.
 While you work, do not narrate: the app already shows every step you take. No "Loading", no "Scrolling". Between steps a reply may hold only the ```muse-app block. Write words when you learned something the user would want to know now, and one complete answer at the end.
+When asked for multiple independent tasks, give each its own paragraph under a separate Markdown heading "### Task 1", "### Task 2", etc. Match the user's order and numbering. Report each outcome or blocker separately. For each muse-app request associated with one of those tasks, include the top-level field "muse_task": 1 (or the matching positive task number). Omit it for shared work. For other tools with a display label, prefix only the label with "Task N:". Never rename files or alter commands to add labels.
 
 [W] Work mode:
 1. You control the user's app by writing a ```muse-app block in your reply, for example {"tool": "open", "url": "https://example.com"}. The app runs it and sends you "[muse-app result]". You always have this control.
@@ -339,6 +340,11 @@ pub fn pill_step(request: &Value) -> String {
             }
         }
     }
+}
+
+/// This display hint never reaches a tool or changes its permissions.
+pub fn take_task(request: &mut Value) -> Option<u64> {
+    request.as_object_mut()?.remove("muse_task")?.as_u64().filter(|n| *n > 0)
 }
 
 /// How a request reads in the conversation: (title, detail).
@@ -560,6 +566,17 @@ mod tests {
         assert!(!file.contains("does x"), "skills: names in the file, the skill itself on demand");
         assert!(file.contains("```artifact") && file.contains("window.muse.sendPrompt") && file.contains("```mermaid"));
         assert!(answer(&[("Open site".into(), true, "ok".into())]).starts_with(chat::RESULT_MARK));
+    }
+
+    #[test]
+    fn task_hint_is_display_only() {
+        let expected = serde_json::json!({"tool":"read_tab", "tab":"one"});
+        for (hint, number) in [(serde_json::json!(2), Some(2)), (serde_json::json!("2"), None), (serde_json::json!(0), None)] {
+            let mut request = expected.clone();
+            request["muse_task"] = hint;
+            assert_eq!(take_task(&mut request), number);
+            assert_eq!(request, expected);
+        }
     }
 
     #[test]
