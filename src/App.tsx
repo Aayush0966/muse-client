@@ -4,6 +4,7 @@ import "./fonts";
 import "./App.css";
 import { Avatars, Favicon, Mark } from "./components/bits";
 import { Icon } from "./components/icons";
+import { Board } from "./views/Board";
 import { Palette, type Command } from "./components/Palette";
 import { RecordBar } from "./components/RecordBar";
 import { useLiveRuns } from "./components/RunBits";
@@ -93,6 +94,7 @@ export default function App() {
   const { accounts, activeId } = shell;
   const [tabs, setTabs] = useState<TabStatus[]>([]);
   const [view, setView] = useState<View>("now");
+  const [pins, setPins] = useState<string[]>([]);
   const [palette, setPalette] = useState(false);
   const [section, setSection] = useState("look");
   const finished = useFinished();
@@ -334,7 +336,12 @@ export default function App() {
   ];
 
   const paused = tabs.some((t) => t.takeover);
-  const commands: Command[] = [
+  const commands: Command[] = !palette ? [] : [
+    ...accounts.map((a) => ({
+      key: "account:" + a.id, label: a.label, hint: "Account · " + nameOf(a.id),
+      icon: <Mark name={nameOf(a.id)} hue={hueFor(accounts, a.id)} size={20} account={a.id} />,
+      run: () => show(chatOf(a.id)?.tab_id ?? a.id, a.id),
+    })),
     ...accounts.flatMap((a) =>
       tabs
         .filter((t) => t.account_id === a.id)
@@ -374,7 +381,7 @@ export default function App() {
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
     { key: "skills", label: "Skills", hint: "Settings", icon: <Icon name="skills" />, run: () => openSettings("skills") },
-    ...(["now", "meetings", "workflows", "usage", "settings", "debug"] as View[]).map((v) => ({
+    ...(["now", "board", "meetings", "workflows", "usage", "settings", "debug"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
@@ -409,6 +416,7 @@ export default function App() {
       />}
 
       <main className="content">
+        {view === "board" && <Board accounts={accounts} show={show} pins={pins} setPins={setPins} />}
         {view === "now" && <NowView accounts={accounts} tabs={tabs} approvals={pending} finished={finished} runs={runs} onShow={show} onDesk={openDesk} onView={openView} />}
         {view === "workflows" && <WorkflowsView accounts={accounts} tabs={tabs} activeId={activeId} desk={desk} onDesk={setDesk} onShow={show} onHelp={help} onUrl={openUrl} />}
         {view === "meetings" && meeting && <Call meeting={meeting} accounts={accounts} />}
@@ -457,7 +465,7 @@ export default function App() {
         )}
       </main>
 
-      {palette && <Palette commands={commands} openUrl={openUrl} onClose={() => setPalette(false)} />}
+      {palette && <Palette accounts={accounts} show={show} openFlow={(flow) => openDesk({ flow })} commands={commands} openUrl={openUrl} onClose={() => setPalette(false)} />}
     </div>
     </Avatars.Provider>
   );

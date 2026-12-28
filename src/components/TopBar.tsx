@@ -10,6 +10,7 @@ import { Icon } from "./icons";
 const NAV: { view: View; label: string }[] = [
   { view: "now", label: "Now" },
   { view: "chat", label: "Chat" },
+  { view: "board", label: "Board" },
   { view: "workflows", label: "Workflows" },
   { view: "usage", label: "Usage" },
 ];
