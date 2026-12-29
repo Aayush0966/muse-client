@@ -7,7 +7,7 @@ export function museStatus(chat: TabStatus | undefined, busy: boolean, asking: b
   if (asking) return { tone: "wait", text: "Needs your OK" };
   if (chat && !chat.signed_in) return { tone: "", text: "Not signed in" };
   if (chat?.takeover) return { tone: "wait", text: "Paused by you" };
-  const phase = busy && chat?.phase === "idle" ? "working" : chat?.phase;
+  const phase = (busy || chat?.working) && chat?.phase === "idle" ? "working" : chat?.phase;
   if (phase === "waiting") return { tone: "wait", text: "Waiting for you" };
   if (phase === "reconnecting") return { tone: "", text: "Reconnecting…" };
   if (phase === "working") return { tone: "work", text: activityPhrase(chat?.activity) ?? "Working" };

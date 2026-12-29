@@ -20,7 +20,7 @@ export type Task = {
   steps: Step[];
   reports: { at: number; text: string }[];
   progress?: number | null;
-  reply?: { id: string; number: number };
+  updatedAt: number;
 };
 
 export const statusLabel = {
@@ -73,41 +73,52 @@ export function separateAnswers(text: string) {
   }).join("\n").trimStart();
 }
 
-// Only Muse's structured reports create tasks or change their state.
-// Neither a completed reply nor an idle chat finishes an individual job.
+// Older clients put the assignment in the label, sometimes more than once.
+// Strip only prefixes belonging to this task. Unassigned steps keep their labels.
+const prefix = /^task\s*(\d+)\s*[:.\-–—]\s*/i;
+function withoutNumber(text: string, id: number) {
+  let label = text.trim();
+  while (Number(prefix.exec(label)?.[1]) === id) label = label.replace(prefix, "");
+  return label || text;
+}
+
+// Only Muse's structured reports change task state. A tool can supply the
+// current action and timestamp, but finishing one tool never finishes a job.
 export function tasks(messages: Message[], steps: Step[], session: string | null = null): Task[] {
   const byId = new Map<number, Task>();
   for (const message of messages) {
     if (message.role !== "assistant" || !message.task_updates?.length) continue;
-    for (const update of message.task_updates) {
-      const { id, title, state, note, progress } = update;
+    for (const { id, title, state, note, progress } of message.task_updates) {
       const task: Task = byId.get(id) ?? {
-        id: JSON.stringify([session, id]), title, state, reports: [], steps: [],
+        id: JSON.stringify([session, id]), title, state, reports: [], steps: [], updatedAt: 0,
       };
-      task.title = id + ". " + title;
+      task.title = id + ". " + withoutNumber(title, id);
       task.state = state;
       task.progress = progress;
-      const report = note || statusLabel[state];
-      if (task.reports[task.reports.length - 1]?.text !== report) {
-        task.reports.push({ at: message.at_ms, text: report });
-      }
-      // Only link to the message carrying the current update. A later
-      // progress-only report must not point to an earlier answer.
-      task.reply = message.text.trim() ? { id: message.id, number: id } : undefined;
+      task.updatedAt = message.at_ms;
+      const text = withoutNumber(note || statusLabel[state], id);
+      const last = task.reports[task.reports.length - 1];
+      if (last?.text === text) last.at = message.at_ms;
+      else task.reports.push({ at: message.at_ms, text });
       byId.set(id, task);
     }
   }
   const other: Step[] = [];
   for (const step of steps) {
-    const n = step.muse_task ?? Number(/^Task (\d+):/i.exec(step.title)?.[1]);
-    const task = byId.get(n);
-    if (task) task.steps.push(step);
-    else other.push(step);
+    const id = step.muse_task ?? Number(prefix.exec(step.title)?.[1]);
+    const task = byId.get(id);
+    if (!task) {
+      other.push(step);
+      continue;
+    }
+    task.steps.push({ ...step, title: withoutNumber(step.title, id) });
+    task.updatedAt = Math.max(task.updatedAt, step.done_ms ?? step.at_ms);
   }
   const list = [...byId.values()];
-  list.sort((a, b) => Number(isOpen(b)) - Number(isOpen(a)));
+  list.sort((a, b) => Number(isOpen(b)) - Number(isOpen(a)) || b.updatedAt - a.updatedAt);
   if (other.length) list.push({
-    id: JSON.stringify([session, null]), title: "Other activity", state: "unassigned", steps: other, reports: [],
+    id: JSON.stringify([session, null]), title: "Other activity", state: "unassigned",
+    steps: other, reports: [], updatedAt: Math.max(...other.map(s => s.done_ms ?? s.at_ms)),
   });
   return list;
 }

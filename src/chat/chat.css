@@ -139,6 +139,8 @@ figure video { max-width: 100%; max-height: 360px; border-radius: var(--r-l); }
 figcaption { display: flex; align-items: center; gap: 10px; font-size: 12.5px; }
 figcaption button { opacity: 0; transition: opacity var(--move); }
 figure:hover figcaption button, figure:focus-within figcaption button { opacity: 1; }
+figure.image figcaption { flex-wrap: wrap; gap: 4px; }
+figure.image figcaption button { opacity: 1; background: var(--soft-fill); }
 figcaption .name { overflow-wrap: anywhere; }
 figcaption .faint { color: var(--faint); font-size: 12px; white-space: nowrap; }
 figure.file figcaption { gap: 12px; padding: 9px 10px; background: var(--panel); border-radius: var(--r-l); box-shadow: inset 0 0 0 1px var(--line); }
@@ -146,6 +148,10 @@ figure.file figcaption { gap: 12px; padding: 9px 10px; background: var(--panel);
 .missing { color: var(--faint); font-size: 12.5px; }
 
 .card { display: flex; flex-direction: column; gap: 4px; width: min(100%, 440px); padding: 14px 16px; border-radius: var(--r-l); background: var(--glass); box-shadow: var(--glass-edge); transition: box-shadow var(--move), background var(--move), transform var(--move); }
+.card-link { display: flex; align-items: center; gap: 6px; width: min(100%, 440px); padding-right: 8px; border-radius: var(--r-l); background: var(--glass); box-shadow: var(--glass-edge); }
+.card-link .card { flex: 1; min-width: 0; background: transparent; box-shadow: none; text-align: left; }
+.card-link > button:last-child { flex: none; padding: 7px 9px; border-radius: var(--r-s); font-size: 12px; color: var(--soft); background: var(--raised); }
+.card-link > button:last-child:hover { color: var(--text); background: var(--high); }
 button.card:hover { background: var(--raised); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 50%, transparent); transform: translateY(-1px); }
 .card-title { font: var(--title-weight) 17px/1.35 var(--title); overflow-wrap: anywhere; }
 .card-sub { color: var(--soft); white-space: pre-wrap; font-size: 13px; }
@@ -915,6 +921,9 @@ body.activity-open #activity-badge { display: none; }
 .task-head b { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
 .task:not([open]) .task-head b { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .task-state { color: var(--soft); font-size: 12.5px; }
+.task-current { color: var(--text); font-size: 13px; overflow-wrap: anywhere; }
+.task-history[open] > summary { margin-bottom: 8px; }
+.task-history > p { padding-left: 10px; border-left: 2px solid var(--line); }
 .task.failed .task-state { color: var(--bad); }
 .task.working .task-state { color: var(--hue); }
 .task.blocked .task-state { color: var(--wait); }
@@ -970,13 +979,12 @@ body.activity-open #activity-badge { display: none; }
 .widget-view iframe { display: block; width: 100%; height: 100%; margin: 0; border: 0; border-radius: 0; box-shadow: none; background: transparent; color-scheme: inherit; }
 /* Arriving: a line along the top until the last piece is in. */
 .widget:not(.done) > .widget-view:has(iframe)::after { content: ""; position: absolute; inset: 0 auto auto 0; width: 34%; height: 2px; background: var(--hue); animation: run 1.5s cubic-bezier(0.45, 0, 0.55, 1) infinite; }
-/* The bar of a widget floats, so showing it moves nothing. No backdrop-filter inside scrolling chat (DESIGN.md). */
-.widget-bar { display: flex; align-items: center; gap: 4px; color: var(--soft); font-size: 12px; }
-.widget-bar span { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding-left: 8px; font-weight: 600; color: var(--text); }
+/* Keep host controls outside the interactive surface, including on narrow panes. */
+.widget-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; color: var(--soft); font-size: 12px; }
+.widget-bar span { flex: 1 1 88px; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding-left: 8px; font-weight: 600; color: var(--text); }
 .widget.is-page > .widget-bar { padding: 7px 10px; background: color-mix(in srgb, var(--raised) 82%, var(--panel)); box-shadow: inset 0 -1px 0 var(--line); }
-.widget:not(.is-page) > .widget-bar { position: absolute; z-index: 2; top: 8px; right: 12px; padding: 3px; border-radius: var(--r); background: color-mix(in srgb, var(--raised) 96%, var(--panel)); box-shadow: inset 0 0 0 1px var(--edge), 0 6px 18px rgba(0, 0, 0, 0.35); opacity: 0; transition: opacity var(--move); }
+.widget:not(.is-page) > .widget-bar { padding: 5px 0; justify-content: flex-end; }
 .widget:not(.is-page) > .widget-bar span { display: none; }
-.widget:hover > .widget-bar, .widget:focus-within > .widget-bar { opacity: 1; }
 .widget-bar button, .widget-link { padding: 3px 9px; border-radius: var(--r-s); color: var(--soft); font-size: 12px; font-weight: 500; }
 .widget-bar button:hover, .widget-link:hover { background: var(--high); color: var(--text); }
 .widget-bar button[aria-pressed="true"] { background: color-mix(in srgb, var(--hue) 18%, var(--high)); color: var(--text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hue) 48%, transparent); }
@@ -1090,6 +1098,7 @@ body.viewer-full #viewer { inset: 10px !important; max-width: none !important; }
 }
 .md-media-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   font-size: 12.5px;
@@ -1552,8 +1561,6 @@ article.user > .body { font-size: 17px; border-radius: 22px; }
 .task[open] .task-head b::before { transform: rotate(90deg); }
 .task.done .task-state { color: var(--good); }
 .task-progress { display: block; margin: 0 12px 10px; width: calc(100% - 24px); height: 4px; accent-color: var(--focus); }
-.task-answer { display: block; margin: 6px 10px; padding: 10px 12px; border-radius: 13px; width: calc(100% - 20px); background: var(--panel); overflow-wrap: anywhere; }
-.task-answer:hover { color: var(--focus); }
 #activity .step { border-left: 1px solid var(--edge); margin: 0 10px; }
 #activity .page-look { background: var(--panel); }
 .page-card.featured { border-radius: 18px; border: 1px solid var(--edge); }

@@ -1,11 +1,9 @@
 import { useUsage } from "../usage";
-import { OpenChats } from "./Board";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useCommand, useLook, useTauriEvent } from "../hooks";
 import { ALLOW, ALWAYS, answerKey, DENY, expiry, inView, KEYS, READ_MS, SESSION } from "../approval";
 import { Favicon, Mark, Segmented } from "../components/bits";
-import { FlowLine } from "../components/FlowMap";
 import { Icon } from "../components/icons";
 import { museOf } from "../status";
 import { gemFor, hueFor, shortUrl } from "../storage";
@@ -187,31 +185,6 @@ function Day({ done, more, onMore }: { done: Done[]; more: number; onMore: () =>
       )}
       {more > 0 && <button className="link-button" onClick={onMore}>All workflow runs</button>}
     </aside>
-  );
-}
-
-/** The workflows you used last, ready with what you gave them then. */
-function Flows({ flows, onDesk }: { flows: Listed[]; onDesk: (desk: Desk) => void }) {
-  const near = [...flows].sort((a, b) => (b.last_run?.started ?? 0) - (a.last_run?.started ?? 0)).slice(0, 4);
-  if (near.length === 0) return null;
-  return (
-    <section className="now-flows">
-      <header>
-        <h2>{near[0].last_run ? "Do it again" : "Ready to run"}</h2>
-        <button className="link-button" onClick={() => onDesk({})}>All workflows</button>
-      </header>
-      <div>
-        {near.map((f) => (
-          <button key={f.id} className="now-flow" onClick={() => onDesk({ flow: f.id, inputs: f.last_run?.inputs })}>
-            <FlowLine flow={f} />
-            <strong>{f.name}</strong>
-            <small>
-              {f.last_run ? <><i className={`run-dot ${f.last_run.status}`} />{`${RUN_WORDS[f.last_run.status]}, ${when(f.last_run.ended || f.last_run.started)}`}</> : "Not run yet"}
-            </small>
-          </button>
-        ))}
-      </div>
-    </section>
   );
 }
 
@@ -437,8 +410,6 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
       </div>
       {done.length > 0 && <Day done={done.slice(0, 5)} more={over.length} onMore={() => onView("workflows")} />}
       </div>
-      <OpenChats accounts={accounts} show={onShow} />
-      <Flows flows={flows} onDesk={onDesk} />
     </div>
   );
 }

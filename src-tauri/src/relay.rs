@@ -710,6 +710,7 @@ fn take_call(app: &AppHandle, id: &str, shared: &Arc<Shared>, pairing: &Pairing,
         });
         return None;
     }
+    let owner = crate::gateway::service::relay_session(&app, &account);
     tauri::async_runtime::spawn(async move {
         let running = shared.running.clone();
         let work = async {
@@ -735,7 +736,7 @@ fn take_call(app: &AppHandle, id: &str, shared: &Arc<Shared>, pairing: &Pairing,
                     // The open chat's approval mode, not always Ask: "Approve all
                     // in chat" covers relay calls too.
                     let mode = crate::gateway::service::approval_mode_now(&app, &account);
-                    crate::gateway::apptools::run(&app, &account, &request, mode, true)
+                    crate::gateway::apptools::run(&app, &account, owner.as_ref().map(|s| s.as_deref()), &request, mode, true)
                 };
                 if crate::pill::in_turn(&app, &account) {
                     crate::pill::record_relay_tool(

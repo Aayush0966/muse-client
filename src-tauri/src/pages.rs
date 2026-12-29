@@ -31,6 +31,8 @@ pub(crate) const PAGE_PREFIX: &str = "page-";
 pub(crate) struct Page {
     pub(crate) id: String,
     pub(crate) account: String,
+    /// None is the main chat. Set at creation even for background actions.
+    pub(crate) session: Option<String>,
     /// Some(url) while the tab is asleep: no webview, just where it was.
     pub(crate) asleep: Option<String>,
     /// Last URL seen while awake, so saving still works after the
@@ -57,13 +59,18 @@ static LOAD_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct SavedTab {
     account: String,
+    session: Option<String>,
     url: String,
 }
 
 impl Page {
-    fn new(id: String, account: String, asleep: Option<String>) -> Self {
+    pub(crate) fn belongs_to(&self, account: &str, session: Option<&str>) -> bool {
+        self.account == account && self.session.as_deref() == session
+    }
+
+    fn new(id: String, account: String, session: Option<String>, asleep: Option<String>) -> Self {
         let last_url = asleep.clone();
-        Page { id, account, asleep, last_url, last_active: Instant::now() }
+        Page { id, account, session, asleep, last_url, last_active: Instant::now() }
     }
 }
 
@@ -90,6 +97,11 @@ pub(crate) fn account_of(app: &AppHandle, tab: &str) -> Option<String> {
     }
 }
 
+pub(crate) fn in_current_chat(app: &AppHandle, account: &str, tab: &str) -> bool {
+    let session = super::gateway::service::current_session(app, account);
+    all(app).iter().any(|p| p.id == tab && p.belongs_to(account, session.as_deref()))
+}
+
 /// The page the user has open beside an account's chat, or the chat's own id
 /// when there is none.
 pub(crate) fn shown_tab(app: &AppHandle, account: &str) -> String {
@@ -100,7 +112,7 @@ pub(crate) fn shown_tab(app: &AppHandle, account: &str) -> String {
         .ok()
         .and_then(|s| s.get(account).cloned());
     match picked {
-        Some(tab) if account_of(app, &tab).as_deref() == Some(account) => tab,
+        Some(tab) if in_current_chat(app, account, &tab) => tab,
         _ => account.to_string(),
     }
 }
@@ -144,6 +156,7 @@ fn insert_at(pages: &[Page], account: &str, below: Option<&str>) -> usize {
 pub(crate) fn open_url(
     app: &AppHandle,
     account: &str,
+    session: Option<&str>,
     webview_url: WebviewUrl,
     actor: Option<&str>,
     show: bool,
@@ -170,7 +183,7 @@ pub(crate) fn open_url(
     {
         let mut pages = state.pages.lock().map_err(|e| e.to_string())?;
         let at = insert_at(&pages, &account, below);
-        pages.insert(at, Page::new(id.clone(), account.clone(), None));
+        pages.insert(at, Page::new(id.clone(), account.clone(), session.map(str::to_owned), None));
     }
     // Shown in a pane that is not on screen still counts as unseen.
     let on_screen = show
@@ -196,7 +209,8 @@ pub(crate) fn open(
     show: bool,
     below: Option<&str>,
 ) -> Result<String, String> {
-    open_url(app, account, WebviewUrl::External(url), actor, show, below, false)
+    let session = super::gateway::service::current_session(app, account);
+    open_url(app, account, session.as_deref(), WebviewUrl::External(url), actor, show, below, false)
 }
 
 /// Open a new built-in New Tab page directly below the tab `account`'s pane
@@ -204,7 +218,8 @@ pub(crate) fn open(
 pub(crate) fn open_blank(app: &AppHandle, account: &str) -> Result<String, String> {
     let account = super::sanitize_id(account);
     let below = shown_tab(app, &account);
-    open_url(app, &account, blank_url(app), None, true, Some(&below), true)
+    let session = super::gateway::service::current_session(app, &account);
+    open_url(app, &account, session.as_deref(), blank_url(app), None, true, Some(&below), true)
 }
 
 /// Use the same isolated New Tab document for user and Muse-created tabs.
@@ -344,12 +359,12 @@ pub(crate) fn save(app: &AppHandle) {
         .filter_map(|p| {
             let url = p.asleep.clone().or(p.last_url.clone())?;
             web_url(&url).ok()?;
-            Some(serde_json::json!({"account": p.account, "url": url}))
+            Some(serde_json::json!({"account": p.account, "session": p.session, "url": url}))
         })
         .collect();
     if let Ok(pending) = PENDING.lock() {
         for tab in pending.iter() {
-            list.push(serde_json::json!({"account": tab.account, "url": tab.url}));
+            list.push(serde_json::json!({"account": tab.account, "session": tab.session, "url": tab.url}));
         }
     }
     let Some(path) = save_path(app) else { return };
@@ -384,14 +399,14 @@ pub(crate) fn save_debounced(app: &AppHandle) {
 fn merge_restore(
     pending: Vec<SavedTab>,
     accounts: &[String],
-    existing: &[(String, String)],
+    existing: &[SavedTab],
 ) -> (Vec<SavedTab>, Vec<SavedTab>) {
     let mut create = Vec::new();
     let mut keep = Vec::new();
     for tab in pending {
         if !accounts.contains(&tab.account) {
             keep.push(tab);
-        } else if !existing.contains(&(tab.account.clone(), tab.url.clone()))
+        } else if !existing.contains(&tab)
             && !create.contains(&tab)
         {
             create.push(tab);
@@ -421,7 +436,8 @@ pub(crate) fn restore(app: &AppHandle, accounts: &[String]) {
                         let account = super::sanitize_id(v.get("account")?.as_str()?);
                         let url = v.get("url")?.as_str()?;
                         web_url(url).ok()?;
-                        Some(SavedTab { account, url: url.to_string() })
+                        let session = v.get("session").and_then(|s| s.as_str()).map(str::to_owned);
+                        Some(SavedTab { account, session, url: url.to_string() })
                     })
                     .take(50)
                     .collect()
@@ -438,11 +454,11 @@ pub(crate) fn restore(app: &AppHandle, accounts: &[String]) {
     if pending.is_empty() {
         return;
     }
-    let existing: Vec<(String, String)> = all(app)
+    let existing: Vec<SavedTab> = all(app)
         .into_iter()
         .filter_map(|p| {
             let url = p.asleep.clone().or(p.last_url.clone())?;
-            Some((p.account, url))
+            Some(SavedTab { account: p.account, session: p.session, url })
         })
         .collect();
     let (create, keep) = merge_restore(pending, accounts, &existing);
@@ -454,7 +470,7 @@ pub(crate) fn restore(app: &AppHandle, accounts: &[String]) {
     }
     let restored: Vec<Page> = create
         .into_iter()
-        .map(|tab| Page::new(next_id(app), tab.account, Some(tab.url)))
+        .map(|tab| Page::new(next_id(app), tab.account, tab.session, Some(tab.url)))
         .collect();
     if let Ok(mut pages) = app.state::<AppState>().pages.lock() {
         pages.extend(restored);
@@ -466,8 +482,9 @@ pub(crate) fn restore(app: &AppHandle, accounts: &[String]) {
 /// `(account, neighbor)` where `neighbor` is the next (or previous) remaining
 /// page tab for that same account, or `None` if it was the last one.
 fn neighbor_after_close(pages: &[Page], tab: &str) -> Option<(String, Option<String>)> {
-    let account = pages.iter().find(|p| p.id == tab)?.account.clone();
-    let mine: Vec<&str> = pages.iter().filter(|p| p.account == account).map(|p| p.id.as_str()).collect();
+    let source = pages.iter().find(|p| p.id == tab)?;
+    let account = source.account.clone();
+    let mine: Vec<&str> = pages.iter().filter(|p| p.belongs_to(&account, source.session.as_deref())).map(|p| p.id.as_str()).collect();
     let pos = mine.iter().position(|id| *id == tab)?;
     let remaining: Vec<&str> = mine.into_iter().filter(|id| *id != tab).collect();
     let next = remaining
@@ -547,6 +564,9 @@ pub(crate) fn close_account(app: &AppHandle, account: &str) {
 pub(crate) fn show(app: &AppHandle, tab: &str) -> Result<(), String> {
     let account = account_of(app, tab).ok_or_else(|| format!("no tab {tab}"))?;
     if is_page_id(tab) {
+        if !in_current_chat(app, &account, tab) {
+            return Err("that page belongs to another chat".into());
+        }
         wake(app, tab)?;
     } else {
         super::ensure_chat(app, tab)?;
@@ -614,7 +634,7 @@ pub(crate) async fn chat_pages(app: AppHandle, webview: tauri::Webview) -> Resul
 pub(crate) fn own_page(app: &AppHandle, webview: &tauri::Webview, tab: &str) -> Result<String, String> {
     let account = super::gateway::service::own(webview)?;
     let tab = super::sanitize_id(tab);
-    if is_page_id(&tab) && account_of(app, &tab).as_deref() == Some(account.as_str()) {
+    if is_page_id(&tab) && in_current_chat(app, &account, &tab) {
         Ok(tab)
     } else {
         Err("that page is closed".into())
@@ -643,7 +663,7 @@ mod tests {
 
     fn tabs(spec: &[(&str, &str)]) -> Vec<Page> {
         spec.iter()
-            .map(|(id, account)| Page::new(id.to_string(), account.to_string(), None))
+            .map(|(id, account)| Page::new(id.to_string(), account.to_string(), None, None))
             .collect()
     }
 
@@ -667,6 +687,7 @@ mod tests {
         spec.iter()
             .map(|(account, url)| SavedTab {
                 account: account.to_string(),
+                session: None,
                 url: url.to_string(),
             })
             .collect()
@@ -689,10 +710,29 @@ mod tests {
     #[test]
     fn restore_does_not_duplicate_an_open_tab() {
         let pending = saved(&[("a", "https://a.example/"), ("a", "https://a.example/")]);
-        let existing = vec![("a".to_string(), "https://a.example/".to_string())];
+        let existing = saved(&[("a", "https://a.example/")]);
         let (create, keep) = merge_restore(pending, &["a".into()], &existing);
         assert!(create.is_empty());
         assert!(keep.is_empty());
+    }
+
+    #[test]
+    fn other_conversations_are_never_page_targets_or_neighbors() {
+        let mut p = tabs(&[("page-1", "a"), ("page-2", "a"), ("page-3", "a")]);
+        p[1].session = Some("other".into());
+        assert!(!p[1].belongs_to("a", None));
+        assert!(!p[1].belongs_to("b", Some("other")));
+        assert!(p[1].belongs_to("a", Some("other")));
+        assert_eq!(neighbor_after_close(&p, "page-1").unwrap().1.as_deref(), Some("page-3"));
+        assert_eq!(neighbor_after_close(&p, "page-2").unwrap().1, None);
+    }
+
+    #[test]
+    fn restoring_the_same_site_in_two_chats_keeps_both() {
+        let existing = saved(&[("a", "https://a.example/")]);
+        let mut other = existing.clone();
+        other[0].session = Some("other".into());
+        assert_eq!(merge_restore(other.clone(), &["a".into()], &existing).0, other);
     }
 
     #[test]

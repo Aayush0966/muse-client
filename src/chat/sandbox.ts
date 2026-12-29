@@ -68,7 +68,7 @@ const POLICY = [
 
 /** Frames running at once. Past this, the ones longest off screen stop, and
     start again as they come near. Kept bounded so WebKit iframe memory stays low. */
-const MOST_LIVE = 8;
+const MOST_LIVE = 3;
 /** The tallest an inline frame grows by default; `.expanded` lifts the cap. */
 const TALLEST = 900;
 const TALLEST_EXPANDED = 1800;
@@ -260,7 +260,7 @@ export class LiveText {
     if (text === this.text && done === this.done) return;
     // Whitespace-only settling between live stream and stored history must
     // never reload a finished interactive widget.
-    if (this.done && done && text.trim() === this.text.trim()) {
+    if (this.done && text.trim() === this.text.trim()) {
       this.text = text;
       return;
     }
@@ -358,7 +358,7 @@ window.addEventListener("message", (event) => {
 });
 
 /** Make room: stop what is gone, then what has been off screen longest. */
-function tidy() {
+export function tidyFrames() {
   for (const one of live) if (!one.wrap.isConnected) one.stop();
   const away = [...live].filter((one) => !one.near && !one.pinned).sort((a, b) => a.left - b.left);
   while (live.size > MOST_LIVE && away.length) away.shift()!.park();
@@ -497,18 +497,22 @@ export function liveFrame(opts: FrameOptions): LiveFrameEl {
       pushes = by > 0 ? [...pushes.slice(-3), by] : [];
       if (closed && pushes.length === 4 && pushes.every((p) => p === pushes[0])) frozen = true;
       height = next;
-      if (opts.id) heights.set(opts.id, next);
+      if (opts.id) {
+        heights.set(opts.id, next);
+        if (heights.size > 200) heights.delete(heights.keys().next().value!);
+      }
       box.style.height = `${next}px`;
       wrap.classList.add("drawn");
       opts.resized?.(by, wrap);
     };
     wrap.dataset.refit = "1";
-    wrap.addEventListener("muse:refit", () => {
+    const refit = () => {
       if (lastReported > 0) {
         frozen = false;
         resize(lastReported);
       }
-    });
+    };
+    wrap.addEventListener("muse:refit", refit);
 
     const heard = (data: Heard) => {
       if (data.loader === true) return begin();
@@ -556,6 +560,7 @@ export function liveFrame(opts: FrameOptions): LiveFrameEl {
     };
 
     const stop = () => {
+      wrap.removeEventListener("muse:refit", refit);
       clearTimeout(watch);
       quit();
       run++;
@@ -577,7 +582,7 @@ export function liveFrame(opts: FrameOptions): LiveFrameEl {
     wrap.classList.remove("done");
     box.replaceChildren(frame);
     frame.src = convertFileSrc(opts.page ? "page" : "widget", "widget");
-    tidy();
+    tidyFrames();
   };
 
   wrap.reload = () => start();
@@ -585,13 +590,19 @@ export function liveFrame(opts: FrameOptions): LiveFrameEl {
   // Started a little before it comes into view, so it is there by then.
   const watcher = new IntersectionObserver(
     (entries) => {
+      if (!wrap.isConnected) {
+        watcher.disconnect();
+        one?.stop();
+        return;
+      }
       const near = entries[entries.length - 1].isIntersecting;
       if (one) {
         one.near = near;
         one.left = near ? 0 : Date.now();
+        if (!near) tidyFrames();
       } else if (near && !box.querySelector(".widget-note")) start();
     },
-    { root: opts.fill ? null : root, rootMargin: "900px 0px" },
+    { root: opts.fill ? null : root, rootMargin: "480px 0px" },
   );
   watcher.observe(wrap);
   return wrap;

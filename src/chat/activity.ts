@@ -16,7 +16,8 @@ const cards = new Map<string, { key: string; node: HTMLElement }>();
 function tick(root: HTMLElement) {
   const now = Date.now();
   for (const node of root.querySelectorAll<HTMLElement>("[data-since]")) {
-    const ran = now - Number(node.dataset.since);
+    if (node.closest(".task-history:not([open])")) continue;
+    const ran = Math.max(0, now - Number(node.dataset.since));
     node.textContent = `${node.dataset.say} ${span(ran)}`;
     node.classList.toggle("slow", ran > SLOW_MS);
   }
@@ -29,7 +30,9 @@ function live(say: string, since: number, tag: string, name: string) {
   return node;
 }
 
-function taskView(task: Task, first: boolean): HTMLElement {
+const clock = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit" });
+
+function taskView(task: Task, first: boolean): HTMLDetailsElement {
   const node = el("details", "task");
   node.open = chosen.get(task.id) ?? (first || isOpen(task));
   node.classList.add(task.state);
@@ -37,7 +40,7 @@ function taskView(task: Task, first: boolean): HTMLElement {
   head.addEventListener("click", () => chosen.set(task.id, !node.open));
   const latest = task.reports[task.reports.length - 1];
   const percent = task.progress == null ? "" : " · " + task.progress + "%";
-  const time = latest ? " · " + new Date(latest.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+  const time = task.updatedAt ? " · " + clock.format(task.updatedAt) : "";
   head.append(el("b", "", task.title), el("span", "task-state", statusLabel[task.state] + percent + time));
   node.append(head);
   if (task.progress != null) {
@@ -47,40 +50,41 @@ function taskView(task: Task, first: boolean): HTMLElement {
     meter.setAttribute("aria-label", "Progress reported by Muse");
     node.append(meter);
   }
-  if (latest) {
-    const text = el("p", "task-now", latest.text);
-    text.title = "Muse updated this task at " + new Date(latest.at).toLocaleTimeString();
-    if (latest.text !== statusLabel[task.state]) node.append(text);
-    if (task.reports.length > 1) {
-      const history = el("details", "task-history");
-      history.append(el("summary", "", "Earlier updates"));
-      for (const report of task.reports.slice(0, -1)) {
-        const time = new Date(report.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-        history.append(el("p", "", time + " · " + report.text));
-      }
-      node.append(history);
-    }
+  const running = task.steps.filter(s => s.state === "running").sort((a, b) => b.at_ms - a.at_ms)[0];
+  if (running && (isOpen(task) || task.state === "unassigned")) {
+    const current = live(running.title + " ·", running.at_ms, "span", "task-current");
+    head.append(current);
   }
-  for (const step of task.steps) {
-    const view = row(step, opened);
-    if (step.state === "running") {
-      view.querySelector(".step-time")?.replaceWith(live("running", step.at_ms, "span", "step-time"));
-    }
-    node.append(view);
+  if (latest && latest.text !== statusLabel[task.state] && latest.text !== running?.title) {
+    node.append(el("p", "task-now", latest.text));
   }
-  if (task.reply) {
-    const reply = task.reply;
-    const jump = el("button", "task-answer", "View reply ↗");
-    jump.title = "Go to reply";
-    jump.onclick = () => {
-      const article = document.querySelector<HTMLElement>(`article[data-id="${CSS.escape(reply.id)}"]`);
-      const heading = reply.number && article && [...article.querySelectorAll("h2,h3,h4")].find(h =>
-        h.textContent?.match(/^Task\s+(\d+)\b/i)?.[1] === String(reply.number));
-      (heading || article)?.scrollIntoView({ block: "center" });
-      article?.classList.add("found");
-      setTimeout(() => article?.classList.remove("found"), 1600);
+
+  // Build potentially large tool output only on demand. Reports and tool
+  // actions share one timeline, newest first.
+  const reports = task.reports.slice(0, -1);
+  if (reports.length || task.steps.length) {
+    const history = el("details", "task-history");
+    history.append(el("summary", "", "Timeline · " + (reports.length + task.steps.length)));
+    const fill = () => {
+      if (!history.open || history.childElementCount > 1) return;
+      const events = [
+        ...reports.map(report => ({ at: report.at, draw: () => el("p", "", clock.format(report.at) + " · " + report.text) })),
+        ...task.steps.map(step => ({
+          at: step.at_ms,
+          draw: () => {
+            const action = row(step, opened);
+            const duration = action.querySelector(".step-time");
+            if (step.state === "running") duration?.replaceWith(live("Running", step.at_ms, "span", "step-time"));
+            else if (!duration) action.querySelector(".step-head")?.append(el("span", "step-time", clock.format(step.at_ms)));
+            return action;
+          },
+        })),
+      ];
+      history.append(...events.sort((a, b) => b.at - a.at).map(e => e.draw()));
+      tick(history);
     };
-    node.append(jump);
+    history.addEventListener("toggle", fill);
+    node.append(history);
   }
   return node;
 }

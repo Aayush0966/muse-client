@@ -51,7 +51,7 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 
 /// The tab to act on: `tab_id` if it is one of `account`'s tabs, otherwise
 /// the tab of `account` used most recently, else its chat.
-fn target_tab(app: &AppHandle, args: &Value, account: &str) -> Result<(String, String), Error> {
+fn target_tab(app: &AppHandle, args: &Value, account: &str, session: Option<&str>) -> Result<(String, String), Error> {
     if let Some(tab) = opt_str(args, "tab_id") {
         let tab = super::sanitize_id(tab);
         return match super::pages::account_of(app, &tab) {
@@ -61,7 +61,7 @@ fn target_tab(app: &AppHandle, args: &Value, account: &str) -> Result<(String, S
         };
     }
     let mut candidates = vec![account.to_string()];
-    candidates.extend(super::pages::all(app).into_iter().filter(|p| p.account == account).map(|p| p.id));
+    candidates.extend(super::pages::all(app).into_iter().filter(|p| p.belongs_to(account, session)).map(|p| p.id));
     let tab = super::tabs::last_used(app, &candidates).unwrap_or_else(|| account.to_string());
     Ok((tab, account.to_string()))
 }
@@ -93,18 +93,25 @@ fn wants_wait(args: &Value) -> bool {
 fn open_below(
     app: &AppHandle,
     account: &str,
+    session: Option<&str>,
     url: Option<url::Url>,
     args: &Value,
 ) -> Result<Value, Error> {
     super::tabs::may_open(app).map_err(takeover_error)?;
-    let below = super::pages::shown_tab(app, account);
+    let below = if super::gateway::service::current_session(app, account).as_deref() == session {
+        super::pages::shown_tab(app, account)
+    } else {
+        account.to_string()
+    };
     let Some(url) = url else {
         let tab = super::pages::open_url(
-            app, account, super::pages::blank_url(app), Some(account), false, Some(&below), false,
+            app, account, session, super::pages::blank_url(app), Some(account), false, Some(&below), false,
         )?;
         return Ok(json!({"tab_id": tab, "account_id": account, "opened": true, "title": "New tab"}));
     };
-    let tab = super::pages::open(app, account, url.clone(), Some(account), false, Some(&below))?;
+    let tab = super::pages::open_url(
+        app, account, session, tauri::WebviewUrl::External(url.clone()), Some(account), false, Some(&below), false,
+    )?;
     let _action = super::tabs::begin_action(app, &tab, "Opening page").map_err(takeover_error)?;
     let mut out = json!({
         "tab_id": tab,
@@ -263,7 +270,7 @@ fn implicit_page(mut ids: impl Iterator<Item = String>) -> Result<String, String
 /// A request Muse wrote in its chat or sent through the relay. It can only
 /// act for its own account and in page tabs, never in a chat (where
 /// it could type and send as the user).
-pub(crate) fn app_call(app: &AppHandle, account: &str, action: &str, mut args: Value, mode: ApprovalMode) -> Result<Value, String> {
+pub(crate) fn app_call(app: &AppHandle, account: &str, session: Option<&str>, action: &str, mut args: Value, mode: ApprovalMode) -> Result<Value, String> {
     if !is_app_action(action) {
         return Err(format!("there is no tool named {action}"));
     }
@@ -275,9 +282,9 @@ pub(crate) fn app_call(app: &AppHandle, account: &str, action: &str, mut args: V
         let tab = match args.get("tab_id") {
             Some(Value::String(id)) => id.clone(),
             Some(_) => return Err("tab_id must be the string returned by open or list_tabs".into()),
-            None => implicit_page(super::pages::all(app).into_iter().filter(|p| p.account == account).map(|p| p.id))?,
+            None => implicit_page(super::pages::all(app).into_iter().filter(|p| p.belongs_to(account, session)).map(|p| p.id))?,
         };
-        if !super::pages::is_page_id(&tab) || super::pages::account_of(app, &tab).as_deref() != Some(account) {
+        if !super::pages::all(app).iter().any(|p| p.id == tab && p.belongs_to(account, session)) {
             return Err(format!("{tab} is not one of your page tabs"));
         }
         args["tab_id"] = json!(tab);
@@ -288,7 +295,7 @@ pub(crate) fn app_call(app: &AppHandle, account: &str, action: &str, mut args: V
             args.remove("tab_id");
         }
     }
-    let mut result = dispatch(app, account, action, &args, mode).map_err(Error::message)?;
+    let mut result = dispatch(app, account, session, action, &args, mode).map_err(Error::message)?;
     if action == "list_tabs" {
         if let Some(tabs) = result["tabs"].as_array_mut() {
             tabs.retain(|t| t["account_id"] == account && t["kind"] == "page");
@@ -298,13 +305,13 @@ pub(crate) fn app_call(app: &AppHandle, account: &str, action: &str, mut args: V
 }
 
 
-fn dispatch(app: &AppHandle, own: &str, action: &str, args: &Value, mode: ApprovalMode) -> Result<Value, Error> {
+fn dispatch(app: &AppHandle, own: &str, session: Option<&str>, action: &str, args: &Value, mode: ApprovalMode) -> Result<Value, Error> {
     if action == "open_tab" {
         let url = match args.get("url") {
             None => None,
             Some(_) => Some(super::pages::web_url(str_arg(args, "url")?)?),
         };
-        let opened = open_below(app, own, url, args)?;
+        let opened = open_below(app, own, session, url, args)?;
         // Closed again once Muse's task is done (muse_tabs.rs).
         if let Some(tab) = opened["tab_id"].as_str() {
             super::muse_tabs::opened(own, tab);
@@ -314,12 +321,12 @@ fn dispatch(app: &AppHandle, own: &str, action: &str, args: &Value, mode: Approv
     if TAB_ACTIONS.contains(&action) {
         // Resolve the tab once and act on exactly that id, so the takeover
         // check cannot pass for one tab while the action lands on another.
-        let (tab, account) = target_tab(app, args, own)?;
+        let (tab, account) = target_tab(app, args, own, session)?;
         if !super::pages::is_page_id(&tab) {
             return Err(Error::Bad("open a page first".into()));
         }
         let work = super::tabs::begin_action(app, &tab, action_label(action)).map_err(takeover_error)?;
-        let result = act_on_tab(app, action, args, &tab, &account);
+        let result = act_on_tab(app, action, args, &tab, &account, session);
         if action == "click" {
             work.click_result(&result);
         }
@@ -331,7 +338,7 @@ fn dispatch(app: &AppHandle, own: &str, action: &str, args: &Value, mode: Approv
     }
     match action {
         "list_tabs" => {
-            let mut tabs = json!(block(super::tabs::get_tabs_status(app.clone()))?);
+            let mut tabs = json!(super::tabs::status_for(app.clone(), Some((own, session))).map_err(Error::Bad)?);
             if let Some(tabs) = tabs.as_array_mut() {
                 tabs.retain(|t| t["account_id"] == own);
                 for tab in tabs.iter_mut().filter_map(Value::as_object_mut) {
@@ -341,7 +348,7 @@ fn dispatch(app: &AppHandle, own: &str, action: &str, args: &Value, mode: Approv
             Ok(json!({"tabs": tabs}))
         }
         "close_tab" => {
-            let (tab, _) = target_tab(app, args, own)?;
+            let (tab, _) = target_tab(app, args, own, session)?;
             if super::tabs::in_takeover(app, &tab) {
                 return Err(Error::Takeover);
             }
@@ -350,7 +357,7 @@ fn dispatch(app: &AppHandle, own: &str, action: &str, args: &Value, mode: Approv
         }
         "attention" => {
             let message: String = str_arg(args, "message")?.chars().take(300).collect();
-            let (tab, account) = target_tab(app, args, own)?;
+            let (tab, account) = target_tab(app, args, own, session)?;
             super::tabs::request_attention(app, &tab, message.clone());
             // Never switch the pane: the tab gets a badge and a desktop
             // notification, and the user opens it when ready.
@@ -592,6 +599,7 @@ fn act_on_tab(
     args: &Value,
     target: &str,
     account: &str,
+    session: Option<&str>,
 ) -> Result<Value, Error> {
     let a = app.clone();
     // A sleeping tab, or an account never opened, comes to life first.
@@ -670,7 +678,7 @@ fn act_on_tab(
             // it opens in a new tab below instead.
             if let Some(href) = v.get("open_url").and_then(Value::as_str) {
                 let url = super::pages::web_url(href)?;
-                return open_below(app, account, Some(url), args);
+                return open_below(app, account, session, Some(url), args);
             }
             Ok(v)
         }

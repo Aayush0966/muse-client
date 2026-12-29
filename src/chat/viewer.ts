@@ -14,7 +14,7 @@ import {
   type Page,
 } from "./page";
 import type { Pdf } from "./pdf";
-import { fileFeed, type FrameActions, type LiveFrameEl, LiveText, liveFrame } from "./sandbox";
+import { fileFeed, type FrameActions, type LiveFrameEl, LiveText, liveFrame, tidyFrames } from "./sandbox";
 
 export type { Artifact, Page };
 export type MuseFile = { path: string; kind: "image" | "audio" | "video" | "file"; name: string; bytes: number | null };
@@ -108,6 +108,7 @@ export function closeViewer(byUser = false) {
   pageTools(false);
   shownArtifact = null;
   $("view-body").replaceChildren();
+  tidyFrames();
   if (url) URL.revokeObjectURL(url);
   url = null;
   showing = null;
