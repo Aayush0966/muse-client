@@ -1,0 +1,149 @@
+/* Local artwork pairs daytime and night in one square. */
+@font-face { font-family: "Fraunces"; font-weight: 400; font-display: swap; src: url("/scenes/Fraunces-400.woff") format("woff"); }
+@font-face { font-family: "Fraunces"; font-weight: 700; font-display: swap; src: url("/scenes/Fraunces-700.woff") format("woff"); }
+@font-face { font-family: "DM-Sans"; font-weight: 400; font-display: swap; src: url("/scenes/DM-Sans-400.woff") format("woff"); }
+@font-face { font-family: "DM-Sans"; font-weight: 700; font-display: swap; src: url("/scenes/DM-Sans-700.woff") format("woff"); }
+
+[data-scene][data-theme="riviera"] {
+  color-scheme: light;
+  --scene: url("/scenes/riviera.webp"); --horizon: 0%;
+  --canvas: #f4f6f6; --panel: #e9eff3; --raised: #fffffb;
+  --text: #1b3245; --soft: #506878; --focus: #174b70; --ink-on-hue: #ffffff;
+  --muse-1: #174b70; --muse-2: #ca5539; --muse-3: #175382; --good: #14664f;
+  --bad: #a52422;
+}
+
+[data-scene][data-theme="riviera-dark"] {
+  color-scheme: dark;
+  --scene: url("/scenes/riviera.webp"); --horizon: 100%;
+  --canvas: #101c34; --panel: #15223e; --raised: #1c2d4b;
+  --text: #f5f6fb; --soft: #b9c9e2; --focus: #a3cdfb; --ink-on-hue: #092342;
+  --muse-1: #a3cdfb; --muse-2: #fbb8a2; --muse-3: #b5d8f8; --good: #a3e3c9;
+  --bad: #ffb4ac;
+}
+
+[data-scene][data-theme="kyoto"] {
+  color-scheme: light;
+  --scene: url("/scenes/kyoto.webp"); --horizon: 0%;
+  --canvas: #faf2e9; --panel: #f1e7dc; --raised: #fffcf8;
+  --text: #3b241d; --soft: #745d52; --focus: #973d25; --ink-on-hue: #ffffff;
+  --muse-1: #973d25; --muse-2: #bf521e; --muse-3: #923418; --good: #396641;
+  --bad: #a52422;
+}
+
+[data-scene][data-theme="kyoto-dark"] {
+  color-scheme: dark;
+  --scene: url("/scenes/kyoto.webp"); --horizon: 100%;
+  --canvas: #201b1b; --panel: #2d2221; --raised: #362927;
+  --text: #fff3e5; --soft: #d7bdae; --focus: #ffb78d; --ink-on-hue: #431a0b;
+  --muse-1: #ffb78d; --muse-2: #f49265; --muse-3: #ffd0a7; --good: #bee4b3;
+  --bad: #ffb4ac;
+}
+
+[data-scene][data-theme="lofoten"] {
+  color-scheme: light;
+  --scene: url("/scenes/lofoten.webp"); --horizon: 0%;
+  --canvas: #edf5f0; --panel: #e4eee8; --raised: #fbfffd;
+  --text: #123d34; --soft: #48685e; --focus: #125e50; --ink-on-hue: #ffffff;
+  --muse-1: #125e50; --muse-2: #ab5233; --muse-3: #126452; --good: #1e6544;
+  --bad: #a52422;
+}
+
+[data-scene][data-theme="lofoten-dark"] {
+  color-scheme: dark;
+  --scene: url("/scenes/lofoten.webp"); --horizon: 100%;
+  --canvas: #0a211e; --panel: #0e2b28; --raised: #163833;
+  --text: #e7f9f2; --soft: #a4c9bf; --focus: #90e7c8; --ink-on-hue: #042d21;
+  --muse-1: #90e7c8; --muse-2: #f2b18b; --muse-3: #99efd6; --good: #b7ecc0;
+  --bad: #ffb4ac;
+}
+
+[data-scene][data-theme="dolomites"] {
+  color-scheme: light;
+  --scene: url("/scenes/dolomites.webp"); --horizon: 0%;
+  --canvas: #f0f4fb; --panel: #e6ebf3; --raised: #fdfdff;
+  --text: #222f4d; --soft: #576780; --focus: #354f8e; --ink-on-hue: #ffffff;
+  --muse-1: #354f8e; --muse-2: #b05244; --muse-3: #385993; --good: #126454;
+  --bad: #a52422;
+}
+
+[data-scene][data-theme="dolomites-dark"] {
+  color-scheme: dark;
+  --scene: url("/scenes/dolomites.webp"); --horizon: 100%;
+  --canvas: #131c2b; --panel: #1e2939; --raised: #223249;
+  --text: #f4f7ff; --soft: #bacce7; --focus: #b4ceff; --ink-on-hue: #192849;
+  --muse-1: #b4ceff; --muse-2: #ffb99f; --muse-3: #c8dbff; --good: #9dedd9;
+  --bad: #ffb4ac;
+}
+
+[data-scene][data-theme="namib"] {
+  color-scheme: light;
+  --scene: url("/scenes/namib.webp"); --horizon: 0%;
+  --canvas: #faf2e3; --panel: #f0e2cc; --raised: #fffbf3;
+  --text: #452b10; --soft: #735938; --focus: #854517; --ink-on-hue: #ffffff;
+  --muse-1: #854517; --muse-2: #9c4723; --muse-3: #8b420f; --good: #576427;
+  --bad: #a52422;
+}
+
+[data-scene][data-theme="namib-dark"] {
+  color-scheme: dark;
+  --scene: url("/scenes/namib.webp"); --horizon: 100%;
+  --canvas: #221b15; --panel: #31241c; --raised: #3b2c20;
+  --text: #fff4df; --soft: #d8c0a2; --focus: #f3be75; --ink-on-hue: #39250d;
+  --muse-1: #f3be75; --muse-2: #f69d70; --muse-3: #ffdaa5; --good: #c1dda3;
+  --bad: #ffb4ac;
+}
+
+[data-scene][data-theme="phewa"] {
+  color-scheme: light;
+  --scene: url("/scenes/phewa.webp"); --horizon: 0%;
+  --canvas: #faf8f1; --panel: #f0f0e7; --raised: #fffef9;
+  --text: #202f29; --soft: #53685d; --focus: #254f3f; --ink-on-hue: #fffef7;
+  --muse-1: #254f3f; --muse-2: #b34129; --muse-3: #285a44; --good: #206748;
+  --bad: #a52422;
+}
+
+[data-scene][data-theme="phewa-dark"] {
+  color-scheme: dark;
+  --scene: url("/scenes/phewa.webp"); --horizon: 100%;
+  --canvas: #102026; --panel: #162c30; --raised: #1a3439;
+  --text: #eef3f4; --soft: #b2cbcb; --focus: #9cdedb; --ink-on-hue: #102936;
+  --muse-1: #9cdedb; --muse-2: #f6b391; --muse-3: #ffc397; --good: #93e1c8;
+  --bad: #ffb4ac;
+}
+
+[data-scene][data-theme="linen"] {
+  color-scheme: light;
+  --scene: linear-gradient(145deg, var(--raised), var(--panel)); --horizon: 0%;
+  --canvas: #f5f2e9; --panel: #ece7de; --raised: #fffef9;
+  --text: #322d27; --soft: #655d51; --focus: #514837; --ink-on-hue: #ffffff;
+  --muse-1: #514837; --muse-2: #9d583b; --muse-3: #684922; --good: #4c623a;
+  --bad: #a52422;
+}
+
+[data-scene][data-theme="linen-dark"] {
+  color-scheme: dark;
+  --scene: linear-gradient(145deg, var(--raised), var(--panel)); --horizon: 100%;
+  --canvas: #1c1b19; --panel: #252421; --raised: #312f2b;
+  --text: #faf6ee; --soft: #ccc5b8; --focus: #e9dfcb; --ink-on-hue: #2f291f;
+  --muse-1: #e9dfcb; --muse-2: #f1ad80; --muse-3: #eddbc1; --good: #b5dcbc;
+  --bad: #ffb4ac;
+}
+
+[data-scene][data-theme="slate"] {
+  color-scheme: light;
+  --scene: linear-gradient(145deg, var(--raised), var(--panel)); --horizon: 0%;
+  --canvas: #f4f5f6; --panel: #e7eaed; --raised: #ffffff;
+  --text: #1e252d; --soft: #515d68; --focus: #212d39; --ink-on-hue: #ffffff;
+  --muse-1: #212d39; --muse-2: #4c647a; --muse-3: #274964; --good: #18624c;
+  --bad: #a52422;
+}
+
+[data-scene][data-theme="slate-dark"] {
+  color-scheme: dark;
+  --scene: linear-gradient(145deg, var(--raised), var(--panel)); --horizon: 100%;
+  --canvas: #101114; --panel: #181a1f; --raised: #222429;
+  --text: #f6f7fb; --soft: #bbbfc9; --focus: #e4e8ef; --ink-on-hue: #191c22;
+  --muse-1: #e4e8ef; --muse-2: #b6c9df; --muse-3: #dce3ec; --good: #a7dbcb;
+  --bad: #ffb4ac;
+}

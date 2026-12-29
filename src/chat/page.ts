@@ -134,7 +134,7 @@ function wrapSvg(svg: string, title: string): string {
 <style>
   html,body{height:100%;margin:0;overflow:hidden;background:var(--canvas);color:var(--text);font-family:var(--sans)}
   .shell{display:flex;flex-direction:column;height:100%}
-  .bar{display:flex;align-items:center;gap:6px;padding:10px 14px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--panel) 84%,transparent);backdrop-filter:blur(10px);z-index:2}
+  .bar{display:flex;align-items:center;gap:6px;padding:10px 14px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--panel) 94%,var(--canvas));z-index:2}
   .bar .sp{flex:1}
   .bar button{height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--raised);color:var(--soft);font-size:12.5px;font-weight:500;cursor:pointer;transition:background 120ms,color 120ms,border-color 120ms}
   .bar button:hover{background:var(--high);color:var(--text);border-color:var(--edge)}
@@ -230,7 +230,7 @@ function wrapMermaid(code: string, title: string): string {
 <style>
   html,body{height:100%;margin:0;overflow:hidden;background:var(--canvas);color:var(--text);font-family:var(--sans)}
   .shell{display:flex;flex-direction:column;height:100%}
-  .bar{display:flex;align-items:center;gap:6px;padding:10px 14px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--panel) 84%,transparent);backdrop-filter:blur(10px);z-index:2}
+  .bar{display:flex;align-items:center;gap:6px;padding:10px 14px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--panel) 94%,var(--canvas));z-index:2}
   .bar .sp{flex:1}
   .bar button{height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--raised);color:var(--soft);font-size:12.5px;font-weight:500;cursor:pointer;transition:background 120ms,color 120ms}
   .bar button:hover{background:var(--high);color:var(--text)}
@@ -433,9 +433,9 @@ export function collectPages(texts: string[]): Map<string, Artifact> {
   return collectArtifacts(texts.map((text) => ({ role: "assistant", done: true, text })));
 }
 
-/** While Muse is still writing a question. */
-export function writing(): HTMLElement {
+/** While Muse is still writing an interactive block. */
+export function writing(label = "Preparing a question…"): HTMLElement {
   const node = el("div", "writing question");
-  node.append(el("span", "writing-bar"), el("span", "writing-text", "Preparing a question…"));
+  node.append(el("span", "writing-bar"), el("span", "writing-text", label));
   return node;
 }

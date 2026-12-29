@@ -3,6 +3,7 @@
 import { el } from "./markdown";
 
 export type Step = {
+  muse_task?: number | null;
   id: string;
   at_ms: number;
   done_ms: number | null;

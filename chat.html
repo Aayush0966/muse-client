@@ -43,6 +43,7 @@
         </div>
         <button id="activity-toggle" class="icon" type="button" aria-label="Activity" title="Show or hide what Muse is doing" aria-controls="activity" aria-expanded="false">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3 7 4-14 3 7h4" /></svg>
+          <span id="activity-label">Activity</span>
           <span id="activity-badge" class="tab-dot working" hidden></span>
         </button>
         <button id="chat-search" class="icon" type="button" aria-label="Search messages" title="Search (Ctrl+F)">
@@ -68,6 +69,10 @@
       </div>
       <div id="search-results"></div>
     </section>
+    <button id="browser-watch" type="button" hidden>
+      <span class="watch-dot"></span>
+      <strong></strong><span class="watch-action" role="status"></span><span class="watch-open"></span>
+    </button>
     <main id="scroll">
       <section id="signin" hidden>
         <span class="mark" aria-hidden="true"></span>
@@ -135,6 +140,7 @@
             <button id="use" class="icon" type="button" aria-label="Use a skill" title="Use a skill (type / or @)" aria-expanded="false">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.200 6.300L20.500 12l-6.300 2.700L12 21l-2.200-6.300L3.500 12l6.300-2.700z" /></svg>
             </button>
+            <button id="add-task" type="button" title="Add a separate task to this message" aria-label="Add task">＋<span> Task</span></button>
             <button id="work-mode" class="picker-button" type="button" aria-pressed="true" title="Work mode: app browser, your other Muse, skills and interactive replies. Chat mode: discussion and research in Muse's own browser.">
               <span id="work-dot" class="mode-dot" aria-hidden="true"></span>
               <span id="work-label">Work</span>

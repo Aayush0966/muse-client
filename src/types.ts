@@ -2,6 +2,8 @@ export type Account = { id: string; label: string };
 export type MuseActivity = { account_id: string; name: string | null; action: string | null };
 // Mirrors TabStatus in src-tauri/src/tabs.rs.
 export type TabStatus = {
+  browser_steps?: [number, string][];
+  acting?: boolean;
   tab_id: string;
   kind: "chat" | "page";
   account_id: string;
@@ -94,7 +96,7 @@ export type RelayView = {
   status: { state: "off" | "connecting" | "connected" | "disconnected"; since: number; error: string | null; calls: number };
 };
 /** `chat` is the open Muse's chat or page tab; the rest are drawn here. */
-export type View = "board" | "now" | "chat" | "meetings" | "workflows" | "usage" | "settings" | "debug";
+export type View = "now" | "chat" | "meetings" | "workflows" | "settings" | "debug";
 /** A longer task a Muse finished (tabs.rs). */
 export type Finished = { account: string; title: string | null; at: number };
 // Mirrors State in src-tauri/src/update.rs.
@@ -107,7 +109,7 @@ export type UpdateState = {
 };
 // Mirrors Usage in src-tauri/src/gateway/usage.rs.
 export type Meter = { label: string; value: string; percent: number | null };
-export type Usage = { plan: string; main: Meter; extra: Meter | null; note: string | null; delta_today?: number | null };
+export type Usage = { plan: string; main: Meter; extra: Meter | null; note: string | null; history: { today: string; daily: Record<string, number>; month: number } | null };
 
 /** A Muse silently listening to a Google Meet call (src-tauri/src/meet/mod.rs). */
 export type Meeting = {

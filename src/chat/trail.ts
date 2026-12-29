@@ -78,6 +78,7 @@ export function trailView(
 /** Keep the clocks of running trails going without a redraw. */
 export function startTrailClock(root: HTMLElement) {
   setInterval(() => {
+    if (document.hidden) return;
     for (const node of root.querySelectorAll<HTMLElement>("[data-clock]")) node.textContent = span(Date.now() - Number(node.dataset.clock));
   }, 1000);
 }

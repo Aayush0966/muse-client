@@ -93,11 +93,17 @@ fn wants_wait(args: &Value) -> bool {
 fn open_below(
     app: &AppHandle,
     account: &str,
-    url: url::Url,
+    url: Option<url::Url>,
     args: &Value,
 ) -> Result<Value, Error> {
     super::tabs::may_open(app).map_err(takeover_error)?;
     let below = super::pages::shown_tab(app, account);
+    let Some(url) = url else {
+        let tab = super::pages::open_url(
+            app, account, super::pages::blank_url(app), Some(account), false, Some(&below), false,
+        )?;
+        return Ok(json!({"tab_id": tab, "account_id": account, "opened": true, "title": "New tab"}));
+    };
     let tab = super::pages::open(app, account, url.clone(), Some(account), false, Some(&below))?;
     let _action = super::tabs::begin_action(app, &tab, "Opening page").map_err(takeover_error)?;
     let mut out = json!({
@@ -107,8 +113,14 @@ fn open_below(
         "opened": true,
         "below_tab_id": below,
     });
-    if wants_wait(args) {
-        out["waited"] = wait_tab(app, &tab, args, None)?;
+    // Keep the opening action visible throughout the wait. The tab already
+    // exists on timeout, so give Muse its ID to avoid duplicate retries.
+    let explicit_wait = wants_wait(args);
+    let default_wait = json!({"timeout_ms": 12000});
+    match wait_tab(app, &tab, if explicit_wait { args } else { &default_wait }, None) {
+        Ok(page) if explicit_wait => out["waited"] = page,
+        Ok(page) => out["title"] = page["title"].clone(),
+        Err(error) => out["wait_error"] = json!(error.message()),
     }
     Ok(out)
 }
@@ -200,9 +212,14 @@ fn action_label(action: &str) -> &'static str {
 /// of browser.js' fixed operations. Refused while the user has the tab.
 pub(crate) fn workflow_act(app: &AppHandle, tab: &str, mut data: Value, doing: &'static str) -> Result<Value, String> {
     let account = workflow_page(app, tab)?;
-    let _work = super::tabs::begin_action(app, tab, doing).map_err(String::from)?;
+    let work = super::tabs::begin_action(app, tab, doing).map_err(String::from)?;
     data["muse_cursor"] = json!(super::tabs::muse_name(app, &account));
-    page(app, tab, data).map_err(Error::message)
+    let click = data["op"] == "click";
+    let result = page(app, tab, data).map_err(Error::message);
+    if click {
+        work.click_result(&result);
+    }
+    result
 }
 
 /// The same without marking the tab as worked in: only to look.
@@ -234,10 +251,13 @@ pub(crate) fn is_app_action(action: &str) -> bool {
     APP_ACTIONS.contains(&action)
 }
 
-/// The page tab of `account` that was last worked in.
-fn last_page(app: &AppHandle, account: &str) -> Option<String> {
-    let pages: Vec<String> = super::pages::all(app).into_iter().filter(|p| p.account == account).map(|p| p.id).collect();
-    super::tabs::last_used(app, &pages).or_else(|| pages.last().cloned())
+/// Never infer the target of one task from another task's last action.
+fn implicit_page(mut ids: impl Iterator<Item = String>) -> Result<String, String> {
+    let first = ids.next().ok_or("open a page first")?;
+    if ids.next().is_some() {
+        return Err("multiple pages are open. Use list_tabs and pass the intended tab_id".into());
+    }
+    Ok(first)
 }
 
 /// A request Muse wrote in its chat or sent through the relay. It can only
@@ -252,9 +272,10 @@ pub(crate) fn app_call(app: &AppHandle, account: &str, action: &str, mut args: V
     }
     let on_a_tab = TAB_ACTIONS.contains(&action) || matches!(action, "attention" | "close_tab");
     if on_a_tab {
-        let tab = match opt_str(&args, "tab_id") {
-            Some(tab) => super::sanitize_id(tab),
-            None => last_page(app, account).ok_or("open a page first")?,
+        let tab = match args.get("tab_id") {
+            Some(Value::String(id)) => id.clone(),
+            Some(_) => return Err("tab_id must be the string returned by open or list_tabs".into()),
+            None => implicit_page(super::pages::all(app).into_iter().filter(|p| p.account == account).map(|p| p.id))?,
         };
         if !super::pages::is_page_id(&tab) || super::pages::account_of(app, &tab).as_deref() != Some(account) {
             return Err(format!("{tab} is not one of your page tabs"));
@@ -273,21 +294,16 @@ pub(crate) fn app_call(app: &AppHandle, account: &str, action: &str, mut args: V
             tabs.retain(|t| t["account_id"] == account && t["kind"] == "page");
         }
     }
-    // A page just opened is more use once it has loaded.
-    if action == "open_tab" {
-        if let Some(tab) = result["tab_id"].as_str().map(String::from) {
-            if let Ok(page) = wait_tab(app, &tab, &json!({"timeout_ms": 12000}), None) {
-                result["title"] = page["title"].clone();
-            }
-        }
-    }
     Ok(result)
 }
 
 
 fn dispatch(app: &AppHandle, own: &str, action: &str, args: &Value, mode: ApprovalMode) -> Result<Value, Error> {
     if action == "open_tab" {
-        let url = super::pages::web_url(str_arg(args, "url")?)?;
+        let url = match args.get("url") {
+            None => None,
+            Some(_) => Some(super::pages::web_url(str_arg(args, "url")?)?),
+        };
         let opened = open_below(app, own, url, args)?;
         // Closed again once Muse's task is done (muse_tabs.rs).
         if let Some(tab) = opened["tab_id"].as_str() {
@@ -302,8 +318,11 @@ fn dispatch(app: &AppHandle, own: &str, action: &str, args: &Value, mode: Approv
         if !super::pages::is_page_id(&tab) {
             return Err(Error::Bad("open a page first".into()));
         }
-        let _work = super::tabs::begin_action(app, &tab, action_label(action)).map_err(takeover_error)?;
+        let work = super::tabs::begin_action(app, &tab, action_label(action)).map_err(takeover_error)?;
         let result = act_on_tab(app, action, args, &tab, &account);
+        if action == "click" {
+            work.click_result(&result);
+        }
         return result.map(|mut v| {
             v["tab_id"] = json!(tab);
             v["account_id"] = json!(account);
@@ -315,6 +334,9 @@ fn dispatch(app: &AppHandle, own: &str, action: &str, args: &Value, mode: Approv
             let mut tabs = json!(block(super::tabs::get_tabs_status(app.clone()))?);
             if let Some(tabs) = tabs.as_array_mut() {
                 tabs.retain(|t| t["account_id"] == own);
+                for tab in tabs.iter_mut().filter_map(Value::as_object_mut) {
+                    tab.remove("browser_steps");
+                }
             }
             Ok(json!({"tabs": tabs}))
         }
@@ -347,10 +369,21 @@ fn dispatch(app: &AppHandle, own: &str, action: &str, args: &Value, mode: Approv
     }
 }
 
+/// Raw ARGB32/RGB24 pixels copied off the GTK main thread so PNG zlib encoding
+/// runs on a worker thread instead of stalling UI scrolling and input.
+#[cfg(target_os = "linux")]
+struct RawSnapshot {
+    format: cairo::Format,
+    width: i32,
+    height: i32,
+    stride: i32,
+    pixels: Vec<u8>,
+}
+
 /// The visible part of a tab as PNG, from WebKitGTK's snapshot API.
 #[cfg(target_os = "linux")]
 fn snapshot(wv: &tauri::Webview, width: Option<i32>) -> Result<Vec<u8>, Error> {
-    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
+    let (tx, rx) = mpsc::sync_channel::<Result<RawSnapshot, String>>(1);
     wv.with_webview(move |platform| {
         use webkit2gtk::{SnapshotOptions, SnapshotRegion, WebViewExt};
         let tx2 = tx.clone();
@@ -359,25 +392,43 @@ fn snapshot(wv: &tauri::Webview, width: Option<i32>) -> Result<Vec<u8>, Error> {
             SnapshotOptions::NONE,
             None::<&webkit2gtk::gio::Cancellable>,
             move |result| {
-                let png = result.map_err(|e| e.to_string()).and_then(|surface| {
+                let raw = result.map_err(|e| e.to_string()).and_then(|surface| {
                     let image = cairo::ImageSurface::try_from(surface)
                         .map_err(|_| "snapshot is not an image".to_string())?;
-                    let image = match width.filter(|w| *w < image.width()) {
+                    let mut image = match width.filter(|w| *w < image.width()) {
                         Some(width) => shrink(&image, width).map_err(|e| e.to_string())?,
                         None => image,
                     };
-                    let mut out = Vec::new();
-                    image.write_to_png(&mut out).map_err(|e| e.to_string())?;
-                    Ok(out)
+                    image.flush();
+                    let format = image.format();
+                    let w = image.width();
+                    let h = image.height();
+                    let stride = image.stride();
+                    let pixels = image.data().map_err(|e| e.to_string())?.to_vec();
+                    Ok(RawSnapshot { format, width: w, height: h, stride, pixels })
                 });
-                let _ = tx2.try_send(png);
+                let _ = tx2.try_send(raw);
             },
         );
     })
     .map_err(|e| Error::Bad(format!("screenshot failed: {e}")))?;
-    rx.recv_timeout(Duration::from_secs(10))
+    let raw = rx
+        .recv_timeout(Duration::from_secs(10))
         .map_err(|_| Error::Bad("screenshot timed out (is the tab still loading?)".into()))?
-        .map_err(|e| Error::Bad(format!("screenshot failed: {e}")))
+        .map_err(|e| Error::Bad(format!("screenshot failed: {e}")))?;
+    let surface = cairo::ImageSurface::create_for_data(
+        raw.pixels,
+        raw.format,
+        raw.width,
+        raw.height,
+        raw.stride,
+    )
+    .map_err(|e| Error::Bad(format!("screenshot buffer failed: {e}")))?;
+    let mut out = Vec::new();
+    surface
+        .write_to_png(&mut out)
+        .map_err(|e| Error::Bad(format!("screenshot encode failed: {e}")))?;
+    Ok(out)
 }
 
 /// The top of a picture, `width` wide and in the shape of the Activity
@@ -390,7 +441,7 @@ fn shrink(image: &cairo::ImageSurface, width: i32) -> Result<cairo::ImageSurface
     let draw = cairo::Context::new(&small)?;
     draw.scale(scale, scale);
     draw.set_source_surface(image, 0.0, 0.0)?;
-    draw.source().set_filter(cairo::Filter::Good);
+    draw.source().set_filter(cairo::Filter::Bilinear);
     draw.paint()?;
     Ok(small)
 }
@@ -400,7 +451,7 @@ fn shrink(image: &cairo::ImageSurface, width: i32) -> Result<cairo::ImageSurface
 pub(crate) async fn chat_page_look(app: AppHandle, webview: tauri::Webview, tab_id: String) -> Result<tauri::ipc::Response, String> {
     let tab = super::pages::own_page(&app, &webview, &tab_id)?;
     let page = super::webview_for(&app, &tab)?;
-    tauri::async_runtime::spawn_blocking(move || snapshot(&page, Some(640)))
+    tauri::async_runtime::spawn_blocking(move || snapshot(&page, Some(480)))
         .await
         .map_err(|e| e.to_string())?
         .map(tauri::ipc::Response::new)
@@ -415,7 +466,7 @@ pub(crate) async fn page_look(app: AppHandle, tab_id: String) -> Result<tauri::i
         return Err("that page is closed".into());
     }
     let page = super::webview_for(&app, &tab)?;
-    tauri::async_runtime::spawn_blocking(move || snapshot(&page, Some(640)))
+    tauri::async_runtime::spawn_blocking(move || snapshot(&page, Some(480)))
         .await
         .map_err(|e| e.to_string())?
         .map(tauri::ipc::Response::new)
@@ -447,6 +498,14 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tab_inference_requires_exactly_one_page() {
+        assert!(super::implicit_page(std::iter::empty()).is_err());
+        assert_eq!(super::implicit_page(["page-1".into()].into_iter()).unwrap(), "page-1");
+        let error = super::implicit_page(["page-1".into(), "page-2".into()].into_iter()).unwrap_err();
+        assert!(error.contains("list_tabs") && error.contains("tab_id"));
+    }
+
     #[test]
     fn base64_matches_the_standard() {
         assert_eq!(super::base64(b""), "");
@@ -611,7 +670,7 @@ fn act_on_tab(
             // it opens in a new tab below instead.
             if let Some(href) = v.get("open_url").and_then(Value::as_str) {
                 let url = super::pages::web_url(href)?;
-                return open_below(app, account, url, args);
+                return open_below(app, account, Some(url), args);
             }
             Ok(v)
         }

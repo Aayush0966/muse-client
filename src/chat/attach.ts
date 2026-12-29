@@ -66,7 +66,7 @@ export function createAttachments(chips: HTMLElement, changed: () => void, probl
           chip.append(el("span", "ext", (item.name.split(".").pop() || "file").slice(0, 4).toUpperCase()));
         }
         const words = el("span", "attached-name");
-        words.append(el("b", "", item.name), el("small", "", size(item.size)));
+        words.append(el("b", "", item.name), el("small", "", "Ready · " + size(item.size)));
         const remove = el("button", "", "✕");
         remove.type = "button";
         remove.setAttribute("aria-label", `Remove ${item.name}`);

@@ -115,6 +115,7 @@ function ask(title: string, about: string, action: string, value: string | null)
 }
 
 export function createChats(
+  account: string,
   current: () => string | null,
   jump: (session: string | null, messageId: string | null) => void,
   problem: (e: unknown) => void,
@@ -164,7 +165,95 @@ export function createChats(
   catsBar.setAttribute("aria-label", "Conversation categories");
 
   const body = el("div", "chats-body");
-  menu.replaceChildren(head, catsBar, body);
+  // Projects are local to this Muse. Never store chat contents or temporary IDs.
+  const projectKey = "muse.projects." + account;
+  let projects = new Map<string, string>();
+  try {
+    projects = new Map(JSON.parse(localStorage.getItem(projectKey) ?? "[]"));
+  } catch { /* An unreadable preference should not prevent opening a chat. */ }
+  const selected = new Set<string>();
+  let selecting = false;
+  let deleting = false;
+  const tools = el("div", "project-tools");
+  // Dialog clicks belong to the picker until the action finishes.
+  $("ask").addEventListener("click", event => event.stopPropagation());
+  const project = el("select");
+  project.setAttribute("aria-label", "Filter by project");
+  const select = el("button", "", "Select");
+  const move = el("select");
+  move.setAttribute("aria-label", "Move selected chats to project");
+  const trash = el("button", "danger");
+  tools.append(project, select, move, trash);
+  menu.replaceChildren(head, tools, catsBar, body);
+
+  function updateTools() {
+    const names = [...new Set(projects.values())].sort();
+    const filter = project.value;
+    project.replaceChildren(new Option("All projects", ""), ...names.map(n => new Option(n, n)));
+    if (names.includes(filter)) project.value = filter;
+    move.replaceChildren(new Option("Move to…", ""), new Option("+ New project", ""), new Option("Unassigned", ""),
+      ...names.map(n => new Option(n, n)));
+    project.hidden = !names.length || selecting;
+    move.hidden = trash.hidden = !selecting;
+    trash.disabled = move.disabled = !selected.size || deleting;
+    select.disabled = deleting;
+    select.textContent = selecting ? "Cancel" : "Select";
+    trash.textContent = deleting ? "Deleting…" : "Delete (" + selected.size + ")";
+  }
+
+  function saveProjects() {
+    try { localStorage.setItem(projectKey, JSON.stringify([...projects])); }
+    catch (e) { problem(e); }
+  }
+
+  project.onchange = () => { activeCategory = "all"; renderMenu(); };
+  select.onclick = () => {
+    selecting = !selecting;
+    selected.clear();
+    confirmDeleteId = null;
+    renderMenu();
+  };
+  move.onchange = async () => {
+    const index = move.selectedIndex;
+    if (!index || deleting) return;
+    const ids = [...selected];
+    const name = index === 1 ? await ask("New project", "Choose a name for these chats.", "Move", "") : move.value;
+    move.selectedIndex = 0;
+    if (name === null || (!name && index !== 2)) return;
+    for (const id of ids) {
+      if (name) projects.set(id, name);
+      else projects.delete(id);
+    }
+    saveProjects();
+    selecting = false;
+    selected.clear();
+    updateTools();
+    project.value = name;
+    renderMenu();
+  };
+  trash.onclick = async (event) => {
+    if (!event.isTrusted || deleting || !selected.size) return;
+    const ids = [...selected];
+    const titles = ids.map(id => sessions.find(s => s.id === id)?.title || "New chat");
+    if (await ask("Delete " + ids.length + " chats?", "Permanently delete these chats and their messages? " + titles.join(", "), "Delete", null) === null) return;
+    deleting = true;
+    updateTools();
+    const failed = [];
+    for (const session of ids) {
+      try {
+        await invoke("chat_delete", { session });
+        projects.delete(session);
+        selected.delete(session);
+        sessions = sessions.filter(s => s.id !== session);
+      } catch { failed.push(session); }
+    }
+    saveProjects();
+    deleting = false;
+    selecting = !!failed.length;
+    show();
+    if (failed.length) problem("Could not delete " + failed.length + " chats. They remain selected.");
+  };
+
 
   function positionMenu() {
     if (window.innerWidth <= 460) {
@@ -183,6 +272,7 @@ export function createChats(
       requestAnimationFrame(() => filterInput.focus());
     } else {
       confirmDeleteId = null;
+      if (!deleting && !$("ask").matches("[open]")) { selected.clear(); selecting = false; updateTools(); }
       if (filterText) {
         filterText = "";
         filterInput.value = "";
@@ -302,6 +392,8 @@ export function createChats(
     renderMenu();
     invoke("chat_delete", { session: sessionId })
       .then(() => {
+        projects.delete(sessionId);
+        saveProjects();
         sessions = sessions.filter((s) => s.id !== sessionId);
         deletingIds.delete(sessionId);
         show();
@@ -336,7 +428,13 @@ export function createChats(
     const mainBtn = el("button", "chat-row-main");
     mainBtn.type = "button";
     mainBtn.setAttribute("aria-current", item.active ? "true" : "false");
-    mainBtn.disabled = isDeleting;
+    const selectable = !isMain && !item.temporary;
+    mainBtn.disabled = isDeleting || (selecting && (!selectable || deleting));
+    if (selecting && selectable) {
+      mainBtn.setAttribute("role", "checkbox");
+      mainBtn.setAttribute("aria-checked", String(selected.has(item.id)));
+      mainBtn.append(el("span", "selection", selected.has(item.id) ? "✓" : ""));
+    }
 
     const iconPaths =
       isMain ? ICONS.main
@@ -361,6 +459,8 @@ export function createChats(
 
     const titleEl = el("span", "chat-row-title", item.title);
     mainBtn.append(titleEl);
+    const name = selectable && projects.get(item.id);
+    if (name && !selecting) mainBtn.append(el("span", "chat-row-tag project-name", name));
     if (isMain) {
       mainBtn.append(el("span", "chat-row-tag", "Pinned"));
     } else if (item.temporary) {
@@ -370,6 +470,14 @@ export function createChats(
     mainBtn.addEventListener("click", (event) => {
       event.stopPropagation();
       if (!event.isTrusted || isDeleting) return;
+      if (selecting) {
+        if (selected.has(item.id)) selected.delete(item.id);
+        else selected.add(item.id);
+        mainBtn.setAttribute("aria-checked", String(selected.has(item.id)));
+        mainBtn.querySelector(".selection")!.textContent = selected.has(item.id) ? "✓" : "";
+        updateTools();
+        return;
+      }
       if (confirmDeleteId === item.id) {
         confirmDeleteId = null;
         renderMenu();
@@ -381,7 +489,7 @@ export function createChats(
 
     row.append(mainBtn);
 
-    if (!isMain) {
+    if (!isMain && !selecting) {
       const actions = el("div", "chat-row-actions");
       if (isConfirming) {
         const confirmBtn = el("button", "chat-act confirm", "Delete?");
@@ -442,8 +550,9 @@ export function createChats(
   }
 
   function renderMenu() {
+    updateTools();
     const activeId = current() ?? "";
-    const sideItems = sessions.map((s) => {
+    const sideItems = sessions.filter(s => !project.value || projects.get(s.id) === project.value).map((s) => {
       const tab = openTabs.find((t) => (t.session ?? "") === s.id);
       return {
         id: s.id,
@@ -495,7 +604,7 @@ export function createChats(
     const nodes: HTMLElement[] = [];
 
     // Pinned Main chat at top when on All (and matches query).
-    if (activeCategory === "all" && matchesQuery("Main chat", "main")) {
+    if (!project.value && !selecting && activeCategory === "all" && matchesQuery("Main chat", "main")) {
       const mainTab = openTabs.find((t) => !t.session);
       nodes.push(
         makeRow({
@@ -561,7 +670,7 @@ export function createChats(
 
   const go = (session: string | null) => invoke("chat_switch", { session }).catch(problem);
 
-  button.addEventListener("focus", () => void load().catch(problem));
+
   $("chat-temp").addEventListener("click", (event) => {
     if (!event.isTrusted) return;
     invoke("chat_new_temporary").then(() => void load().catch(() => {}), problem);
@@ -579,7 +688,11 @@ export function createChats(
     const title = sessions.find((s) => s.id === session)?.title || "this chat";
     const sure = await ask("Delete chat?", `“${title}” and its messages will be deleted for good.`, "Delete", null);
     if (sure === null) return;
-    invoke("chat_delete", { session }).then(() => load(), problem);
+    invoke("chat_delete", { session }).then(() => {
+      projects.delete(session);
+      saveProjects();
+      return load();
+    }, problem);
   });
 
   const panel = $("search");

@@ -1,37 +1,16 @@
 // The panel beside the chat: the pages Muse works in (pages.ts), and under
-// them what it did, one task per request, with every step of each.
+// them what it did, grouped by the task IDs Muse reports.
 import { el } from "./markdown";
-import { row, span, type Step } from "./steps";
+import { row, span } from "./steps";
+import { isOpen, statusLabel, type Task } from "./taskTimeline";
 
-export type Ask = { at_ms: number; text: string };
-export type Task = { id: string; title: string; steps: Step[]; current: boolean };
-
-/** A step running, or a task silent, this long is worth pointing at. */
 const SLOW_MS = 60_000;
-
-/** Each step belongs to the last thing the user asked before it. Newest first;
-    the newest is kept while Muse works, even before its first step. */
-export function tasks(asks: Ask[], steps: Step[], working: boolean): Task[] {
-  const all: Task[] = [...asks]
-    .sort((a, b) => a.at_ms - b.at_ms)
-    .map((a) => ({ id: `ask-${a.at_ms}`, title: a.text.trim().split("\n")[0].slice(0, 90) || "Files", steps: [], current: false }));
-  const times = [...asks].map((a) => a.at_ms).sort((a, b) => a - b);
-  const earlier: Task = { id: "earlier", title: "Earlier work", steps: [], current: false };
-  for (const step of [...steps].sort((a, b) => a.at_ms - b.at_ms)) {
-    let i = times.length - 1;
-    while (i >= 0 && times[i] > step.at_ms) i--;
-    (all[i] ?? earlier).steps.push(step);
-  }
-  all.unshift(earlier);
-  if (working) all[all.length - 1].current = true;
-  return all.filter((t) => t.steps.length || t.current).reverse();
-}
 
 /** Steps whose output the user opened. */
 const opened = new Set<string>();
 /** Tasks the user folded or unfolded; the rest follow the default. */
 const chosen = new Map<string, boolean>();
-let drawnKey = "";
+const cards = new Map<string, { key: string; node: HTMLElement }>();
 
 /** Elapsed times move without new state: only their text changes. */
 function tick(root: HTMLElement) {
@@ -50,19 +29,38 @@ function live(say: string, since: number, tag: string, name: string) {
   return node;
 }
 
-function taskView(task: Task, first: boolean, doing: string): HTMLElement {
+function taskView(task: Task, first: boolean): HTMLElement {
   const node = el("details", "task");
-  node.open = chosen.get(task.id) ?? first;
-  const running = task.steps.filter((s) => s.state === "running");
-  const failed = task.steps.filter((s) => s.state === "failed").length;
-  const state = task.current || running.length ? "running" : failed ? "failed" : "done";
-  node.classList.add(state);
+  node.open = chosen.get(task.id) ?? (first || isOpen(task));
+  node.classList.add(task.state);
   const head = el("summary", "task-head");
   head.addEventListener("click", () => chosen.set(task.id, !node.open));
-  const tools = task.steps.filter((s) => s.source !== "think").length;
-  const count = [tools ? `${tools} step${tools === 1 ? "" : "s"}` : "", failed ? `${failed} failed` : ""].filter(Boolean).join(", ");
-  head.append(el("b", "", task.title), el("span", "task-state", [state === "running" ? "Working" : "Done", count].filter(Boolean).join(", ")));
+  const latest = task.reports[task.reports.length - 1];
+  const percent = task.progress == null ? "" : " · " + task.progress + "%";
+  const time = latest ? " · " + new Date(latest.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+  head.append(el("b", "", task.title), el("span", "task-state", statusLabel[task.state] + percent + time));
   node.append(head);
+  if (task.progress != null) {
+    const meter = el("progress", "task-progress");
+    meter.max = 100;
+    meter.value = task.progress;
+    meter.setAttribute("aria-label", "Progress reported by Muse");
+    node.append(meter);
+  }
+  if (latest) {
+    const text = el("p", "task-now", latest.text);
+    text.title = "Muse updated this task at " + new Date(latest.at).toLocaleTimeString();
+    if (latest.text !== statusLabel[task.state]) node.append(text);
+    if (task.reports.length > 1) {
+      const history = el("details", "task-history");
+      history.append(el("summary", "", "Earlier updates"));
+      for (const report of task.reports.slice(0, -1)) {
+        const time = new Date(report.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        history.append(el("p", "", time + " · " + report.text));
+      }
+      node.append(history);
+    }
+  }
   for (const step of task.steps) {
     const view = row(step, opened);
     if (step.state === "running") {
@@ -70,26 +68,52 @@ function taskView(task: Task, first: boolean, doing: string): HTMLElement {
     }
     node.append(view);
   }
-  if (task.current) {
-    const last = task.steps[task.steps.length - 1];
-    node.append(el("p", "task-now", doing));
-    if (!running.length && last) node.append(live("No new step for", last.done_ms ?? last.at_ms, "p", "task-quiet"));
+  if (task.reply) {
+    const reply = task.reply;
+    const jump = el("button", "task-answer", "View reply ↗");
+    jump.title = "Go to reply";
+    jump.onclick = () => {
+      const article = document.querySelector<HTMLElement>(`article[data-id="${CSS.escape(reply.id)}"]`);
+      const heading = reply.number && article && [...article.querySelectorAll("h2,h3,h4")].find(h =>
+        h.textContent?.match(/^Task\s+(\d+)\b/i)?.[1] === String(reply.number));
+      (heading || article)?.scrollIntoView({ block: "center" });
+      article?.classList.add("found");
+      setTimeout(() => article?.classList.remove("found"), 1600);
+    };
+    node.append(jump);
   }
   return node;
 }
 
-export function drawActivity(root: HTMLElement, list: Task[], doing: string) {
-  const key = JSON.stringify([list, doing]);
-  if (key === drawnKey) return;
-  drawnKey = key;
-  const at = root.scrollTop;
-  root.replaceChildren(
-    ...(list.length ? list.map((task, i) => taskView(task, i === 0, doing)) : [el("p", "task-none", "Nothing yet. Ask Muse something and each step shows here.")]),
-  );
-  root.scrollTop = at;
+export function drawActivity(root: HTMLElement, list: Task[]) {
+  const keep = new Set<string>();
+  const nodes = list.map((task, i) => {
+    const key = JSON.stringify([task, i === 0]);
+    keep.add(task.id);
+    let card = cards.get(task.id);
+    if (card?.key !== key) {
+      const node = taskView(task, i === 0);
+      const history = node.querySelector<HTMLDetailsElement>(".task-history");
+      if (history && card?.node.querySelector(".task-history[open]")) history.open = true;
+      card = { key, node };
+      cards.set(task.id, card);
+    }
+    return card.node;
+  });
+  for (const id of cards.keys()) if (!keep.has(id)) {
+    cards.delete(id);
+    chosen.delete(id);
+  }
+  if (!nodes.length) nodes.push(el("p", "task-none", "No task updates from Muse yet."));
+  const wanted = new Set(nodes);
+  for (const child of [...root.children]) if (!wanted.has(child as HTMLElement)) child.remove();
+  nodes.forEach((node, index) => {
+    const current = root.children.item(index);
+    if (current !== node) root.insertBefore(node, current);
+  });
   tick(root);
 }
 
 export function startClock(root: HTMLElement) {
-  setInterval(() => tick(root), 1000);
+  setInterval(() => { if (!document.hidden && root.offsetParent) tick(root); }, 1000);
 }

@@ -32,6 +32,33 @@ pub struct Card {
     pub status: Option<String>,
 }
 
+/// Pure display data from Muse. A task update is never an app-tool request.
+#[derive(Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct TaskUpdate {
+    pub id: u32,
+    pub title: String,
+    pub state: String,
+    #[serde(default)]
+    pub note: String,
+    pub progress: Option<u8>,
+}
+
+impl TaskUpdate {
+    fn parse(value: Value) -> Option<Self> {
+        let mut update: Self = serde_json::from_value(value).ok()?;
+        if update.id == 0 || update.title.trim().is_empty()
+            || !matches!(update.state.as_str(), "queued" | "working" | "blocked" | "done" | "failed" | "cancelled")
+            || update.progress.is_some_and(|n| n > 100)
+        {
+            return None;
+        }
+        update.title = update.title.trim().chars().take(100).collect();
+        update.note = update.note.trim().chars().take(320).collect();
+        Some(update)
+    }
+}
+
 #[derive(Serialize, Clone, PartialEq, Debug, Default)]
 pub struct Message {
     pub seq: i64,
@@ -63,6 +90,8 @@ pub struct Message {
     pub intro: bool,
     /// The app's answer to a tool request; not something the user typed.
     pub tool_result: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub task_updates: Vec<TaskUpdate>,
     /// Things Muse asked this app to do. Never sent to the page.
     #[serde(skip)]
     pub requests: Vec<Value>,
@@ -104,7 +133,7 @@ fn strip_user(message: &mut Message) {
         return;
     }
     message.intro = !take_blocks(&mut message.text, CONTEXT_OPEN, CONTEXT_CLOSE).is_empty();
-    // Messages sent before 0.2.22 carried a longer note.
+    // Hide current access instructions and legacy mode notes.
     take_blocks(&mut message.text, MODE_OPEN, MODE_CLOSE);
     for mark in [WORK_MARK, CHAT_MARK] {
         if let Some(rest) = message.text.strip_suffix(mark).filter(|rest| rest.is_empty() || rest.ends_with('\n')) {
@@ -124,19 +153,14 @@ pub fn normalize_assistant_id(id: &str) -> &str {
     id.strip_prefix("assistant-msg-").filter(|rest| !rest.is_empty()).unwrap_or(id)
 }
 
-/// Clean a live streaming draft for display: strips any complete or in-progress
-/// ```muse-app tool blocks so raw JSON never flashes in the chat bubble.
-pub fn clean_draft_text(text: &str) -> String {
-    split_requests(text).0
-}
-
-/// Take the ```muse-app blocks out of a reply: (the rest, the requests). A
-/// block still being written is hidden and not acted on.
-fn split_requests(text: &str) -> (String, Vec<Value>) {
+/// Only complete, top-level Muse fences are meaningful. Separate display
+/// updates from executable requests at the parser, including in live drafts.
+pub(super) fn split_requests(text: &str) -> (String, Vec<Value>, Vec<TaskUpdate>) {
+    let mut updates = Vec::new();
     let mut rest = String::new();
     let mut requests = Vec::new();
-    // The fence of an open block: ordinary (false = skip) or ours.
-    let mut open: Option<(String, bool)> = None;
+    // (opening marks, language). Leave ordinary code samples intact.
+    let mut open: Option<(String, &str)> = None;
     let mut body = String::new();
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
@@ -144,21 +168,33 @@ fn split_requests(text: &str) -> (String, Vec<Value>) {
             None => {
                 let marks: String = trimmed.chars().take_while(|c| *c == '`' || *c == '~').collect();
                 if marks.len() >= 3 {
-                    let ours = trimmed[marks.len()..].trim() == FENCE;
-                    open = Some((marks, ours));
-                    if ours {
+                    let language = trimmed[marks.len()..].trim();
+                    open = Some((marks, language));
+                    if matches!(language, FENCE | "muse-tasks") {
                         continue;
                     }
                 }
                 rest.push_str(line);
             }
-            Some((marks, ours)) => {
+            Some((marks, language)) => {
                 let closes = trimmed.starts_with(marks.as_str()) && trimmed.chars().all(|c| marks.starts_with(c));
-                if !*ours {
+                if !matches!(*language, FENCE | "muse-tasks") {
                     // Another language's block, even one showing ours inside.
                     rest.push_str(line);
                 } else if !closes {
                     body.push_str(line);
+                } else if *language == "muse-tasks" {
+                    if body.len() <= 32_768 && updates.len() < 32 {
+                        if let Ok(value) = serde_json::from_str::<Value>(body.trim()) {
+                            let rows = match value {
+                                Value::Array(rows) => rows,
+                                row => vec![row],
+                            };
+                            let remaining = 32 - updates.len();
+                            updates.extend(rows.into_iter().take(remaining).filter_map(TaskUpdate::parse));
+                        }
+                    }
+                    body.clear();
                 } else {
                     match serde_json::from_str::<Value>(body.trim()) {
                         Ok(Value::Array(items)) => requests.extend(items),
@@ -175,7 +211,7 @@ fn split_requests(text: &str) -> (String, Vec<Value>) {
         }
     }
     requests.truncate(MOST_REQUESTS);
-    (rest.trim().to_string(), requests)
+    (rest.trim().to_string(), requests, updates)
 }
 
 /// Names arrive wrapped in Unicode isolates.
@@ -219,11 +255,14 @@ fn list_markdown(data: &Value) -> Option<String> {
 
 /// The media route for a sandbox path or media URL, or None if it is neither.
 pub fn media_path(reference: &str) -> Option<String> {
+    let reference = reference.trim();
     let relative = if let Some(rest) = reference.strip_prefix("sandbox://") {
         rest.to_string()
     } else if reference.starts_with("https://") || reference.starts_with("http://") {
         let url = url::Url::parse(reference).ok()?;
         url.path().strip_prefix("/media/raw/")?.to_string()
+    } else if reference.contains("://") || reference.starts_with("data:") || reference.starts_with("javascript:") {
+        return None;
     } else {
         reference.to_string()
     };
@@ -251,9 +290,9 @@ fn kind_of(mime: Option<&str>, name: &str) -> &'static str {
     let family = mime.and_then(|m| m.split('/').next()).unwrap_or("");
     let extension = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match (family, extension.as_str()) {
-        ("image", _) | ("", "png" | "jpg" | "jpeg" | "gif" | "webp") => "image",
-        ("audio", _) | ("", "mp3" | "wav" | "ogg" | "m4a") => "audio",
-        ("video", _) | ("", "mp4" | "webm" | "mov") => "video",
+        ("image", _) | ("", "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "avif" | "ico" | "jfif") => "image",
+        ("audio", _) | ("", "mp3" | "wav" | "ogg" | "m4a" | "flac" | "opus" | "aac") => "audio",
+        ("video", _) | ("", "mp4" | "webm" | "mov" | "mkv") => "video",
         _ => "file",
     }
 }
@@ -270,33 +309,96 @@ fn keep_extension(label: String, name: &str) -> String {
     }
 }
 
-fn add_file(files: &mut Vec<File>, item: &Value) {
-    let path = match item {
+fn extract_item_path(item: &Value) -> Option<&str> {
+    match item {
         Value::String(s) => Some(s.as_str()),
-        other => other["path"].as_str().or_else(|| other["variants"]["original"].as_str()),
+        other => [
+            &other["path"],
+            &other["file_path"],
+            &other["image_path"],
+            &other["media_path"],
+            &other["variants"]["original"],
+            &other["variants"]["large"],
+            &other["variants"]["medium"],
+            &other["variants"]["default"],
+            &other["variants"]["preview"],
+            &other["image_url"],
+            &other["media_url"],
+            &other["src"],
+            &other["url"],
+            &other["uri"],
+        ]
+        .into_iter()
+        .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty())),
+    }
+}
+
+fn add_file(files: &mut Vec<File>, item: &Value) {
+    add_file_with_hint(files, item, false);
+}
+
+fn add_file_with_hint(files: &mut Vec<File>, item: &Value, hint_image: bool) {
+    let Some(raw_path) = extract_item_path(item) else { return };
+    if item["missing"] == Value::Bool(true) {
+        return;
+    }
+    let mime = item["mime"]
+        .as_str()
+        .or_else(|| item["mime_type"].as_str())
+        .or_else(|| item["content_type"].as_str())
+        .map(String::from);
+    let raw_name = file_name(raw_path);
+    let mut detected_kind = kind_of(mime.as_deref(), &raw_name);
+    if detected_kind == "file" && hint_image {
+        detected_kind = "image";
+    }
+
+    let normalized_path = if raw_path.starts_with("sandbox://") || raw_path.contains("/media/raw/") {
+        if media_path(raw_path).is_none() {
+            return;
+        }
+        raw_path.to_string()
+    } else if raw_path.starts_with("workspace/") || raw_path.starts_with("/workspace/") {
+        let candidate = format!("sandbox://{}", raw_path.trim_start_matches('/'));
+        if media_path(&candidate).is_none() {
+            return;
+        }
+        candidate
+    } else if raw_path.starts_with("local://") {
+        if detected_kind != "image" {
+            return;
+        }
+        raw_path.to_string()
+    } else if (raw_path.starts_with("https://") || raw_path.starts_with("http://")) && detected_kind == "image" {
+        if url::Url::parse(raw_path).is_err() {
+            return;
+        }
+        raw_path.to_string()
+    } else {
+        return;
     };
-    let Some(path) = path else { return };
-    let is_media = path.starts_with("sandbox://") || path.contains("/media/raw/");
-    if !is_media || item["missing"] == Value::Bool(true) || media_path(path).is_none() {
+
+    if files.iter().any(|f| f.path == normalized_path) {
         return;
     }
-    if files.iter().any(|f| f.path == path) {
-        return;
-    }
-    let mime = item["mime"].as_str().or_else(|| item["mime_type"].as_str()).map(String::from);
-    let name = file_name(path);
+    let name = file_name(&normalized_path);
     files.push(File {
-        path: path.to_string(),
-        kind: kind_of(mime.as_deref(), &name),
-        name: first(&[&item["label"], &item["filename"]]).map(|label| keep_extension(label, &name)).unwrap_or(name),
+        path: normalized_path,
+        kind: detected_kind,
+        name: first(&[&item["label"], &item["filename"], &item["alt"], &item["caption"]])
+            .map(|label| keep_extension(label, &name))
+            .unwrap_or(name),
         mime,
-        bytes: item["byte_len"].as_u64().or_else(|| item["bytes_len"].as_u64()),
+        bytes: item["byte_len"]
+            .as_u64()
+            .or_else(|| item["bytes_len"].as_u64())
+            .or_else(|| item["size"].as_u64()),
     });
 }
 
-/// sandbox:// links written into text.
-fn sandbox_links(text: &str) -> impl Iterator<Item = &str> {
-    text.match_indices("sandbox://").map(|(start, _)| {
+/// sandbox:// or local:// links written into text.
+fn media_links_in_text<'a>(text: &'a str, scheme: &'static str) -> impl Iterator<Item = &'a str> {
+    text.match_indices(scheme).map(|(start, _)| {
         let rest = &text[start..];
         let end = rest.find(|c: char| c.is_whitespace() || ")]\"'>".contains(c)).unwrap_or(rest.len());
         &rest[..end]
@@ -306,14 +408,15 @@ fn sandbox_links(text: &str) -> impl Iterator<Item = &str> {
 /// Every downloadable file an event refers to.
 fn files_of(event: &Value) -> Vec<File> {
     let payload = &event["payload"];
+    let image_event = payload["kind"] == "image";
     let mut files = Vec::new();
     if let Some(data) = payload["data"].as_object() {
-        for value in data.values() {
+        add_file_with_hint(&mut files, &payload["data"], image_event);
+        for (key, value) in data {
+            let key_is_image = image_event || matches!(key.as_str(), "image" | "images" | "photo" | "photos" | "media");
             match value {
-                Value::Array(items) => items.iter().for_each(|i| add_file(&mut files, i)),
-                Value::Object(o) if o.contains_key("path") || o.contains_key("variants") => {
-                    add_file(&mut files, value)
-                }
+                Value::Array(items) => items.iter().for_each(|i| add_file_with_hint(&mut files, i, key_is_image)),
+                Value::Object(_) => add_file_with_hint(&mut files, value, key_is_image),
                 _ => {}
             }
         }
@@ -332,8 +435,13 @@ fn files_of(event: &Value) -> Vec<File> {
         }
     }
     for text in [&payload["fallback_text"], &payload["data"]["fallback_text"], &payload["display_text"], &payload["content"]] {
-        for link in text.as_str().into_iter().flat_map(sandbox_links) {
-            add_file(&mut files, &Value::from(link));
+        if let Some(s) = text.as_str() {
+            for link in media_links_in_text(s, "sandbox://") {
+                add_file(&mut files, &Value::from(link));
+            }
+            for link in media_links_in_text(s, "local://") {
+                add_file_with_hint(&mut files, &Value::from(link), true);
+            }
         }
     }
     files
@@ -581,7 +689,8 @@ pub fn to_message(event: &Value) -> Option<Message> {
     if message.role == "user" {
         strip_user(&mut message);
     } else if assistant {
-        let (rest, requests) = split_requests(&message.text);
+        let (rest, requests, updates) = split_requests(&message.text);
+        message.task_updates = updates;
         message.text = rest;
         message.requests = requests;
     }
@@ -592,6 +701,7 @@ pub fn to_message(event: &Value) -> Option<Message> {
         && message.uses.is_empty()
         && message.tool_result.is_none()
         && !message.intro
+        && message.task_updates.is_empty()
         && message.requests.is_empty();
     (!empty).then_some(message)
 }
@@ -618,19 +728,20 @@ pub fn is_reply(message: &Message, baseline: i64) -> bool {
     message.role == "assistant" && message.seq > baseline && message.done && !message.push && !message.text.is_empty()
 }
 
-/// A finished assistant reply newer than `baseline`, including file/card/widget
-/// replies without plain text (excludes pushes and bare tool-request wrappers).
-pub fn has_reply(message: &Message, baseline: i64) -> bool {
+/// Content the user can read. Bare tools and status updates are silent.
+pub fn visible_reply(message: &Message) -> bool {
     message.role == "assistant"
-        && message.seq > baseline
-        && message.done
-        && !message.push
         && (!message.text.is_empty()
             || !message.files.is_empty()
             || message.card.is_some()
             || message.html.is_some()
             || !message.choices.is_empty()
             || !message.voices.is_empty())
+}
+
+/// A finished assistant reply newer than the send, including files or widgets.
+pub fn has_reply(message: &Message, baseline: i64) -> bool {
+    message.seq > baseline && message.done && !message.push && visible_reply(message)
 }
 
 #[derive(Serialize, Clone, PartialEq, Debug)]
@@ -926,6 +1037,20 @@ mod tests {
         let image = shown("image", "Poster", json!({"images": [{"path": "sandbox://workspace/a b.png", "mime": "image/png", "byte_len": 3}]}));
         assert_eq!(image.files[0].kind, "image");
         assert!(image.card.is_none());
+        let direct = shown("image", "Chart", json!({"path": "workspace/plots/chart.svg"}));
+        assert_eq!(direct.files[0].path, "sandbox://workspace/plots/chart.svg");
+        assert_eq!(direct.files[0].kind, "image");
+        let variant = shown("image", "Render", json!({"variants": {"large": "sandbox://workspace/out.avif"}}));
+        assert_eq!(variant.files[0].path, "sandbox://workspace/out.avif");
+        assert_eq!(variant.files[0].kind, "image");
+        let remote = shown("image", "Remote", json!({"image_url": "https://cdn.example.com/diagram.webp"}));
+        assert_eq!(remote.files[0].path, "https://cdn.example.com/diagram.webp");
+        assert_eq!(remote.files[0].kind, "image");
+        let local = to_message(&said("assistant", json!({
+            "display_text": "Here it is:\n\n![Screenshot](local:///home/user/pic.png)",
+        }))).unwrap();
+        assert_eq!(local.files[0].path, "local:///home/user/pic.png");
+        assert_eq!(local.files[0].kind, "image");
         let upload = to_message(&said("user", json!({
             "display_text": "[image:image/jpeg workspace/up.jpg] look",
             "metadata": {"attachments": [{"path": "workspace/up.jpg", "mime_type": "image/jpeg", "filename": "up.jpg"}]},
@@ -993,10 +1118,49 @@ mod tests {
     }
 
     #[test]
+    fn task_reports_are_display_only_and_survive_history() {
+        let report = r#"```muse-tasks
+[{"id":7,"title":"Rename","state":"working","note":"Checking redirects","progress":50},
+ {"id":8,"title":"Build","state":"blocked","note":"Needs access"}]
+```"#;
+        let event = said("assistant", json!({"display_text": report}));
+        let history = messages(&json!({"chat_events":[event]}));
+        let m = &history[0];
+        assert_eq!(m.task_updates.len(), 2);
+        assert_eq!(m.task_updates[0].progress, Some(50));
+        assert!(m.text.is_empty() && m.requests.is_empty() && !has_reply(m, 0));
+        let user = to_message(&said("user", json!({"display_text": report}))).unwrap();
+        assert!(user.task_updates.is_empty() && user.text == report);
+        let both = format!("{report}\n```muse-app\n{{\"tool\":\"inspect\",\"muse_task\":7}}\n```\nReady");
+        let (text, calls, tasks) = split_requests(&both);
+        assert_eq!((text.as_str(), calls.len(), tasks.len()), ("Ready", 1, 2));
+        assert!(split_requests(&format!("````\n{report}\n````")).2.is_empty());
+        assert!(split_requests(report.trim_end_matches('`')).2.is_empty());
+    }
+
+    #[test]
+    fn malformed_task_reports_cannot_start_tools_or_change_state() {
+        let input = r#"```muse-tasks
+[{"tool":"open"},{"state":"done","id":0,"title":"No"},
+ {"state":"working","id":1,"title":"No","progress":101},
+ {"state":"unknown","id":2,"title":"No"},
+ {"state":"done","id":3,"title":"Yes","note":"Verified"}]
+```"#;
+        let (_, calls, tasks) = split_requests(input);
+        assert!(calls.is_empty());
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, 3);
+    }
+
+    #[test]
     fn the_mode_mark_is_hidden_and_only_on_its_own_line() {
         let shown = |text: &str| to_message(&said("user", json!({"display_text": text}))).unwrap().text;
         assert_eq!(shown("Book it\n\n[W]"), "Book it");
         assert_eq!(shown("Book it\n\n[C]"), "Book it");
+        for (work, enabled) in [(true, true), (true, false), (false, true), (false, false)] {
+            let note = crate::gateway::apptools::mode_note(work, enabled);
+            assert_eq!(shown(&format!("Book it\n\n{note}")), "Book it");
+        }
         // The user's own words stay, also when they look like a mark.
         assert_eq!(shown("press [W]"), "press [W]");
         assert_eq!(shown("[W]\nis a key\n\n[C]"), "[W]\nis a key");
@@ -1016,10 +1180,12 @@ mod tests {
     #[test]
     fn media_paths_cannot_climb() {
         assert_eq!(media_path("sandbox://workspace/a b.png").unwrap(), "/media/raw/workspace/a%20b.png");
+        assert_eq!(media_path("workspace/charts/out.png").unwrap(), "/media/raw/workspace/charts/out.png");
         assert_eq!(media_path("https://x.metaaivm.com/media/raw/workspace/p").unwrap(), "/media/raw/workspace/p");
         assert!(media_path("sandbox://workspace/../etc").is_none());
         assert!(media_path("sandbox://workspace/%2e%2e/etc").is_none());
         assert!(media_path("https://evil.com/other").is_none());
+        assert!(media_path("local:///home/user/pic.png").is_none());
     }
 
     #[test]

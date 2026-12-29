@@ -20,14 +20,14 @@ use wreq::ws::message::Message;
 /// The only tools the relay runs. Anything else is `unknown_method`.
 pub const METHODS: &[&str] = &[
     "ping", "open", "read_tab", "list_tabs", "close_tab", "click", "type", "inspect", "screenshot", "attention", "ask_muse",
-    "read_file", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff",
+    "read_file", "show_image", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff",
     "desktop_help", "desktop_screenshot", "desktop_windows", "desktop_controls", "desktop_focus", "desktop_click", "desktop_type", "desktop_key",
     "shell_run", "shell_poll", "shell_kill", "shell_list", "ask_cosmo",
     "workflow_list", "workflow_run", "workflow_status", "workflow_stop", "workflow_get", "workflow_save", "workflow_help",
 ];
 /// Tools that touch files or programs, inside the folders the user allowed.
 #[cfg(test)]
-const COMPUTER: &[&str] = &["read_file", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff"];
+const COMPUTER: &[&str] = &["read_file", "show_image", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff"];
 /// Tools that drive the real desktop: they need Desktop access on.
 const DESKTOP: &[&str] = &["desktop_help", "desktop_screenshot", "desktop_windows", "desktop_controls", "desktop_focus", "desktop_click", "desktop_type", "desktop_key"];
 /// The full shell (shell.rs): needs the Full shell switch. They run in
@@ -140,6 +140,10 @@ pub fn payload(text: String, image: Option<String>) -> Value {
 
 /// The tool a name stands for, if the relay may run it.
 pub fn method(tool: &str) -> Option<&'static str> {
+    let tool = match tool {
+        "open_tab" | "new_tab" => "open",
+        other => other,
+    };
     METHODS.iter().find(|m| **m == tool).copied()
 }
 
@@ -196,7 +200,7 @@ impl Desk {
         let method = method(tool).ok_or(Refusal::UnknownMethod)?;
         // ask_cosmo is a chat send, not an app tool: no Work mode needed.
         if method != "ask_cosmo" && !gates.work {
-            return Err(Refusal::Refused("app tools work in Work mode only: this account's chat is in Chat mode".into()));
+            return Err(Refusal::Refused("This relay requires Work mode in all active chats. For a Work chat, use its scoped muse-app block instead.".into()));
         }
         if DESKTOP.contains(&method) && !gates.desktop {
             return Err(Refusal::Refused("Desktop access is off in the Muse app Settings".into()));
@@ -712,6 +716,10 @@ fn take_call(app: &AppHandle, id: &str, shared: &Arc<Shared>, pairing: &Pairing,
             // The permit moves into the blocking run, so a timed-out call
             // still holds its place until the tool really stops.
             let permit = running.acquire_owned().await.map_err(|_| Refusal::Failed("the app is shutting down".into()))?;
+            // A call may have waited behind other tools while the user switched modes.
+            if !crate::gateway::service::work_mode_now(&app, &account) {
+                return Err(Refusal::Refused("Work mode is no longer active for this relay call".into()));
+            }
             let (app, account) = (app.clone(), account.clone());
             let params_for_tokens = params.to_string();
             tokio::task::spawn_blocking(move || {
@@ -815,7 +823,7 @@ pub(crate) fn skill_section(url: &str, shell: bool) -> String {
 Call the app over HTTPS through the relay (preferred whenever the relay is configured). Same tools (browser, ask_muse, computer), same Work mode rules:
 
 ```
-curl -sS -H @"$HOME/{HEADERS_FILE}" -H 'Content-Type: application/json'   -d '{{"id":"<new id>","tool":"read_tab","params":{{}}}}' {url}/v1/call
+curl -sS -H @"$HOME/{HEADERS_FILE}" -H 'Content-Type: application/json'   -d '{{"id":"<new id>","tool":"list_tabs","params":{{}}}}' {url}/v1/call
 ```
 
 - id: 8 to 64 letters, digits, - or _, new for every call. A used id is refused.
@@ -957,6 +965,8 @@ mod tests {
         assert_eq!(method("git_diff"), Some("git_diff"));
         assert_eq!(method("ping"), Some("ping"));
         assert_eq!(method("list_tabs"), Some("list_tabs"));
+        assert_eq!(method("open_tab"), Some("open"));
+        assert_eq!(method("new_tab"), Some("open"));
         assert_eq!(method("close_tab"), Some("close_tab"));
         assert_eq!(method("ask_cosmo"), Some("ask_cosmo"));
         for tool in ["note_set", "handoff", "ask", "muse_client.read_tab", "", "READ_TAB"] {

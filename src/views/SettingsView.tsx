@@ -1,3 +1,4 @@
+import { UsageSection } from "./UsageView";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Page, Segmented, Switch } from "../components/bits";
@@ -11,7 +12,7 @@ import {
   loadWallpaperTheme,
   syncWallpaperTheme,
   themeOf,
-  THEMES,
+  SCENES, sceneOf, THEMES,
   type WallpaperTheme,
 } from "../theme";
 import { KEYS } from "../approval";
@@ -413,12 +414,33 @@ export function SettingsView({
       sections={[
         {
           id: "look",
-          name: "Look",
+          name: "Appearance",
           content: (
             <>
             {settings && (
               <section className="group">
-                <h2>Themes</h2>
+                <h2>Scenery
+                  <Segmented
+                    label="Scene lighting"
+                    value={settings.theme.endsWith("-dark") ? "dark" : "light"}
+                    options={[{ value: "light", label: "Light" }, { value: "dark", label: "Dark" }]}
+                    onChange={mode => change({ theme: (sceneOf(settings.theme) ?? "Riviera").toLowerCase() + (mode === "dark" ? "-dark" : "") })}
+                  />
+                </h2>
+                <div className="scenery" role="radiogroup" aria-label="Scenery">
+                  {SCENES.map(name => {
+                    const id = name.toLowerCase() + (settings.theme.endsWith("-dark") ? "-dark" : "");
+                    const picked = themeOf(settings.theme) === id;
+                    return (
+                      <button key={name} role="radio" aria-checked={picked} data-theme={id} data-scene=""
+                        onClick={() => change({ theme: id })}>
+                        <span className="landscape" />
+                        <span>{name}{picked && <b>✓</b>}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <h2>Classic themes</h2>
                 <div className="themes" role="radiogroup" aria-label="Theme">
                   {THEMES.map((t) => {
                     const picked = themeOf(settings.theme) === t.id;
@@ -510,6 +532,11 @@ export function SettingsView({
             <Accounts accounts={accounts} museNameOf={museNameOf} onAdd={onAdd} onRename={onRename} onRemove={onRemove} />
             </>
           ),
+        },
+        {
+          id: "usage",
+          name: "Usage",
+          content: section === "usage" && <UsageSection accounts={accounts} museNameOf={museNameOf} />,
         },
         { id: "skills", name: "Skills", content: skills, later: true },
         { id: "meetings", name: "Meetings", content: meetings, later: true },

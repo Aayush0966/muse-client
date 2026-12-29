@@ -18,6 +18,7 @@ use crate::approvals::ApprovalMode;
 pub(crate) const TOOLS: &[(&str, &str)] = &[
     ("computer_help", "arguments of these tools, and the folders the user allowed"),
     ("read_file", "read a text file"),
+    ("show_image", "display a local image file from an allowed folder directly in the chat"),
     ("list_dir", "list a folder"),
     ("write_file", "create or replace a file (asks the user)"),
     ("edit_file", "replace text in a file (asks the user)"),
@@ -31,6 +32,7 @@ const HELP: &str = r#"Computer tools (Work mode only). Paths may be absolute, ~/
 | tool | arguments |
 |---|---|
 | read_file | path; offset? (characters, for the next part) |
+| show_image | path; caption? — returns a `local://` markdown image tag you can paste in your reply so the image renders inline in chat |
 | list_dir | path; offset? (entries) |
 | write_file | path, content. Asks the user |
 | edit_file | path, old, new; all? (replace every match; otherwise old must match exactly once). Asks the user |
@@ -44,6 +46,10 @@ Read-only commands (ls, cat, head, tail, wc, grep, rg, find, tree, du, stat, dif
 /// the "ask again with offset" line.
 const PAGE: usize = 3_500;
 const MAX_READ: u64 = 10 * 1024 * 1024;
+const MAX_MEDIA_READ: u64 = 25 * 1024 * 1024;
+const LOCAL_MEDIA_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "ico", "jfif",
+];
 const MAX_WRITE: usize = 1024 * 1024;
 const MAX_ENTRIES: usize = 2_000;
 
@@ -543,6 +549,33 @@ fn act(app: &AppHandle, account: &str, name: &str, request: &Value, mode: Approv
                 }
                 Ok(page(&String::from_utf8_lossy(&bytes), offset(request)))
             }
+            "show_image" => {
+                let (path, bytes) = read_local_media_in(&place, text_arg(request, "path")?)?;
+                let caption = request["caption"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| {
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image")
+                            .to_string()
+                    });
+                let encoded: Vec<String> = path
+                    .to_string_lossy()
+                    .split('/')
+                    .map(|seg| percent_encoding::utf8_percent_encode(seg, crate::gateway::routes::KEEP).to_string())
+                    .collect();
+                let url = format!("local://{}", encoded.join("/"));
+                let clean_caption = caption.replace(['[', ']', '\n', '\r'], " ");
+                Ok(format!(
+                    "Verified local image ({} bytes). Include this markdown image line directly in your reply so the user sees it inline in chat:\n\n![{}]({})",
+                    bytes.len(),
+                    clean_caption,
+                    url
+                ))
+            }
             "list_dir" => {
                 let path = place.resolve(request["path"].as_str().unwrap_or("."))?;
                 let mut entries: Vec<String> = std::fs::read_dir(&path)
@@ -672,6 +705,42 @@ fn act(app: &AppHandle, account: &str, name: &str, request: &Value, mode: Approv
         _ => raw,
     };
     (what, result)
+}
+
+/// Read an allowed, non-secret local image file so `chat_file` can render
+/// `local://...` images directly in the chat.
+pub(crate) fn read_local_media(app: &AppHandle, raw: &str) -> Result<(PathBuf, Vec<u8>), String> {
+    let place = Place::of(app);
+    read_local_media_in(&place, raw)
+}
+
+fn read_local_media_in(place: &Place, raw: &str) -> Result<(PathBuf, Vec<u8>), String> {
+    let cleaned = raw
+        .trim()
+        .strip_prefix("local://")
+        .or_else(|| raw.trim().strip_prefix("file://"))
+        .unwrap_or(raw.trim());
+    let decoded = percent_encoding::percent_decode_str(cleaned)
+        .decode_utf8()
+        .map_err(|_| "invalid local image path".to_string())?;
+    let path = place.resolve(decoded.trim())?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !LOCAL_MEDIA_EXTS.contains(&ext.as_str()) {
+        return Err(format!("{} is not a supported image file", path.display()));
+    }
+    let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_MEDIA_READ {
+        return Err(format!("{} is larger than 25 MiB", path.display()));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((path, bytes))
 }
 
 /// Used by Settings: an allowed folder must be a real folder, not the root.

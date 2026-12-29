@@ -1,5 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { CSSProperties } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
+import { useCommand, useTauriEvent } from "../hooks";
+import { sceneOf } from "../theme";
+import type { Settings } from "../types";
 import { museOf } from "../status";
 import { hueFor } from "../storage";
 import type { Account, Approval, TabStatus, View } from "../types";
@@ -8,14 +11,12 @@ import { Mark } from "./bits";
 import { Icon } from "./icons";
 
 const NAV: { view: View; label: string }[] = [
-  { view: "now", label: "Now" },
-  { view: "chat", label: "Chat" },
-  { view: "board", label: "Board" },
+  { view: "now", label: "Today" },
+  { view: "chat", label: "Chats" },
   { view: "workflows", label: "Workflows" },
-  { view: "usage", label: "Usage" },
 ];
 
-const MEETING = { view: "meetings" as View, label: "Meeting" };
+const MEETING = { view: "meetings" as View, label: "Meetings" };
 
 /** Something that needs you and is not on this screen. */
 export type Ask = { who: string; title: string; hue?: string; open: () => void };
@@ -52,10 +53,35 @@ export function TopBar({
   onRun: (run: Run) => void;
   onPalette: () => void;
 }) {
+  const [settings] = useCommand<Settings>("get_settings", {}, "settings://changed");
+  const dark = settings?.theme.endsWith("-dark");
+  const [settled, setSettled] = useState<Record<string, number>>({});
+  useTauriEvent<string>("app://settled", id => {
+    const until = Date.now() + 90_000;
+    setSettled(previous => ({ ...previous, [id]: until }));
+  });
+  useEffect(() => {
+    const next = Object.values(settled);
+    if (!next.length) return;
+    const timer = window.setTimeout(() => {
+      setSettled(old => Object.fromEntries(Object.entries(old).filter(([, until]) => until > Date.now())));
+    }, Math.max(0, Math.min(...next) - Date.now()));
+    return () => clearTimeout(timer);
+  }, [settled]);
+  useEffect(() => {
+    setSettled(old => {
+      const running = tabs.filter(t => t.kind === "chat" && t.phase === "working" && old[t.account_id]);
+      if (!running.length) return old;
+      const next = { ...old };
+      for (const tab of running) delete next[tab.account_id];
+      return next;
+    });
+  }, [tabs]);
   const paused = tabs.some((t) => t.takeover);
   const run = runs.find((r) => r.waiting) ?? runs[0];
   return (
     <header className="top">
+      <button className="pill brand" title="Today" onClick={() => onView("now")}><i /><span>Muse</span></button>
       <nav className="pill top-nav" aria-label="Screens">
         {(meeting ? [...NAV, MEETING] : NAV).map((n) => (
           <button
@@ -78,6 +104,8 @@ export function TopBar({
         <div className="muses">
           {accounts.map((a) => {
             const { chat, status } = museOf(a.id, tabs, approvals.some((r) => r.account === a.id));
+            const done = chat?.phase === "idle" && chat.signed_in && status.tone !== "wait" && status.tone !== "work" && !!settled[a.id];
+            const activity = done ? "Finished" : status.text;
             const name = chat?.muse_name || a.label;
             const hue = hueFor(accounts, a.id);
             return (
@@ -86,12 +114,16 @@ export function TopBar({
                 className="muse"
                 style={{ "--hue": hue } as CSSProperties}
                 aria-current={view === "chat" && a.id === activeId}
-                aria-label={`${name}: ${status.text}`}
-                title={[name === a.label ? name : `${name} (${a.label})`, status.text].join("\n")}
+                aria-label={`${name}: ${activity}`}
+                title={[name === a.label ? name : `${name} (${a.label})`, activity].join("\n")}
                 onClick={() => onShow(a.id, a.id)}
               >
                 <Mark name={name} hue={hue} size={32} account={a.id} />
                 <span className="muse-name">{name}</span>
+                <span role="status" className="muse-state">
+                  {done ? <span className="finished"><Icon name="check" /><span>Finished</span></span>
+                    : status.tone === "work" ? <span className="working-label">Working</span> : null}
+                </span>
                 {status.tone === "wait" ? <span className="badge">!</span> : status.tone && <span className={status.tone === "work" ? "live-dot" : "dot new"} aria-hidden="true" />}
               </button>
             );
@@ -109,6 +141,15 @@ export function TopBar({
         >
           <Icon name={paused ? "play" : "pause"} />
         </button>
+        {settings && sceneOf(settings.theme) && (
+          <button className="icon-button" title={dark ? "Light mode" : "Dark mode"} aria-label={dark ? "Light mode" : "Dark mode"}
+            onClick={() => {
+              const theme = dark ? settings.theme.slice(0, -5) : settings.theme + "-dark";
+              void invoke("set_settings", { settings: { ...settings, theme } }).catch(console.error);
+            }}>
+            <Icon name={dark ? "sun" : "moon"} />
+          </button>
+        )}
         <button className={`icon-button${view === "settings" ? " on" : ""}`} onClick={() => onView("settings")} title="Settings" aria-label="Settings">
           <Icon name="settings" />
         </button>

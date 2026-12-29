@@ -39,7 +39,7 @@ export function passing(m: Said): boolean {
   if (m.role !== "assistant" || m.tool_result !== null || m.push || m.card || m.html !== null) return false;
   if (m.files.length || m.choices.length || m.voices.length) return false;
   const text = m.text.trim();
-  return !!text && text.length <= NOTE_CHARS && !text.includes("?") && !/\n\s*\n|```|^\s*(#|[-*] |\d+\. |>|\|)/m.test(text);
+  return !!text && text.length <= NOTE_CHARS && !/^task\s+\d+/im.test(text) && !text.includes("?") && !/\n\s*\n|```|^\s*(#|[-*] |\d+\. |>|\|)/m.test(text);
 }
 
 /** A note as plain words: no emphasis marks, links by their name. */
@@ -95,7 +95,7 @@ export function plan<M extends Said>(messages: M[], steps: Step[], busy: boolean
     turn.forEach(({ message, step }, i) => {
       // Only fold a short passing line into the work box when actual tool work
       // follows it (and, once done, a later content reply supersedes it).
-      const folded = !!message && passing(message) && i < lastWorkStep && (working || i < lastContentReply);
+      const folded = !!message && i < lastWorkStep && (working || i < lastContentReply) && passing(message);
       if (step && !isAsk(step)) trail.push({ step });
       else if (folded) trail.push({ note: { seq: message.seq, id: message.id, at_ms: message.at_ms, text: plain(message.text) } });
       else {

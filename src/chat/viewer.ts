@@ -155,6 +155,12 @@ function codeView(source: string, kind: ArtifactKind): HTMLElement {
 
 async function draw(file: MuseFile, as: Exclude<How, "outside" | null>, actions?: FrameActions): Promise<Node> {
   if (as === "page") return liveFrame({ feed: fileFeed(file.path), page: true, fill: true, label: file.name, actions });
+  if (as === "image" && (file.path.startsWith("https://") || file.path.startsWith("http://") || file.path.startsWith("data:image/"))) {
+    const img = el("img");
+    img.alt = file.name;
+    img.src = file.path;
+    return img;
+  }
   const bytes = await invoke<ArrayBuffer>("chat_file", { path: file.path });
   if (as === "pdf") {
     const { openPdf } = await import("./pdf");
@@ -495,10 +501,20 @@ export async function view(file: MuseFile, problem: (e: unknown) => void, action
   showing = file.path;
   $("view-name").textContent = file.name;
   const save = $("view-save") as HTMLButtonElement;
-  save.hidden = false;
+  const isDirectUrl = file.path.startsWith("https://") || file.path.startsWith("http://") || file.path.startsWith("data:");
+  save.hidden = isDirectUrl && !file.path.startsWith("data:");
   save.textContent = "Save";
-  save.onclick = () =>
+  save.onclick = () => {
+    if (file.path.startsWith("data:")) {
+      const a = document.createElement("a");
+      a.href = file.path;
+      a.download = file.name || "image.png";
+      a.click();
+      save.textContent = "Saved";
+      return;
+    }
     invoke("chat_save", { path: file.path }).then(() => (save.textContent = "Saved to Downloads"), problem);
+  };
   // Another program, for printing or for what this page cannot show.
   const outside = $("view-open") as HTMLButtonElement;
   outside.hidden = as !== "pdf";

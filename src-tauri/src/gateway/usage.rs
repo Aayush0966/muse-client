@@ -1,9 +1,9 @@
 // How much of its plan a Muse has used. muse.ai only serves this through a
 // "server action" of its website, addressed by an id that changes when the
 // site is updated; a changed id is read again from the site's own scripts.
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -36,8 +36,15 @@ pub struct Usage {
     pub extra: Option<Meter>,
     /// When the limit resets, as the website words it.
     pub note: Option<String>,
-    /// Plan percentage points consumed today, tracked locally.
-    pub delta_today: Option<f64>,
+    pub history: Option<History>,
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct History {
+    today: String,
+    /// Only days sampled on this device, in local calendar order.
+    daily: BTreeMap<String, f64>,
+    month: f64,
 }
 
 const MOST_LEDGER_DAYS: usize = 90;
@@ -53,27 +60,12 @@ struct Ledger {
     days: HashMap<String, HashMap<String, DayEntry>>,
 }
 
-/// UTC `YYYY-MM-DD` from Unix seconds (Howard Hinnant's civil-from-days).
-fn day_key(secs: i64) -> String {
-    let z = secs.div_euclid(86_400) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}")
-}
-
 fn record_in(ledger: &mut Ledger, day: &str, account: &str, percent: f64) -> Option<f64> {
     let percent = percent.clamp(0.0, 100.0);
     let today = ledger.days.entry(day.to_string()).or_default();
     let entry = today.entry(account.to_string()).or_insert(DayEntry { delta: 0.0, last: percent });
     if percent > entry.last {
-        entry.delta = ((entry.delta + (percent - entry.last)) * 10.0).round() / 10.0;
+        entry.delta += percent - entry.last;
     }
     entry.last = percent;
     let delta = entry.delta;
@@ -87,24 +79,31 @@ fn record_in(ledger: &mut Ledger, day: &str, account: &str, percent: f64) -> Opt
     (delta > 0.0).then_some(delta)
 }
 
-fn record_file(path: &Path, day: &str, account: &str, percent: f64) -> Option<f64> {
-    let mut ledger: Ledger = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
-    let delta = record_in(&mut ledger, day, account, percent);
-    if let Ok(text) = serde_json::to_string_pretty(&ledger) {
-        let _ = login::write_private(path, text);
-    }
-    delta
+fn history(ledger: &Ledger, today: &str, account: &str) -> History {
+    let daily: BTreeMap<_, _> = ledger.days.iter()
+        .filter(|(date, _)| date.starts_with(&today[..8]) && date.as_str() <= today)
+        .filter_map(|(date, accounts)| Some((date.clone(), accounts.get(account)?.delta)))
+        .collect();
+    let month = daily.values().sum();
+    History { today: today.to_string(), daily, month }
 }
 
-/// Record today's observed plan usage for `account` and return how much it grew
-/// today (None if unchanged).
-pub fn record_today(account: &str, percent: f64) -> Option<f64> {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+pub fn record_today(account: &str, percent: f64) -> Option<History> {
+    // All accounts share one file. Hold the lock only for local I/O.
+    static LEDGER: Mutex<()> = Mutex::new(());
+    let _guard = LEDGER.lock().ok()?;
+    let day = chrono::Local::now().format("%Y-%m-%d").to_string();
     let path = login::config_dir().join("usage-ledger.json");
-    record_file(&path, &day_key(secs), account, percent)
+    let mut ledger: Ledger = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ledger::default(),
+        Err(_) => return None,
+    };
+    if ledger.days.get(&day).and_then(|row| row.get(account)).is_none_or(|entry| entry.last != percent) {
+        record_in(&mut ledger, &day, account, percent);
+        login::write_private(&path, serde_json::to_vec(&ledger).ok()?).ok()?;
+    }
+    Some(history(&ledger, &day, account))
 }
 
 fn failed(detail: impl std::fmt::Display) -> Error {
@@ -135,7 +134,7 @@ fn parse(reply: &str) -> Option<Usage> {
         },
         extra,
         note: text("statusSubtitle"),
-        delta_today: None,
+        history: None,
     })
 }
 
@@ -283,7 +282,6 @@ mod tests {
 
     #[test]
     fn ledger_tracks_daily_deltas_and_survives_quota_resets() {
-        assert_eq!(day_key(0), "1970-01-01");
         let mut ledger = Ledger::default();
         assert_eq!(record_in(&mut ledger, "2026-12-23", "a", 20.0), None);
         assert_eq!(record_in(&mut ledger, "2026-12-23", "a", 28.5), Some(8.5));
@@ -295,5 +293,25 @@ mod tests {
             record_in(&mut ledger, &format!("2026-01-{i:03}"), "a", 1.0);
         }
         assert!(ledger.days.len() <= MOST_LEDGER_DAYS);
+    }
+
+    #[test]
+    fn month_is_local_to_the_account_and_preserves_small_changes() {
+        let mut ledger = Ledger::default();
+        for (date, account, values) in [
+            ("2026-11-30", "a", [0.0, 5.0, 10.0]),
+            ("2026-12-01", "b", [0.0, 30.0, 40.0]),
+            ("2026-12-01", "a", [10.0, 10.04, 10.08]),
+            ("2026-12-02", "a", [12.0, 15.0, 15.0]),
+        ] {
+            for value in values {
+                record_in(&mut ledger, date, account, value);
+            }
+        }
+        let summary = history(&ledger, "2026-12-02", "a");
+        assert_eq!(summary.daily.len(), 2);
+        assert_eq!(summary.daily[&summary.today], 3.0);
+        assert!((summary.month - 3.08).abs() < 1e-8);
+        assert!(history(&ledger, "2027-01-01", "a").daily.is_empty());
     }
 }

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import "./fonts";
+import { refreshUsage, useUsageTracking } from "./usage";
 import "./App.css";
+import "./riviera.css";
 import { Avatars, Favicon, Mark } from "./components/bits";
 import { Icon } from "./components/icons";
-import { Board } from "./views/Board";
 import { Palette, type Command } from "./components/Palette";
 import { RecordBar } from "./components/RecordBar";
 import { useLiveRuns } from "./components/RunBits";
@@ -28,7 +29,6 @@ import { NowView } from "./views/NowView";
 import { SettingsView } from "./views/SettingsView";
 import { initTheme } from "./theme";
 import { SkillsView } from "./views/SkillsView";
-import { UsageView } from "./views/UsageView";
 import { WorkflowsView, type Desk } from "./views/WorkflowsView";
 import type { Taping } from "./workflow";
 import { DebugView } from "./views/DebugView";
@@ -83,6 +83,7 @@ function useFinished() {
     const next = [{ account: account_id, title, at: Date.now() }, ...loadFinished()].slice(0, 20);
     localStorage.setItem(STORAGE_FINISHED, JSON.stringify(next));
     setFinished(next);
+    void refreshUsage(account_id, 30_000);
   });
   return finished;
 }
@@ -93,10 +94,11 @@ export default function App() {
   const [shell, setShell] = useState<ShellState>(initialState);
   const { accounts, activeId } = shell;
   const [tabs, setTabs] = useState<TabStatus[]>([]);
-  const [view, setView] = useState<View>("now");
-  const [pins, setPins] = useState<string[]>([]);
+  const [view, setView] = useState<View>(() => localStorage.getItem("muse-client.last-view") === "chat" ? "chat" : "now");
+  useEffect(() => { localStorage.setItem("muse-client.last-view", view); }, [view]);
   const [palette, setPalette] = useState(false);
   const [section, setSection] = useState("look");
+  useUsageTracking(tabs);
   const finished = useFinished();
   const [desk, setDesk] = useState<Desk>({});
   const runs = useLiveRuns();
@@ -147,7 +149,15 @@ export default function App() {
     for (const id of veiled.current) if (!want.has(id)) void invoke("veil_tab", { tabId: id, on: false }).catch(console.error);
     veiled.current = want;
   }, [tabs]);
-  useTauriEvent("tabs://changed", () => void refreshTabs());
+  const tabFrame = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(tabFrame.current), []);
+  useTauriEvent("tabs://changed", () => {
+    if (tabFrame.current) return;
+    tabFrame.current = requestAnimationFrame(() => {
+      tabFrame.current = 0;
+      void refreshTabs();
+    });
+  });
 
   // Tell Rust about the accounts and which are on screen.
   // Only the visible ones get a webview; the rest load when first opened.
@@ -380,8 +390,9 @@ export default function App() {
       icon: <Icon name={paused ? "play" : "pause"} />,
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
+    { key: "usage", label: "Usage", hint: "Settings", icon: <Icon name="usage" />, run: () => openSettings("usage") },
     { key: "skills", label: "Skills", hint: "Settings", icon: <Icon name="skills" />, run: () => openSettings("skills") },
-    ...(["now", "board", "meetings", "workflows", "usage", "settings", "debug"] as View[]).map((v) => ({
+    ...(["now", "workflows", "settings", "debug"] as View[]).map((v) => ({
       key: v,
       label: v.charAt(0).toUpperCase() + v.slice(1),
       hint: "Screen",
@@ -416,17 +427,9 @@ export default function App() {
       />}
 
       <main className="content">
-        {view === "board" && <Board accounts={accounts} show={show} pins={pins} setPins={setPins} />}
         {view === "now" && <NowView accounts={accounts} tabs={tabs} approvals={pending} finished={finished} runs={runs} onShow={show} onDesk={openDesk} onView={openView} />}
         {view === "workflows" && <WorkflowsView accounts={accounts} tabs={tabs} activeId={activeId} desk={desk} onDesk={setDesk} onShow={show} onHelp={help} onUrl={openUrl} />}
         {view === "meetings" && meeting && <Call meeting={meeting} accounts={accounts} />}
-        {view === "usage" && (
-          <UsageView
-            accounts={accounts}
-            museNameOf={museNameOf}
-            onShow={(id) => show(chatOf(id)?.tab_id ?? id, id)}
-          />
-        )}
         {view === "debug" && <DebugView />}
         {view === "settings" && (
           <SettingsView

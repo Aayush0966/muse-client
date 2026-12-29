@@ -1,3 +1,5 @@
+import { useUsage } from "../usage";
+import { OpenChats } from "./Board";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useCommand, useLook, useTauriEvent } from "../hooks";
@@ -46,31 +48,12 @@ function Request({ request, now, keys, more }: { request: Approval; now: number;
   );
 }
 
-/** What each Muse has used of its plan. Asked once in ten minutes: every
-    visit to this screen would ask muse.ai again. */
-const USAGE_MS = 600_000;
-const usages = new Map<string, { at: number; usage: Usage }>();
-function useUsage(account: string, signedIn: boolean) {
-  const [usage, setUsage] = useState(usages.get(account)?.usage);
-  useEffect(() => {
-    if (!signedIn || Date.now() - (usages.get(account)?.at ?? 0) < USAGE_MS) return;
-    let gone = false;
-    void invoke<Usage>("muse_usage", { account }).then((next) => {
-      usages.set(account, { at: Date.now(), usage: next });
-      if (!gone) setUsage(next);
-    }, () => {}); // The Usage screen says why.
-    return () => {
-      gone = true;
-    };
-  }, [account, signedIn]);
-  return signedIn ? usage : undefined;
-}
-
 function Room({ usage }: { usage: Usage }) {
   const percent = usage.main.percent === null ? null : Math.round(usage.main.percent);
   if (percent === null) return null;
   return (
     <div className="now-room">
+      <span>{[usage.plan, usage.extra?.value, usage.note].filter(Boolean).join(" · ")}</span>
       <span>{percent >= 90 ? `Almost used up: ${percent}% of the plan` : `${percent}% of the plan used`}</span>
       <div className={`meter-track${percent >= 90 ? " high" : ""}`} role="meter" aria-label="Plan used" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
         <div style={{ width: percent > 0 ? `max(6px, ${percent}%)` : 0 }} />
@@ -100,7 +83,8 @@ function MuseCard({ account, accounts, tabs, approvals, now, first, last, onShow
   const open = () => onShow(account.id, account.id);
   const signedOut = chat && !chat.signed_in;
   const request = approvals[0];
-  const usage = useUsage(account.id, !!chat?.signed_in);
+  const sample = useUsage(account.id);
+  const usage = chat?.signed_in && sample?.usage;
   const working = !request && !waiting && !signedOut && status.tone === "work";
   const picture = useLook(working && acting ? "page_look" : null, { tabId: acting?.tab_id });
 
@@ -337,7 +321,8 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
     return () => window.removeEventListener("keydown", onKey);
   }, [first]);
 
-  const [flows] = useCommand<Listed[]>("workflow_list", {}, "workflow://changed");
+  const [saved] = useCommand<Listed[]>("workflow_list", {}, "workflow://changed");
+  const flows = (saved ?? []).filter(f => f.made_by === "muse");
   const [past, reread] = useCommand<RunLine[]>("workflow_runs", { workflow: null }, "workflow://changed");
   useTauriEvent<Run>("workflow://run", (r) => {
     if (r.ended) void reread();
@@ -349,7 +334,7 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
   const needs = approvals.length + choosing.length + muses.filter((m) => m.waiting && !choosing.some((r) => r.tab === m.waiting?.tab_id)).length;
   const midnight = new Date().setHours(0, 0, 0, 0);
   // One you stopped or said no to is in its own history, not in your day.
-  const over = (past ?? []).filter((r) => r.ended && r.status !== "stopped");
+  const over = (past ?? []).filter((r) => r.ended && r.status !== "stopped" && flows.some(f => f.id === r.workflow));
   const done: Done[] = [
     ...finished
       .filter((f) => accounts.some((a) => a.id === f.account))
@@ -377,7 +362,8 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
   return (
     <div className="now">
       <div className="now-silk" aria-hidden="true" />
-      <h1>What needs doing?</h1>
+      <div className="bloom" aria-hidden="true"><i /></div>
+      <h1>Where to?</h1>
       <p className="now-summary">{summary([...muses.filter((m) => m.status.tone === "work").map((m) => nameOf(m.account.id)), ...runs.filter((r) => !r.waiting).map((r) => `“${r.name}”`)], needs, doneToday, ready.filter((m) => m.status.text === "Ready").map((m) => nameOf(m.account.id)))}</p>
       <form
         className="now-start"
@@ -392,7 +378,7 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
           autoFocus
           value={text}
           aria-label="New task"
-          placeholder={way === "workflow" ? "Check pull request 14 in owner/repo" : ready.length ? "Describe the result you want" : "Sign in to a Muse to start"}
+          placeholder={way === "workflow" ? "Check pull request 14 in owner/repo" : ready.length ? "What would you like to get done?" : "Sign in to a Muse to start"}
           disabled={way === "muse" && ready.length === 0}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
@@ -405,7 +391,7 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
         <Segmented
           label="How it is done"
           value={way}
-          options={[{ value: "muse", label: "AI" }, { value: "workflow", label: "Workflow" }]}
+          options={[{ value: "muse", label: "Muse" }, { value: "workflow", label: "Workflow" }]}
           onChange={(w) => {
             setWay(w);
             localStorage.setItem(STORAGE_WAY, w);
@@ -449,9 +435,10 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
           );
         })}
       </div>
-      <Day done={done.slice(0, 5)} more={over.length} onMore={() => onView("workflows")} />
+      {done.length > 0 && <Day done={done.slice(0, 5)} more={over.length} onMore={() => onView("workflows")} />}
       </div>
-      <Flows flows={flows ?? []} onDesk={onDesk} />
+      <OpenChats accounts={accounts} show={onShow} />
+      <Flows flows={flows} onDesk={onDesk} />
     </div>
   );
 }

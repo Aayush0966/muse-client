@@ -188,12 +188,14 @@ export function copyButton(text: string, label = "Copy"): HTMLButtonElement {
 }
 
 /** Highlighted code and the language used, or null when none fits. A block
-    with no language is guessed, when it is short enough to guess quickly. */
-export function highlight(code: string, language: string): { node: HTMLElement; language: string } | null {
+    with no language is guessed, when it is short enough to guess quickly and
+    not actively streaming (avoiding 35-grammar auto-detect on every frame). */
+export function highlight(code: string, language: string, streaming = false): { node: HTMLElement; language: string } | null {
   try {
+    if (streaming && code.length > 12_000) return null;
     let result: { value: string; language?: string } | null = null;
     if (language && hljs.getLanguage(language)) result = hljs.highlight(code, { language });
-    else if (!language && code.length < 20_000) {
+    else if (!language && !streaming && code.length < 20_000) {
       const guess = hljs.highlightAuto(code);
       if (guess.language && guess.relevance >= 5) result = guess;
     }
@@ -216,7 +218,7 @@ export function setRunner(next: Runner) {
 /** Long blocks fold so a wall of code never swallows the reply. */
 const FOLD_AFTER = 18;
 
-function codeBlock(code: string, language: string): HTMLElement {
+function codeBlock(code: string, language: string, streaming = false): HTMLElement {
   const wrap = el("div", "code");
   const head = el("div", "code-head");
   const lines = code.replace(/\n$/, "").split("\n").length;
@@ -243,7 +245,7 @@ function codeBlock(code: string, language: string): HTMLElement {
     wrapToggle.setAttribute("aria-pressed", String(wrapped));
   });
   actions.append(wrapToggle, copyButton(code));
-  const lit = highlight(code, language);
+  const lit = highlight(code, language, streaming);
   const shown = language || lit?.language || "";
   head.append(el("span", "", `${shown || "Code"} · ${lines} ${lines === 1 ? "line" : "lines"}`), actions);
   const pre = el("pre");
@@ -334,10 +336,18 @@ function ghCallout(token: Tokens.Blockquote): { kind: CalloutKind; title: string
   return { ...found, rest: [stripped, ...(token.tokens ?? []).slice(1)] };
 }
 
-function build(tokens: Token[], parent: Node, open: Open) {
+export type MediaHook = (src: string, alt: string, title?: string) => HTMLElement | null;
+export type CheckHook = (items: { label: string; checked: boolean }[]) => void;
+export type MarkdownOptions = {
+  media?: MediaHook;
+  onCheckSubmit?: CheckHook;
+  streaming?: boolean;
+};
+
+function build(tokens: Token[], parent: Node, open: Open, opts?: MarkdownOptions) {
   const nest = (tag: keyof HTMLElementTagNameMap, children: Token[] | undefined, into = parent) => {
     const node = el(tag);
-    build(children ?? [], node, open);
+    build(children ?? [], node, open, opts);
     into.appendChild(node);
     return node;
   };
@@ -351,7 +361,7 @@ function build(tokens: Token[], parent: Node, open: Open) {
         }
         const box = calloutBox(callout.kind, callout.title);
         const body = el("p");
-        build(callout.rest, body, open);
+        build(callout.rest, body, open, opts);
         box.append(body);
         parent.appendChild(box);
         break;
@@ -360,7 +370,7 @@ function build(tokens: Token[], parent: Node, open: Open) {
         nest((token as Tokens.Heading).depth < 3 ? "h2" : "h3", token.tokens);
         break;
       case "text":
-        if ("tokens" in token && token.tokens) build(token.tokens, parent, open);
+        if ("tokens" in token && token.tokens) build(token.tokens, parent, open, opts);
         else parent.appendChild(document.createTextNode(decode(token.text)));
         break;
       case "escape":
@@ -379,7 +389,7 @@ function build(tokens: Token[], parent: Node, open: Open) {
         parent.appendChild(el("code", "", token.text));
         break;
       case "code":
-        parent.appendChild(codeBlock(token.text, ((token as Tokens.Code).lang ?? "").split(/\s/)[0]));
+        parent.appendChild(codeBlock(token.text, ((token as Tokens.Code).lang ?? "").split(/\s/)[0], opts?.streaming));
         break;
       case "br":
         parent.appendChild(el("br"));
@@ -394,30 +404,81 @@ function build(tokens: Token[], parent: Node, open: Open) {
           break;
         }
         const box = calloutBox(callout.kind, callout.title);
-        build(callout.rest, box, open);
+        build(callout.rest, box, open, opts);
         parent.appendChild(box);
         break;
       }
       case "link": {
         const { wrap, a } = link(token.href, open);
-        build(token.tokens ?? [], a, open);
+        build(token.tokens ?? [], a, open, opts);
         parent.appendChild(wrap);
         break;
       }
       case "image": {
-        // Files on Muse's computer are listed under the message.
-        if (token.href.startsWith("sandbox://")) break;
-        const { wrap, a } = link(token.href, open);
-        a.textContent = `Image: ${token.text || token.href}`;
+        const imgToken = token as Tokens.Image;
+        if (opts?.media) {
+          const mediaNode = opts.media(imgToken.href, imgToken.text || "", imgToken.title || undefined);
+          if (mediaNode) {
+            parent.appendChild(mediaNode);
+            break;
+          }
+        }
+        if (imgToken.href.startsWith("sandbox://")) break;
+        const { wrap, a } = link(imgToken.href, open);
+        a.textContent = `Image: ${imgToken.text || imgToken.href}`;
         parent.appendChild(wrap);
         break;
       }
       case "list": {
-        const list = el((token as Tokens.List).ordered ? "ol" : "ul");
-        const start = (token as Tokens.List).start;
+        const listToken = token as Tokens.List;
+        const hasTasks = !!opts?.onCheckSubmit && listToken.items.some((it) => it.task);
+        const list = el(listToken.ordered ? "ol" : "ul", hasTasks ? "md-task-list" : "");
+        const start = listToken.start;
         if (typeof start === "number" && start !== 1) list.setAttribute("start", String(start));
-        for (const item of (token as Tokens.List).items) nest("li", item.tokens, list);
+        const taskEntries: { box: HTMLInputElement; li: HTMLLIElement }[] = [];
+        let actionBar: HTMLDivElement | null = null;
+        if (hasTasks) {
+          actionBar = el("div", "md-task-actions");
+          actionBar.hidden = true;
+          const sendBtn = el("button", "md-task-send", "Send selections to Muse");
+          sendBtn.type = "button";
+          sendBtn.addEventListener("click", (event) => {
+            if (!event.isTrusted || !opts?.onCheckSubmit) return;
+            const collected = taskEntries.map(({ box, li }) => ({
+              checked: box.checked,
+              label: (li.dataset.taskLabel || li.textContent || "").trim(),
+            }));
+            actionBar!.hidden = true;
+            opts.onCheckSubmit(collected);
+          });
+          actionBar.append(sendBtn);
+        }
+        for (const item of listToken.items) {
+          if (hasTasks && item.task) {
+            const li = el("li", `md-task-item${item.checked ? " checked" : ""}`);
+            const row = el("label", "md-task-label");
+            const box = el("input", "md-task-box");
+            box.type = "checkbox";
+            box.checked = !!item.checked;
+            box.addEventListener("change", (event) => {
+              if (!event.isTrusted) return;
+              li.classList.toggle("checked", box.checked);
+              if (actionBar) actionBar.hidden = false;
+            });
+            const textWrap = el("span", "md-task-text");
+            const childTokens = (item.tokens ?? []).filter((t, idx) => !(idx === 0 && t.type === "checkbox"));
+            build(childTokens, textWrap, open, opts);
+            li.dataset.taskLabel = (textWrap.textContent ?? "").trim();
+            row.append(box, textWrap);
+            li.append(row);
+            list.appendChild(li);
+            taskEntries.push({ box, li });
+          } else {
+            nest("li", item.tokens, list);
+          }
+        }
         parent.appendChild(list);
+        if (actionBar) parent.appendChild(actionBar);
         break;
       }
       case "checkbox":
@@ -446,13 +507,13 @@ function build(tokens: Token[], parent: Node, open: Open) {
   }
 }
 
-/** Builds a live block (a widget, an artifact, a diagram, a question), or
-    returns null to show it as plain code. `lang` is the fence's language and
-    `info` is the full fence header string (e.g. `artifact title="Demo"`). */
+/** Builds a live block (a widget, an artifact, a diagram, a checklist, or a
+    question), or returns null to show it as plain code. `lang` is the fence's
+    language and `info` is the full fence header string. */
 export type UiHook = (index: number, source: string, complete: boolean, lang: string, info: string) => HTMLElement | null;
 
-/** Fence languages a reply may draw instead of showing as code. */
-export const LIVE = new Set(["widget", "html", "page", "artifact", "svg", "mermaid", "muse-ask"]);
+/** Fence languages a reply may draw inline instead of showing as code. */
+export const LIVE = new Set(["widget", "html", "page", "artifact", "svg", "mermaid", "muse-ask", "muse-checklist", "checklist"]);
 
 /** A fenced block is closed when its last line is a fence of its own. */
 function fenceClosed(raw: string): boolean {
@@ -460,11 +521,11 @@ function fenceClosed(raw: string): boolean {
   return lines.length > 1 && /^ {0,3}(`{3,}|~{3,})\s*$/.test(lines[lines.length - 1]);
 }
 
-export function markdown(text: string, open: Open, ui?: UiHook): DocumentFragment {
+export function markdown(text: string, open: Open, ui?: UiHook, opts?: MarkdownOptions): DocumentFragment {
   const out = document.createDocumentFragment();
   const tokens = marked.lexer(text, { gfm: true, breaks: true });
   if (!ui) {
-    build(tokens, out, open);
+    build(tokens, out, open, opts);
     return out;
   }
   // Only a block at the top of the message is interactive: one inside a list
@@ -472,7 +533,7 @@ export function markdown(text: string, open: Open, ui?: UiHook): DocumentFragmen
   let index = 0;
   let plain: Token[] = [];
   const flush = () => {
-    build(plain, out, open);
+    build(plain, out, open, opts);
     plain = [];
   };
   for (const token of tokens) {

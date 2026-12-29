@@ -7,10 +7,10 @@
 // `Track::chats` and are refreshed and answered in the background, so a chat
 // the user left keeps working — and its app-tool requests are still run —
 // while another chat is on screen.
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,71 @@ const RESPONDING_MS: i64 = 20_000;
 const STOP_GRACE_MS: i64 = 20_000;
 /// Tool entries the page is given.
 const SHOWN_ACTIVITY: usize = 120;
+/// Bounded in-memory LRU cache for media files so scrolling never re-fetches
+/// images over the tunnel while keeping RAM strictly capped.
+const MEDIA_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+const MEDIA_CACHE_MAX_ITEM: usize = 6 * 1024 * 1024;
+/// Minimum interval between streaming `delta.text_append` UI snapshots (~35 fps).
+const STREAM_PUBLISH_MS: u64 = 28;
+
+#[derive(Default)]
+struct MediaCache {
+    entries: VecDeque<(String, String, Arc<[u8]>)>,
+    total_bytes: usize,
+}
+
+impl MediaCache {
+    fn get(&mut self, account: &str, route: &str) -> Option<Vec<u8>> {
+        let pos = self.entries.iter().position(|(a, r, _)| a == account && r == route)?;
+        let entry = self.entries.remove(pos)?;
+        let bytes = entry.2.to_vec();
+        self.entries.push_back(entry);
+        Some(bytes)
+    }
+
+    fn put(&mut self, account: &str, route: String, bytes: &[u8]) {
+        if bytes.is_empty() || bytes.len() > MEDIA_CACHE_MAX_ITEM {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(a, r, _)| a == account && r == &route) {
+            if let Some((_, _, old)) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+        while self.total_bytes + bytes.len() > MEDIA_CACHE_MAX_BYTES {
+            let Some((_, _, evicted)) = self.entries.pop_front() else {
+                self.total_bytes = 0;
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+        }
+        let shared: Arc<[u8]> = Arc::from(bytes);
+        self.total_bytes += shared.len();
+        self.entries.push_back((account.to_string(), route, shared));
+    }
+
+    fn clear_account(&mut self, account: &str) {
+        self.entries.retain(|(a, _, bytes)| {
+            if a == account {
+                self.total_bytes = self.total_bytes.saturating_sub(bytes.len());
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+fn media_cache() -> &'static Mutex<MediaCache> {
+    static CACHE: OnceLock<Mutex<MediaCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(MediaCache::default()))
+}
+
+#[derive(PartialEq, Clone, Copy)]
+struct Observed {
+    effect: Effect,
+    stream_dirty: bool,
+}
 
 /// What the account remembers besides the login itself.
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -82,11 +147,15 @@ pub(crate) struct View {
     /// None is the main chat.
     session: Option<String>,
     messages: Vec<Message>,
+    /// Count, sequence and ID of the last unchanged row, only for streaming frames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefix: Option<(usize, i64, String)>,
     approvals: Vec<Approval>,
     approval_mode: ApprovalMode,
     /// Work mode: app browser, the other Muse, skills, interactive replies.
     /// Chat mode: discussion and research.
     work_mode: bool,
+    app_tools: bool,
     /// "connecting", "online", "offline", "expired" or "signed_out".
     connection: &'static str,
     error: Option<String>,
@@ -110,6 +179,20 @@ pub(crate) struct View {
     tabs: Vec<ChatTab>,
     /// This chat is temporary: nothing of it is kept, and closing deletes it.
     temporary: bool,
+}
+
+impl View {
+    /// Drafts can overlap. Include the whole mutable tail so a skipped
+    /// intermediate frame never loses a chunk or changes message order.
+    fn stream_frame(mut self) -> Self {
+        let count = self.messages.iter().take_while(|m| m.done).count();
+        if count > 0 {
+            let last = &self.messages[count - 1];
+            self.prefix = Some((count, last.seq, last.id.clone()));
+            self.messages.drain(..count);
+        }
+        self
+    }
 }
 
 /// One chat's own state while it is not on screen. The chat on screen keeps
@@ -155,6 +238,7 @@ struct Track {
     main_session_id: Option<String>,
     /// Whether `sessions.list` has populated `main_session_id` and thread titles.
     sessions_primed: bool,
+    layout: super::open_tabs::Layout,
     /// Whether an automatic decision succeeded, until Muse drops the approval.
     approval_attempts: HashMap<String, bool>,
     /// Text waiting to appear in the message box.
@@ -177,6 +261,7 @@ struct Track {
     halts: u64,
     /// The instructions on the Muse computer are up to date.
     context_checked: bool,
+    context_retry: Option<Instant>,
     /// `memory` changed and is not saved yet.
     memory_dirty: bool,
     /// Open chats that are not on screen, by session (None is the main chat).
@@ -323,6 +408,7 @@ fn account(app: &AppHandle, id: &str) -> Result<Arc<Account>> {
         track: Mutex::new(Track {
             view: View { account: id.to_string(), connection: "connecting", work_mode, approval_mode, ..View::default() },
             open: vec![None],
+            layout: kept(id, "open-tabs.json"),
             limit: PAGE_SIZE,
             log: saved_activity(id),
             memory,
@@ -344,6 +430,9 @@ fn stop(app: &AppHandle, id: &str) {
     if let Some(account) = removed {
         account.stopped.store(true, Ordering::Relaxed);
         account.wake.notify_one();
+    }
+    if let Ok(mut cache) = media_cache().lock() {
+        cache.clear_account(id);
     }
     crate::approvals::sync_muse(app, id, &[]);
 }
@@ -486,17 +575,42 @@ impl Account {
                 view
             })
             .unwrap_or_default();
+        view.app_tools = crate::agents::settings(app).app_tools;
         view.local = crate::approvals::local_for(app, &self.id);
         view
     }
 
     fn publish(&self, app: &AppHandle) {
+        // Serialize changes in tab order. Never overwrite the saved workspace
+        // with the initial main-only view while the gateway reconnects.
+        self.change(|t| {
+            if t.sessions_primed && !self.stopped.load(Ordering::Relaxed) {
+                let next = super::open_tabs::Layout::capture(t.layout.vm(), &t.open, &t.view.session, &t.temp);
+                if next != t.layout {
+                    keep(&self.id, "open-tabs.json", &next);
+                    t.layout = next;
+                }
+            }
+        });
         // Only invalidate. Reply text stays inside the main window's on-demand snapshot.
         let _ = app.emit_to(EventTarget::webview("main"), "desk://changed", ());
-        let target = EventTarget::webview(crate::webview_label(&self.id));
-        let _ = app.emit_to(target, "chat://state", self.snapshot(app));
+        let label = crate::webview_label(&self.id);
+        if app.get_webview(&label).is_some() {
+            let _ = app.emit_to(EventTarget::webview(label), "chat://state", self.snapshot(app));
+        }
         if let Some((phase, since, activity, name)) = self.change(|t| account_status(t, Instant::now())) {
             crate::tabs::sync_account_status(app, &self.id, phase, since, activity, name);
+        }
+    }
+
+    /// Lightweight coalesced frame push for `delta.text_append` streaming chunks:
+    /// updates the open chat webview without spamming `desk://changed`, disk
+    /// writes, or Wayland pill account syncs on every token.
+    fn publish_stream(&self, app: &AppHandle) {
+        let label = crate::webview_label(&self.id);
+        if app.get_webview(&label).is_some() {
+            let view = self.snapshot(app).stream_frame();
+            let _ = app.emit_to(EventTarget::webview(label), "chat://state", view);
         }
     }
 
@@ -536,7 +650,8 @@ impl Account {
     }
 
     /// A record from the live subscription.
-    fn observe(&self, app: &AppHandle, record: &Value) -> Effect {
+    fn observe(&self, app: &AppHandle, record: &Value) -> Observed {
+        let is_text_append = record["event"].as_str() == Some("delta.text_append");
         let (effect, show, pill_status) = self
             .change(|t| {
                 if t.main_session_id.is_none() {
@@ -647,11 +762,14 @@ impl Account {
         if let Some((session, label)) = pill_status {
             crate::pill::on_live_status(app, &self.id, session.as_deref(), &label);
         }
+        if is_text_append && (effect == Effect::Show || show) {
+            return Observed { effect, stream_dirty: true };
+        }
         if effect == Effect::Show || show {
             self.publish(app);
             crate::pill::sync_accounts(app);
         }
-        effect
+        Observed { effect, stream_dirty: false }
     }
 }
 
@@ -664,7 +782,8 @@ pub(crate) fn publish_all(app: &AppHandle) {
     }
 }
 
-/// Is any working chat (or else the open chat) for this account in Work mode?
+/// Unscoped relay calls are allowed only if all working chats are in Work
+/// mode. Mixed sessions can still use chat-scoped muse-app blocks.
 /// Checking working chats first lets a background Work-mode pill session use
 /// relay/shell tools even when the main window is displaying a Chat-mode tab.
 fn work_mode_of(track: &Track) -> bool {
@@ -679,7 +798,7 @@ fn work_mode_of(track: &Track) -> bool {
         .map(|s| apptools::work_mode(&track.memory, &apptools::key(s.as_deref())))
         .collect();
     if !working.is_empty() {
-        return working.iter().any(|w| *w);
+        return working.iter().all(|w| *w);
     }
     track.view.work_mode
 }
@@ -732,7 +851,10 @@ pub(crate) fn context_changed(app: &AppHandle) {
     let accounts: Vec<Arc<Account>> =
         app.state::<Light>().0.lock().map(|a| a.values().cloned().collect()).unwrap_or_default();
     for account in accounts {
-        account.change(|t| t.context_checked = false);
+        account.change(|t| {
+            t.context_checked = false;
+            t.context_retry = None;
+        });
         account.wake.notify_one();
     }
 }
@@ -1035,7 +1157,7 @@ fn fresh_messages(old: &[Message], primed: bool, newest: i64, messages: &[Messag
 fn clear_responding_if_replied(track: &mut Track, session: &Option<String>, fresh: &[Message], now_ms: i64) {
     let Some(reply_at) = fresh
         .iter()
-        .filter(|m| m.role == "assistant" && m.done && m.requests.is_empty())
+        .filter(|m| m.done && m.requests.is_empty() && chat::visible_reply(m))
         .map(|m| m.at_ms)
         .max()
     else {
@@ -1138,7 +1260,7 @@ async fn refresh_background(app: &AppHandle, account: &Account) {
                         let was_working = chat_working(t, &session, now);
                         let state = t.chats.entry(session.clone()).or_insert_with(ChatState::fresh);
                         let fresh = absorb_state(state, messages, newest, now);
-                        if fresh.iter().any(|m| m.role == "assistant" && (m.requests.is_empty() || !m.text.is_empty())) {
+                        if fresh.iter().any(chat::visible_reply) {
                             state.unread = true;
                         }
                         if fresh.iter().any(|m| m.role == "user" && m.tool_result.is_none()) {
@@ -1176,13 +1298,52 @@ async fn refresh_background(app: &AppHandle, account: &Account) {
 
 async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
     let mut gateway = account.gateway(app).await?;
-    let (session, limit, named, need_sessions) = account
-        .change(|t| (t.view.session.clone(), t.limit, t.view.name.is_some(), !t.sessions_primed))
+    // Resolve the saved selection before loading history, including untitled
+    // chats. A failed listing is retried and leaves the on-disk layout intact.
+    if account.change(|t| !t.sessions_primed) == Some(true) {
+        if let Ok(reply) = gateway.call("sessions.list", json!({})).await {
+            if let Some(sessions) = reply["sessions"].as_array() {
+                account.change(|t| {
+                    if t.sessions_primed || account.stopped.load(Ordering::Relaxed) { return; }
+                    let mut available = HashSet::new();
+                    for entry in sessions {
+                        let Some(id) = entry["session_id"].as_str() else { continue };
+                        if entry["is_thread"] == false {
+                            learn_main_session(t, id.to_string());
+                        } else if entry["is_thread"] == true && entry["archived"] != true {
+                            available.insert(id.to_string());
+                            if let Some(title) = entry["title"].as_str().filter(|s| !s.is_empty()) {
+                                t.titles.insert(Some(id.to_string()), title.to_string());
+                            }
+                        }
+                    }
+                    let layout = t.layout.restore(&gateway.vm, &available, &t.temp);
+                    // A deep link or an explicit switch during startup wins.
+                    if t.open == [None] && t.view.session.is_none() && t.sent.is_none() {
+                        switch(t, layout.active.clone());
+                        t.open = layout.open.clone();
+                        t.chats.retain(|id, _| t.open.contains(id));
+                    }
+                    if layout != t.layout {
+                        keep(&account.id, "open-tabs.json", &layout);
+                    }
+                    t.layout = layout;
+                    t.sessions_primed = true;
+                });
+                account.publish(app);
+            }
+        }
+    }
+    let (mut session, limit, named) = account
+        .change(|t| (t.view.session.clone(), t.limit, t.view.name.is_some()))
         .ok_or_else(|| Error::failed("chat", "state unavailable"))?;
     let (messages, newest) = match ops::history(&gateway, session.as_deref(), limit).await {
         // The side chat was deleted somewhere else.
         Err(e) if e.kind == Kind::Status(404) && session.is_some() => {
-            account.change(|t| switch(t, None));
+            if let Some(deleted) = session.take() {
+                account.change(|t| remove_deleted_session(t, &deleted));
+                account.publish(app);
+            }
             ops::history(&gateway, None, limit).await?
         }
         // The Muse computer is asleep or restarting: the tunnel stays open
@@ -1206,41 +1367,8 @@ async fn refresh(app: &AppHandle, account: &Account) -> Result<()> {
             Err(_) => None,
         }
     };
-    // Learn main_session_id and existing thread titles once on startup before
-    // `chat.subscribe` opens, so session-scoped events never mis-route to main.
-    let sessions_info = if need_sessions {
-        match gateway.call("sessions.list", json!({})).await {
-            Ok(reply) => {
-                let list = reply["sessions"].as_array().into_iter().flatten();
-                let main = list.clone().find_map(|s| {
-                    (s["is_thread"] == false).then(|| s["session_id"].as_str()).flatten().map(String::from)
-                });
-                let titles: Vec<(String, String)> = list
-                    .filter(|s| s["archived"] != Value::Bool(true) && s["is_thread"] == Value::Bool(true))
-                    .filter_map(|s| {
-                        let id = s["session_id"].as_str()?;
-                        let title = s["title"].as_str().filter(|t| !t.is_empty())?;
-                        Some((id.to_string(), title.to_string()))
-                    })
-                    .collect();
-                Some((main, titles))
-            }
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
     let fresh = account
         .change(|t| {
-            if let Some((main, titles)) = sessions_info {
-                t.sessions_primed = true;
-                if let Some(main_id) = main {
-                    learn_main_session(t, main_id);
-                }
-                for (id, title) in titles {
-                    t.titles.insert(Some(id), title);
-                }
-            }
             // The user switched chats while this was loading.
             if t.view.session != session {
                 return Vec::new();
@@ -1487,12 +1615,19 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
         if stopped(&account) {
             break;
         }
+        let mut request = request;
+        let task = apptools::take_task(&mut request);
         let (title, detail) = apptools::describe(Some(&app), &request);
+        let title = match task {
+            Some(number) => format!("Task {number}: {title}"),
+            None => title,
+        };
         let mut entry = Activity {
             id: format!("app-{}", &super::conn::request_id()[..12]),
             session: session.clone(),
             at_ms: ops::now_ms(),
             source: "app".into(),
+            muse_task: task,
             name: request["tool"].as_str().unwrap_or_default().to_string(),
             title: title.clone(),
             detail,
@@ -1595,7 +1730,14 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
 
 /// Keep the instructions on the Muse computer matching this app.
 async fn sync_context(app: &AppHandle, account: &Account) {
-    if account.change(|t| std::mem::replace(&mut t.context_checked, true)) != Some(false) {
+    if account.change(|t| {
+        if t.context_checked || t.context_retry.is_some_and(|at| at > Instant::now()) {
+            return false;
+        }
+        t.context_checked = true;
+        t.context_retry = None;
+        true
+    }) != Some(true) {
         return;
     }
     let wanted = crate::agents::settings(app).app_tools;
@@ -1628,7 +1770,13 @@ async fn sync_context(app: &AppHandle, account: &Account) {
             account.change(|t| t.memory.context = mark);
             account.persist();
         }
-        Err(error) => crate::debug::error(&format!("Muse app instructions: {error}")),
+        Err(error) => {
+            account.change(|t| {
+                t.context_checked = false;
+                t.context_retry = Some(Instant::now() + Duration::from_secs(30));
+            });
+            crate::debug::error(&format!("Muse app instructions: {error}"));
+        }
     }
 }
 
@@ -1645,7 +1793,7 @@ fn announce(app: &AppHandle, account: &Account, changed: &[Message]) {
     account.publish(app);
     // A bare tool request is not something to read.
     let from_muse: Vec<&Message> =
-        changed.iter().filter(|m| m.role == "assistant" && (m.requests.is_empty() || !m.text.is_empty())).collect();
+        changed.iter().filter(|m| chat::visible_reply(m)).collect();
     if from_muse.is_empty() || crate::tabs::watching(app, &account.id) {
         return;
     }
@@ -1669,7 +1817,7 @@ fn announce_background(app: &AppHandle, account: &Account, changed: &[Message]) 
     }
     account.publish(app);
     let from_muse: Vec<&Message> =
-        changed.iter().filter(|m| m.role == "assistant" && (m.requests.is_empty() || !m.text.is_empty())).collect();
+        changed.iter().filter(|m| chat::visible_reply(m)).collect();
     if from_muse.is_empty() {
         return;
     }
@@ -1795,16 +1943,35 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
             }
         };
         let until = tokio::time::Instant::now() + delay;
-        // Status, tools and text deltas are shown at once; the rest ends the wait.
+        // Status and tools are shown at once; streaming text deltas coalesce at
+        // ~35 fps; history-changing events end the wait after a short batch drain.
         let mut read = false;
+        let mut stream_flush_at: Option<tokio::time::Instant> = None;
         while !read {
             tokio::select! {
                 _ = tokio::time::sleep_until(until) => break,
                 _ = account.wake.notified() => break,
+                _ = async {
+                    match stream_flush_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    stream_flush_at = None;
+                    account.publish_stream(&app);
+                },
                 record = next_live(&mut live) => match record {
                     Ok(Some(record)) => {
                         last_live = Instant::now();
-                        read = account.observe(&app, &record) == Effect::Read;
+                        let obs = account.observe(&app, &record);
+                        if obs.stream_dirty {
+                            if stream_flush_at.is_none() {
+                                stream_flush_at = Some(tokio::time::Instant::now() + Duration::from_millis(STREAM_PUBLISH_MS));
+                            }
+                        } else if obs.effect == Effect::Show {
+                            stream_flush_at = None;
+                        }
+                        read = obs.effect == Effect::Read;
                     }
                     _ => {
                         live = None;
@@ -1822,12 +1989,20 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
                     record = next_live(&mut live) => match record {
                         Ok(Some(record)) => {
                             last_live = Instant::now();
-                            account.observe(&app, &record);
+                            let obs = account.observe(&app, &record);
+                            if obs.stream_dirty && stream_flush_at.is_none() {
+                                stream_flush_at = Some(tokio::time::Instant::now() + Duration::from_millis(STREAM_PUBLISH_MS));
+                            } else if !obs.stream_dirty && obs.effect == Effect::Show {
+                                stream_flush_at = None;
+                            }
                         }
                         _ => live = None,
                     },
                 }
             }
+        }
+        if stream_flush_at.take().is_some() {
+            account.publish_stream(&app);
         }
     }
 }
@@ -1929,7 +2104,10 @@ async fn install_mentioned(app: &AppHandle, account: &Account, gateway: &Gateway
         let (folder, files) = crate::agents::skill_package(app, &mention.name).map_err(|e| Error::failed("skill", e))?;
         ops::install_skill(gateway, &folder, &files).await?;
         let _ = crate::agents::set_skill_enabled(app.clone(), account.id.clone(), mention.name.clone(), true);
-        account.change(|t| t.context_checked = false);
+        account.change(|t| {
+            t.context_checked = false;
+            t.context_retry = None;
+        });
     }
     Ok(())
 }
@@ -1972,9 +2150,7 @@ async fn send_with_opts(
         }
     };
     add(&mut full, &apptools::mentions(mentions));
-    // Instructions live in `.agents/skills/muse-client-app/SKILL.md` (synced by
-    // `sync_context`), never injected into chat messages. Each message carries
-    // only `[W]` or `[C]` so Muse knows the chat's mode without rule spam.
+    // Keep the full tool catalogue in the skill and send current access per turn.
     let key = apptools::key(session.as_deref());
     let work = if force_work {
         account.change(|t| {
@@ -1987,9 +2163,7 @@ async fn send_with_opts(
     } else {
         account.change(|t| apptools::work_mode(&t.memory, &key)).unwrap_or(false)
     };
-    if !work || force_work || crate::agents::settings(app).app_tools {
-        add(&mut full, apptools::marker(work));
-    }
+    add(&mut full, &apptools::mode_note(work, crate::agents::settings(app).app_tools));
     let started_ms = ops::now_ms();
     let items = ops::items(&gateway, &full, uploads).await?;
     let baseline = ops::send(&gateway, &saved(id).node_id, session.as_deref(), items, in_reply_to).await?;
@@ -2616,6 +2790,7 @@ pub(crate) async fn stop_session(
         }
         t.log_dirty = true;
     });
+    crate::tabs::cancel_completion(app, id);
     account.publish(app);
     crate::pill::sync_accounts(app);
     account.wake.notify_one();
@@ -2879,7 +3054,6 @@ pub(crate) async fn chat_sessions(app: AppHandle, webview: tauri::Webview) -> st
         .collect();
     let sessions: Vec<Value> = account
         .change(|t| {
-            t.sessions_primed = true;
             if let Some(main_id) = main {
                 learn_main_session(t, main_id);
             }
@@ -3042,8 +3216,31 @@ pub(crate) async fn chat_always_allow(app: AppHandle, webview: tauri::Webview, a
 }
 
 async fn fetch(app: &AppHandle, id: &str, path: &str) -> std::result::Result<Vec<u8>, String> {
-    let media = chat::media_path(path).ok_or("that is not a file on Muse's computer")?;
-    connected(app, id).await.map_err(text)?.media(media).await.map_err(text)
+    let trimmed = path.trim();
+    if trimmed.starts_with("local://") || trimmed.starts_with("file://") {
+        let app = app.clone();
+        let raw = trimmed.to_string();
+        return tauri::async_runtime::spawn_blocking(move || crate::computer::read_local_media(&app, &raw))
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|(_, bytes)| bytes);
+    }
+    let media = chat::media_path(trimmed).ok_or("that is not a file on Muse's computer")?;
+    if let Ok(mut cache) = media_cache().lock() {
+        if let Some(hit) = cache.get(id, &media) {
+            return Ok(hit);
+        }
+    }
+    let bytes = connected(app, id).await.map_err(text)?.media(media.clone()).await.map_err(text)?;
+    let in_temp = existing(app, id)
+        .and_then(|a| a.change(|t| t.view.session.as_ref().is_some_and(|s| t.temp.contains(s))))
+        .unwrap_or(false);
+    if !in_temp {
+        if let Ok(mut cache) = media_cache().lock() {
+            cache.put(id, media, &bytes);
+        }
+    }
+    Ok(bytes)
 }
 
 /// A file's bytes, for showing an image or playing audio in the page.
@@ -3327,10 +3524,6 @@ pub(crate) async fn dictate_start(app: AppHandle, webview: tauri::Webview) -> st
 
     let app_run = app.clone();
     tauri::async_runtime::spawn(async move {
-        let mic_ok = Arc::new(AtomicBool::new(false));
-        let asr_ok = Arc::new(AtomicBool::new(false));
-        let mic_failed = Arc::new(AtomicBool::new(false));
-
         let emit_phase = |app: &AppHandle, target: &EventTarget, phase: &'static str| {
             let _ = app.emit_to(target.clone(), "dictation://state", MicPhase { session, phase });
         };
@@ -3354,91 +3547,38 @@ pub(crate) async fn dictate_start(app: AppHandle, webview: tauri::Webview) -> st
             }
         });
 
-        // Watch microphone open result concurrently with speech-service connect.
-        let open_app = app_run.clone();
-        let open_target = target.clone();
-        let open_mic_ok = mic_ok.clone();
-        let open_asr_ok = asr_ok.clone();
-        let open_mic_failed = mic_failed.clone();
-        let open_task = tauri::async_runtime::spawn(async move {
-            match opened.await {
-                Ok(Ok(())) => {
-                    open_mic_ok.store(true, Ordering::Release);
-                    if open_asr_ok.load(Ordering::Acquire) && is_mic_session(&open_app, session) {
-                        let _ = open_app.emit_to(open_target, "dictation://state", MicPhase { session, phase: "listening" });
-                    }
-                    Ok(())
-                }
-                Ok(Err(error)) => {
-                    open_mic_failed.store(true, Ordering::Release);
-                    stop_mic_if(&open_app, session);
-                    Err(error.to_string())
-                }
-                Err(_) => {
-                    open_mic_failed.store(true, Ordering::Release);
-                    stop_mic_if(&open_app, session);
-                    Err("microphone initialization ended unexpectedly".into())
-                }
-            }
-        });
-
-        let ready_app = app_run.clone();
-        let ready_target = target.clone();
-        let ready_mic_ok = mic_ok.clone();
-        let ready_asr_ok = asr_ok.clone();
+        // CPAL is already queuing speech when play() succeeds. The first
+        // words needn't wait for network authentication or a second click.
         let mut so_far = String::new();
-        let mut mic_open_error: Option<String> = None;
         let result = {
-            let transcribe_fut = super::dictation::transcribe_live(
-                Some(&id),
-                &cookies,
-                pieces,
-                move || {
-                    ready_asr_ok.store(true, Ordering::Release);
-                    if ready_mic_ok.load(Ordering::Acquire) && is_mic_session(&ready_app, session) {
-                        let _ = ready_app.emit_to(ready_target.clone(), "dictation://state", MicPhase { session, phase: "listening" });
-                    }
-                },
-                |words| {
-                    so_far = words.to_string();
-                    let _ = app_run.emit_to(
-                        target.clone(),
-                        "dictation://text",
-                        Heard { session, text: words.to_string(), done: false, error: None },
-                    );
-                },
-            );
-
-            tokio::pin!(open_task);
-            tokio::pin!(transcribe_fut);
-            let res = loop {
-                tokio::select! {
-                    open_res = &mut open_task, if mic_open_error.is_none() && !mic_ok.load(Ordering::Acquire) => {
-                        if let Ok(Err(err)) = open_res {
-                            mic_open_error = Some(err);
-                            break Err(Error::failed("dictation", mic_open_error.clone().unwrap_or_default()));
+            let transcribe = super::dictation::transcribe_live(Some(&id), &cookies, pieces, |words| {
+                so_far = words.to_string();
+                let _ = app_run.emit_to(
+                    target.clone(), "dictation://text",
+                    Heard { session, text: words.to_string(), done: false, error: None },
+                );
+            });
+            tokio::pin!(transcribe);
+            tokio::select! {
+                biased;
+                opened = tokio::time::timeout(Duration::from_secs(8), opened) => match opened {
+                    Ok(Ok(Ok(()))) => {
+                        if is_mic_session(&app_run, session) {
+                            emit_phase(&app_run, &target, "listening");
                         }
+                        transcribe.await
                     }
-                    res = &mut transcribe_fut => break res,
-                }
-            };
-            open_task.abort();
-            res
+                    Ok(Ok(Err(error))) => Err(error),
+                    Ok(Err(_)) => Err(Error::failed("dictation", "microphone initialization failed")),
+                    Err(_) => Err(Error::failed("dictation", "microphone did not start")),
+                },
+                result = &mut transcribe => result,
+            }
         };
 
         level_task.abort();
         stop_mic_if(&app_run, session);
         crate::debug::event("dictation", &format!("finished: {} chars, {}", so_far.len(), stats.summary()));
-        if let Some(err) = mic_open_error {
-            crate::debug::error(&format!("Muse dictation mic open failed: {err}"));
-            let _ = app_run.emit_to(target.clone(), "dictation://text", Heard { session, text: so_far, done: true, error: Some(err) });
-            emit_phase(&app_run, &target, "idle");
-            return;
-        }
-        if mic_failed.load(Ordering::Acquire) {
-            emit_phase(&app_run, &target, "idle");
-            return;
-        }
         match result {
             Ok(words) => {
                 // Nothing heard: say why instead of silently doing nothing.
@@ -3460,15 +3600,18 @@ pub(crate) async fn dictate_start(app: AppHandle, webview: tauri::Webview) -> st
 }
 
 #[tauri::command]
-pub(crate) async fn dictate_stop(app: AppHandle, webview: tauri::Webview) -> std::result::Result<(), String> {
+pub(crate) async fn dictate_stop(app: AppHandle, webview: tauri::Webview, session: u64) -> std::result::Result<(), String> {
     let id = own(&webview)?;
-    if let Some((session, stopped_id)) = stop_mic(&app) {
-        let target = EventTarget::webview(crate::webview_label(&stopped_id));
-        let _ = app.emit_to(target, "dictation://state", MicPhase { session, phase: "stopping" });
-    } else {
-        let target = EventTarget::webview(crate::webview_label(&id));
-        let _ = app.emit_to(target, "dictation://state", MicPhase { session: 0, phase: "idle" });
+    {
+        let state = app.state::<Mic>();
+        let mut mic = state.0.lock().map_err(|e| e.to_string())?;
+        if !mic.as_ref().is_some_and(|m| m.session == session && m.account == id) {
+            return Ok(());
+        }
+        mic.take();
     }
+    let target = EventTarget::webview(crate::webview_label(&id));
+    let _ = app.emit_to(target, "dictation://state", MicPhase { session, phase: "stopping" });
     Ok(())
 }
 
@@ -3529,7 +3672,7 @@ pub(crate) async fn muse_usage(account: String) -> std::result::Result<super::us
     let id = crate::sanitize_id(&account);
     let jar = login::load(&cookie_file(&id)).map_err(|_| "Sign this account in first.".to_string())?;
     let mut usage = super::usage::read(&login::header(&jar)).await.map_err(text)?;
-    usage.delta_today = usage.main.percent.and_then(|p| super::usage::record_today(&id, p));
+    usage.history = usage.main.percent.and_then(|p| super::usage::record_today(&id, p));
     Ok(usage)
 }
 
@@ -3798,7 +3941,7 @@ pub(crate) async fn pill_send(
         chat::MODE_OPEN,
         apptools::PILL_DIRECTIVE,
         chat::MODE_CLOSE,
-        apptools::marker(true),
+        apptools::mode_note(true, crate::agents::settings(app).app_tools),
     );
     let started_ms = ops::now_ms();
     let items = ops::items(&gateway, &full, &[]).await.map_err(self::text)?;
@@ -4093,6 +4236,19 @@ mod tests {
     }
 
     #[test]
+    fn streaming_skips_only_the_completed_prefix() {
+        let mut view = View::default();
+        let mut first = message(1, "user", true);
+        first.id = "one".into();
+        view.messages = vec![first, message(2, "assistant", false), message(3, "user", true), message(4, "assistant", false)];
+        let frame = view.clone().stream_frame();
+        assert_eq!(frame.prefix, Some((1, 1, "one".into())));
+        assert_eq!(frame.messages, view.messages[1..]);
+        view.messages[0].done = false;
+        assert_eq!(view.stream_frame().prefix, None);
+    }
+
+    #[test]
     fn approve_all_only_applies_to_the_requesting_chat() {
         let mut track = Track { main_session_id: Some("main-id".into()), ..Track::default() };
         track.approval_modes.insert(None, ApprovalMode::Routine);
@@ -4179,6 +4335,9 @@ mod tests {
         // Background pill session being active makes work_mode_of true even while main is Chat mode.
         track.chats.get_mut(&Some("pill-sess-1".into())).unwrap().sent = Some(Instant::now());
         assert!(work_mode_of(&track));
+        // A concurrent Chat turn cannot inherit the background session's access.
+        track.sent = Some(Instant::now());
+        assert!(!work_mode_of(&track));
         // Exact running tool label overrides vague server status.
         track.log.push(Activity {
             id: "t1".into(),
@@ -4825,5 +4984,27 @@ mod tests {
         assert_eq!(safe_artifact_ext(Some("mermaid")), "mmd");
         assert_eq!(safe_artifact_ext(Some("exe")), "html");
         assert_eq!(safe_artifact_ext(Some("sh")), "html");
+    }
+
+    #[test]
+    fn media_cache_evicts_lru_and_clears_account() {
+        let mut cache = MediaCache::default();
+        let chunk = vec![7u8; 6 * 1024 * 1024]; // 6 MiB (max item size)
+        cache.put("a", "/media/raw/1".into(), &chunk);
+        cache.put("a", "/media/raw/2".into(), &chunk);
+        cache.put("b", "/media/raw/3".into(), &chunk);
+        cache.put("b", "/media/raw/4".into(), &chunk);
+        assert_eq!(cache.total_bytes, 24 * 1024 * 1024);
+        // Touch /media/raw/1 so /media/raw/2 becomes LRU.
+        assert_eq!(cache.get("a", "/media/raw/1").unwrap().len(), chunk.len());
+        cache.put("a", "/media/raw/5".into(), &chunk);
+        assert!(cache.get("a", "/media/raw/2").is_none());
+        assert!(cache.get("a", "/media/raw/1").is_some());
+        // Oversized items (> 6 MiB) are skipped without evicting existing items.
+        cache.put("a", "/media/raw/huge".into(), &vec![1u8; MEDIA_CACHE_MAX_ITEM + 1]);
+        assert!(cache.get("a", "/media/raw/huge").is_none());
+        cache.clear_account("a");
+        assert!(cache.get("a", "/media/raw/1").is_none());
+        assert!(cache.get("b", "/media/raw/3").is_some());
     }
 }

@@ -14,9 +14,7 @@ export async function openChat(id: string, session: string | null, show: Destina
   show(id, id);
 }
 
-type PinState = { pins: string[]; setPins: React.Dispatch<React.SetStateAction<string[]>> };
-
-export function Board({ accounts, show, pins, setPins }: Destinations & PinState) {
+export function OpenChats({ accounts, show }: Destinations) {
   const [rows, setRows] = useState<Chats>();
   const [failure, setFailure] = useState("");
   const [error, setError] = useState("");
@@ -26,7 +24,7 @@ export function Board({ accounts, show, pins, setPins }: Destinations & PinState
     let timer: number | undefined;
     function schedule() {
       dirty = true;
-      if (!closed && !busy && !document.hidden && timer === undefined) timer = window.setTimeout(refresh, 150);
+      if (!closed && !busy && !document.hidden && timer === undefined) timer = window.setTimeout(refresh, 750);
     }
     async function refresh() {
       timer = undefined;
@@ -34,9 +32,9 @@ export function Board({ accounts, show, pins, setPins }: Destinations & PinState
       busy = true;
       dirty = false;
       try {
-        const next = await invoke<Chats>("desk_chats", { previews: true });
+        const next = await invoke<Chats>("desk_chats", { previews: false });
         if (!closed) { setRows(next); setError(""); }
-      } catch { if (!closed) setError("Couldn’t update the board."); }
+      } catch { if (!closed) setError("Couldn’t refresh chats."); }
       finally {
         busy = false;
         if (dirty) schedule();
@@ -54,29 +52,20 @@ export function Board({ accounts, show, pins, setPins }: Destinations & PinState
       void stop.then(fn => fn?.());
     };
   }, []);
-  const cards = accounts.flatMap(account => (rows?.[account.id] ?? []).map(chat => ({
+  const cards = accounts.flatMap(account => (rows?.[account.id] ?? []).filter(chat => chat.phase).map(chat => ({
     account, chat, key: JSON.stringify([account.id, chat.session])
   })));
-  // Never move a card while a reply streams in.
-  cards.sort((a,b) => Number(pins.includes(b.key)) - Number(pins.includes(a.key)));
-  return <section className="chat-board">
-    <header><h1>Board</h1><span>{cards.length} open · {cards.filter(c => c.chat.unread).length} unread</span></header>
+  if (!cards.length && !error) return null;
+  return <section className="today-chats">
+    <h2>Open chats <small>{cards.length}</small></h2>
     {(error || failure) && <p role="alert">{error || failure}</p>}
-    {!cards.length && !error && <p className="empty">{rows ? "Open chats to see their replies here. Temporary chats stay private." : "Loading chats…"}</p>}
-    <div className="board-grid">{cards.map(({ account, chat, key }) => {
-      const pinned = pins.includes(key);
-      return <article key={key} className={chat.unread ? "unread" : ""}>
-        <header><Mark name={account.label} account={account.id} hue={hueFor(accounts, account.id)} size={24} />
-          <strong>{account.label}</strong>
-          <span>{chat.unread && "Unread · "}{chat.phase === "idle" ? (chat.reply ? "Replied" : "Idle") : chat.phase}</span>
-          <button aria-pressed={pinned} onClick={() => setPins(old => pinned ? old.filter(k => k !== key) : [...old,key])}>{pinned ? "Unpin" : "Pin"}</button>
-        </header>
-        <button className="board-chat" onClick={() => void openChat(account.id,chat.session,show).catch(() => setFailure("Couldn’t open that chat."))}>
-          <b>{chat.title}</b>
-          <span>{chat.reply || "Waiting for a reply…"}</span>
-          <small>{chat.at ? new Date(chat.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""}{chat.at ? " · " : ""}Open chat ↗</small>
-        </button>
-      </article>;
-    })}</div>
+    {cards.map(({ account, chat, key }) => (
+      <button key={key} onClick={() => void openChat(account.id, chat.session, show).catch(() => setFailure("Couldn’t open that chat."))}>
+        <Mark name={account.label} account={account.id} hue={hueFor(accounts, account.id)} size={22} />
+        <span>{account.label}</span>
+        <strong>{chat.title}</strong>
+        <small className={chat.phase}>{chat.phase === "idle" ? chat.unread ? "New reply" : "Idle" : chat.phase}</small>
+      </button>
+    ))}
   </section>;
 }

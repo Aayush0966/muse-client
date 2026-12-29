@@ -1,6 +1,5 @@
-// The chat: a message list and a box. The Rust side talks to Muse and
-// sends the whole state when something changes; only changed messages are
-// redrawn.
+// Rust sends full snapshots for navigation and history changes, and only
+// the mutable end of the conversation while a reply streams.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "../fonts";
@@ -10,10 +9,13 @@ import { initTheme } from "../theme";
 import { ALLOW, ALWAYS, answerKey, DENY, expiry, inView, KEYS, READ_MS, SESSION } from "../approval";
 import { createAttachments, size, type Attachment } from "./attach";
 import { createChats, type ChatTab } from "./chats";
-import { copyButton, copyText, el, linksIn, markdown, setRunner } from "./markdown";
+import { copyButton, copyText, el, highlight, linksIn, markdown, setRunner } from "./markdown";
+import { streamMessages } from "./stream";
+import { checklistView, classifyImageSource, imageCaption, parseChecklist } from "./checklist";
 import { createMentions, type Mention } from "./mention";
 import { createPicker } from "./picker";
-import { drawActivity, startClock, tasks } from "./activity";
+import { drawActivity, startClock } from "./activity";
+import { addTask, separateAnswers, tasks, type TaskUpdate } from "./taskTimeline";
 import { idleWork, onEvent, onTick, statusLine, type WorkState } from "./working";
 import { canRun, run } from "./run";
 import { fileFeed, type FrameActions, framesIn, isSubmit, type Keep, type LiveFrameEl, LiveText, liveFrame, usesNetwork } from "./sandbox";
@@ -24,8 +26,19 @@ import { createPages } from "./pages";
 import { createVoiceUI, type VoicePhase } from "./voice";
 import { askCard } from "./askcard";
 import { askView, parseAsk } from "./ask";
-import { artifactKind, artifactLabel, artifactTitle, collectArtifacts, type Artifact, type ArtifactKind, writing } from "./page";
-import { closeViewer, onViewerChange, pageShown, pageUpdated, viewPage } from "./viewer";
+import {
+  artifactCodeLang,
+  artifactDocument,
+  artifactExt,
+  artifactKind,
+  artifactLabel,
+  artifactTitle,
+  collectArtifacts,
+  type Artifact,
+  type ArtifactKind,
+  writing,
+} from "./page";
+import { closeViewer } from "./viewer";
 import { extension, how, preview, view as viewFile, type MuseFile } from "./viewer";
 import "./chat.css";
 
@@ -33,6 +46,7 @@ initTheme();
 
 type Card = { id: string | null; kind: string; title: string; subtitle: string | null; url: string | null; status: string | null };
 type Message = {
+  task_updates?: TaskUpdate[];
   seq: number;
   id: string;
   role: "user" | "assistant";
@@ -61,11 +75,13 @@ type Decision = { kind: string; label: string; scope: string | null };
 type Approval = { id: string; title: string; summary: string; details: [string, string][]; options: Decision[]; target: string | null; expires_at_ms: number | null };
 type ApprovalMode = "ask" | "routine" | "all";
 type View = {
+  prefix?: [number, number, string];
   session: string | null;
   messages: Message[];
   approvals: Approval[];
   approval_mode: ApprovalMode;
   work_mode: boolean;
+  app_tools?: boolean;
   connection: "connecting" | "online" | "offline" | "expired" | "signed_out";
   error: string | null;
   name: string | null;
@@ -101,6 +117,7 @@ const quote = $("quote");
 const modeButton = $<HTMLButtonElement>("mode-button");
 const modeLabel = $<HTMLSpanElement>("mode-label");
 const modeMenu = $<HTMLDivElement>("mode-menu");
+let changingWork: Promise<void> | null = null;
 let changingApproval: Promise<void> | null = null;
 
 // Only this webview's events and account (the module that names it would
@@ -214,7 +231,7 @@ let quoted = "";
 /** Sent but not yet in the history. */
 type Pending = { text: string; after: number; files: Attachment[]; uses: string[]; stopped?: boolean };
 let pending: Pending[] = [];
-const drawn = new Map<string, { key: string; node: HTMLElement }>();
+const drawn = new Map<string, { message: Message; answer: string | null; node: HTMLElement }>();
 const files = new Map<string, Promise<string>>();
 const normId = (id: string) => id.replace(/^assistant-msg-/, "");
 const msgKey = (m: Message) => (m.id ? `id:${normId(m.id)}` : `seq:${m.seq}`);
@@ -225,7 +242,8 @@ scroller.addEventListener(
   () => {
     const below = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
     stuck = below < 80;
-    $("jump").hidden = below < 500;
+    const jump = $("jump");
+    if (jump.hidden !== (below < 500)) jump.hidden = below < 500;
   },
   { passive: true },
 );
@@ -235,7 +253,10 @@ scroller.addEventListener(
 const stay = () => {
   if (stuck) scroller.scrollTop = scroller.scrollHeight;
 };
-new ResizeObserver(stay).observe(scroller);
+// Follow growth after layout, once per frame even when several pictures load.
+const follow = new ResizeObserver(stay);
+follow.observe(scroller);
+follow.observe(log);
 void document.fonts.ready.then(stay);
 
 function problem(text: unknown) {
@@ -294,8 +315,8 @@ async function send(
   problem(null);
   render(true);
   try {
-    if (changingApproval) {
-      await changingApproval;
+    if (changingWork || changingApproval) {
+      await Promise.all([changingWork, changingApproval]);
       if (view?.session !== session) throw new Error("The active chat changed before the message was sent.");
     }
     await invoke("send_message", {
@@ -304,6 +325,8 @@ async function send(
       files: attached.map(({ name, mime, data }) => ({ name, mime, data })),
       mentions,
     });
+    const status = pendingNodes.get(entry)?.querySelector('[role="status"]');
+    if (status) status.textContent = "Sent · waiting for chat sync";
     return true;
   } catch (e) {
     pending = pending.filter((p) => p !== entry);
@@ -414,8 +437,12 @@ const keepScrolled = (by = 0, where?: HTMLElement) => {
 framesIn(scroller);
 setRunner({ can: canRun, run: (code, language) => run(code, language, keepScrolled) });
 
-/** A file's bytes as an object URL, fetched once. */
+const isDirectMedia = (path: string) =>
+  path.startsWith("https://") || path.startsWith("http://") || path.startsWith("data:image/");
+
+/** A file's bytes as an object URL (or direct URL), fetched once. */
 function load(path: string): Promise<string> {
+  if (isDirectMedia(path)) return Promise.resolve(path);
   let url = files.get(path);
   if (!url) {
     url = invoke<ArrayBuffer>("chat_file", { path }).then((bytes) => {
@@ -428,20 +455,34 @@ function load(path: string): Promise<string> {
   return url;
 }
 
-// Pictures load when they scroll near.
+// Pictures load well ahead of the scroll viewport so scrolling never flashes;
+// only multi-megapixel (>4MP) images release decoded bitmaps when far away.
 const nearby = new IntersectionObserver(
   (entries) => {
     for (const entry of entries) {
-      if (!entry.isIntersecting) continue;
-      nearby.unobserve(entry.target);
       const img = entry.target as HTMLImageElement;
-      load(img.dataset.path!).then(
-        (url) => (img.src = url),
-        (e) => img.replaceWith(el("span", "missing", `Could not show ${img.alt}: ${e}`)),
+      const path = img.dataset.path;
+      if (!path) continue;
+      if (!entry.isIntersecting) {
+        if (!isDirectMedia(path) && img.naturalWidth && img.naturalWidth * img.naturalHeight > 4_000_000) {
+          img.style.width = img.width + "px";
+          img.style.aspectRatio = img.naturalWidth + " / " + img.naturalHeight;
+          img.removeAttribute("src");
+          const url = files.get(path);
+          files.delete(path);
+          url?.then((u) => u.startsWith("blob:") && URL.revokeObjectURL(u), () => {});
+        }
+        continue;
+      }
+      load(path).then(
+        (url) => {
+          if (img.isConnected && img.src !== url) img.src = url;
+        },
+        (e) => img.replaceWith(el("span", "missing", `Could not show ${img.alt || "image"}: ${e}`)),
       );
     }
   },
-  { root: scroller, rootMargin: "300px" },
+  { root: scroller, rootMargin: "1200px 0px" },
 );
 
 /** File kinds whose contents copy to the clipboard as text or an image. */
@@ -454,6 +495,7 @@ const COPY_IMAGE: Record<string, string> = {
 };
 
 function copyable(file: MuseFile): boolean {
+  if (isDirectMedia(file.path)) return false;
   const kind = how(file);
   if (kind === "markdown" || kind === "table" || kind === "text" || kind === "page") return true;
   return kind === "image" && extension(file.name) in COPY_IMAGE;
@@ -472,9 +514,21 @@ async function copyFile(file: MuseFile): Promise<void> {
 
 function fileView(file: MuseFile): HTMLElement {
   const wrap = el("figure", file.kind);
-  const save = el("button", "", "Save");
+  const save = el("button", "", isDirectMedia(file.path) && !file.path.startsWith("data:") ? "Open" : "Save");
   save.type = "button";
   save.addEventListener("click", () => {
+    if (file.path.startsWith("data:")) {
+      const a = document.createElement("a");
+      a.href = file.path;
+      a.download = file.name || "image.png";
+      a.click();
+      save.textContent = "Saved";
+      return;
+    }
+    if (isDirectMedia(file.path)) {
+      open(file.path);
+      return;
+    }
     save.textContent = "Saving…";
     invoke("chat_save", { path: file.path }).then(
       () => (save.textContent = "Saved to Downloads"),
@@ -488,13 +542,13 @@ function fileView(file: MuseFile): HTMLElement {
   if (file.kind === "file") {
     caption.append(el("span", "ext", extension(file.name).slice(0, 4).toUpperCase() || "FILE"));
   }
-  const label = el("span", "name", file.name);
-  caption.append(label, el("span", "faint", size(file.bytes)));
+  if (file.kind !== "image") {
+    caption.append(el("span", "name", file.name), el("span", "faint", size(file.bytes)));
+  }
   if (how(file) !== null) {
-    // The whole card opens the file in the side panel. Buttons and media
-    // keep their own actions, so a click from inside one does not open it.
+    // Clicking opens a zoom/document overlay inside the chat (never a right sidebar).
     wrap.classList.add("openable");
-    wrap.title = how(file) === "outside" ? `Open ${file.name} in its program` : `Open ${file.name} beside the chat`;
+    wrap.title = file.kind === "image" ? "Click to zoom" : how(file) === "outside" ? `Open ${file.name} in its program` : `Inspect ${file.name}`;
     wrap.addEventListener("click", (event) => {
       if (!event.isTrusted || (event.target as HTMLElement).closest("button, audio, video")) return;
       void viewFile(file, problem, frameActions(null));
@@ -523,10 +577,8 @@ function fileView(file: MuseFile): HTMLElement {
   caption.append(save);
   if (file.kind === "image") {
     const img = el("img");
-    img.alt = file.name;
-    img.addEventListener("load", () => {
-      if (stuck) scroller.scrollTop = scroller.scrollHeight;
-    });
+    img.decoding = "async";
+    img.alt = "Attached image";
     img.dataset.path = file.path;
     nearby.observe(img);
     wrap.append(img);
@@ -603,52 +655,143 @@ function artifactSvg(kind: ArtifactKind): SVGSVGElement {
   return svg;
 }
 
-/** A Claude-style tactile card in the chat stream for an interactive Artifact.
-    Clicking opens it live in the split panel beside the chat. */
-function artifactCard(title: string, kind: ArtifactKind, source: string, complete: boolean, message: Message): HTMLElement {
-  const art = pages.get(title);
-  const verIdx = art ? art.versions.findIndex((v) => v.source === source) : -1;
-  const verNum = verIdx >= 0 ? verIdx + 1 : (art?.versions.length || 1);
-  const active = pageShown() === title;
-  const card = el("button", `artifact-card${active ? " active" : ""}${complete ? "" : " building"}`);
-  card.type = "button";
-  card.dataset.artifactTitle = title;
-  card.title = `Open "${title}" in the Artifact panel`;
-  const icon = el("span", "artifact-icon");
-  icon.append(artifactSvg(kind));
-  const info = el("span", "artifact-info");
-  info.append(el("b", "", title));
-  const sub = complete
-    ? `${artifactLabel(kind)}${verNum > 1 || (art?.versions.length ?? 0) > 1 ? ` · v${verNum}` : ""} · Click to open`
-    : `Building ${artifactLabel(kind).toLowerCase()}…`;
-  info.append(el("small", "", sub));
-  if (!complete) {
-    const bar = el("span", "artifact-progress");
-    bar.append(el("span", "writing-bar"));
-    info.append(bar);
-  }
-  const cta = el("span", "artifact-cta", active ? "Viewing" : complete ? "Open" : "Live");
-  card.append(icon, info, cta);
-  card.addEventListener("click", (event) => {
+/** Render a markdown `![alt](src)` image inline right where Muse placed it,
+    tracking its normalized path so `message.files` does not duplicate it below. */
+function inlineImageNode(src: string, alt: string, seen: Set<string>, message: Message): HTMLElement | null {
+  const classified = classifyImageSource(src);
+  if (!classified) return null;
+  const resolved = classified.kind === "tunnel" ? classified.path : classified.url;
+  seen.add(resolved);
+  seen.add(src.trim());
+  let rawName = resolved.startsWith("data:") ? "image.png" : resolved.split(/[?#]/)[0].split("/").pop() || "image.png";
+  try { rawName = decodeURIComponent(rawName); } catch { /* Keep a literal percent sign. */ }
+  const caption = imageCaption(alt, src, rawName);
+  const fileName = /\.[a-z0-9]{2,5}$/i.test(rawName) ? rawName : `${alt.trim().replace(/[^a-z0-9_-]+/gi, "-") || "image"}.png`;
+  const file: MuseFile = { path: resolved, kind: "image", name: fileName, bytes: null };
+
+  const wrap = el("span", "md-media");
+  const img = el("img", "md-img");
+  img.decoding = "async";
+  img.alt = caption || "Image";
+  img.title = "Click to zoom";
+  img.addEventListener("click", (event) => {
     if (!event.isTrusted) return;
-    openArtifact(title, source, kind, complete, message);
+    void viewFile(file, problem, frameActions(message));
   });
-  return card;
+  if (classified.kind === "direct") {
+    img.loading = "lazy";
+    img.src = resolved;
+    img.addEventListener("error", () => {
+      const fallback = el("button", "md-img-fallback", caption ? `Open image: ${caption}` : "Open image");
+      fallback.type = "button";
+      fallback.addEventListener("click", (ev) => ev.isTrusted && open(resolved));
+      wrap.replaceWith(fallback);
+    });
+  } else {
+    img.dataset.path = resolved;
+    nearby.observe(img);
+  }
+
+  const bar = el("span", "md-media-bar");
+  if (caption) bar.append(el("span", "md-media-caption", caption));
+
+  const zoom = el("button", "", "Zoom");
+  zoom.type = "button";
+  zoom.addEventListener("click", (event) => {
+    if (!event.isTrusted) return;
+    event.stopPropagation();
+    void viewFile(file, problem, frameActions(message));
+  });
+  bar.append(zoom);
+
+  if (copyable(file)) {
+    const copy = el("button", "", "Copy");
+    copy.type = "button";
+    copy.addEventListener("click", async (event) => {
+      if (!event.isTrusted) return;
+      event.stopPropagation();
+      copy.disabled = true;
+      try {
+        await copyFile(file);
+        copy.textContent = "Copied";
+        setTimeout(() => {
+          copy.textContent = "Copy";
+          copy.disabled = false;
+        }, 1500);
+      } catch (e) {
+        copy.disabled = false;
+        problem(e);
+      }
+    });
+    bar.append(copy);
+  }
+
+  const save = el("button", "", classified.kind === "direct" && !resolved.startsWith("data:") ? "Open" : "Save");
+  save.type = "button";
+  save.addEventListener("click", (event) => {
+    if (!event.isTrusted) return;
+    event.stopPropagation();
+    if (resolved.startsWith("data:")) {
+      const a = document.createElement("a");
+      a.href = resolved;
+      a.download = fileName;
+      a.click();
+      save.textContent = "Saved";
+      return;
+    }
+    if (classified.kind === "direct") {
+      open(resolved);
+      return;
+    }
+    save.textContent = "Saving…";
+    invoke("chat_save", { path: resolved }).then(
+      () => (save.textContent = "Saved"),
+      (e) => {
+        save.textContent = "Save";
+        problem(e);
+      },
+    );
+  });
+  bar.append(save);
+
+  wrap.append(img, bar);
+  return wrap;
 }
 
-/** A block Muse chose to show instead of code: a question with buttons, an
-    interactive Artifact card (opening in the split panel), or a compact
-    inline widget. */
-function liveBlock(message: Message, answer: string | null, index: number, source: string, complete: boolean, lang: string, info: string): HTMLElement | null {
+/** A block Muse chose to show interactively inline in chat:
+    - ```muse-ask: quick option buttons
+    - ```muse-checklist / ```checklist: interactive checklist & structured inputs
+    - ```artifact / ```page / ```svg / ```mermaid / ```html / ```widget: live
+      visual artifacts, diagrams, and widgets rendered directly in chat (never
+      forcing a separate right sidebar). */
+function liveBlock(
+  message: Message,
+  answer: string | null,
+  index: number,
+  source: string,
+  complete: boolean,
+  lang: string,
+  info: string,
+): HTMLElement | null {
   if (lang === "muse-ask") {
-    if (!complete) return writing();
+    if (!complete) return writing("Preparing a question…");
     const questions = parseAsk(source);
     return questions ? askView(questions, answer, (text) => void send(text, message.id || null)) : null;
+  }
+  if (lang === "muse-checklist" || lang === "checklist") {
+    if (!complete) return writing("Preparing checklist…");
+    const spec = parseChecklist(source);
+    return spec
+      ? checklistView(spec, keepFor(message, `checklist-${index}`), answer, (text) => void send(text, message.id || null))
+      : null;
   }
   const kind = artifactKind(lang, source);
   if (kind !== null) {
     const title = artifactTitle(source, kind, info);
-    return artifactCard(title, kind, source, complete, message);
+    if (!complete && (kind === "svg" || kind === "mermaid")) {
+      return writing(`Drawing ${artifactLabel(kind).toLowerCase()}…`);
+    }
+    return artifactFrameFor(message, String(index), source, complete, kind, title);
   }
   return frameFor(message, String(index), source, complete, lang === "html" && usesNetwork(source));
 }
@@ -656,7 +799,15 @@ function liveBlock(message: Message, answer: string | null, index: number, sourc
 /** Frames in the chat, by message and place. A message is drawn again
     whenever it changes, but a running frame stays where it is: moving one in
     the page would start it over. */
-type Frame = { node: LiveFrameEl; text: LiveText | null; page: boolean };
+type Frame = {
+  node: LiveFrameEl;
+  text: LiveText | null;
+  page: boolean;
+  rawSource?: string;
+  title?: string;
+  kind?: ArtifactKind;
+  updateBar?: (title: string, complete: boolean, rawSource: string) => void;
+};
 const liveFrames = new Map<string, Frame>();
 
 function fileFrameFor(file: MuseFile): HTMLElement {
@@ -679,6 +830,140 @@ function fileFrameFor(file: MuseFile): HTMLElement {
     resized: keepScrolled,
   });
   liveFrames.set(id, { node, text: null, page: true });
+  return node;
+}
+
+/** Render a titled Artifact, SVG graphic, or Mermaid diagram directly inline
+    in chat with Preview/Code toggle, Expand height toggle, Reset, Copy & Save,
+    and full two-way `keepFor` / `frameActions` interactivity. */
+function artifactFrameFor(
+  message: Message,
+  slot: string,
+  rawSource: string,
+  done: boolean,
+  kind: ArtifactKind,
+  title: string,
+): HTMLElement {
+  const id = `${view?.session ?? "main"}|${normId(message.id) || message.seq}#art-${slot}`;
+  const doc = artifactDocument(rawSource, kind, title);
+  const had = liveFrames.get(id);
+  if (had) {
+    had.rawSource = rawSource;
+    had.title = title;
+    had.updateBar?.(title, done, rawSource);
+    had.text?.update(doc, done);
+    if (had.node.isConnected) {
+      const stand = el("i", "live-here");
+      stand.dataset.live = id;
+      return stand;
+    }
+    return had.node;
+  }
+
+  const text = new LiveText(doc, done);
+  const actions = frameActions(message);
+  let currentRaw = rawSource;
+  let currentTitle = title;
+  let showingCode = false;
+  let codePane: HTMLElement | null = null;
+  let codeBtn!: HTMLButtonElement;
+  let expandBtn!: HTMLButtonElement;
+  let node!: LiveFrameEl;
+
+  const renderInlineCode = () => {
+    const lit = highlight(currentRaw, artifactCodeLang(kind));
+    const pre = el("pre", "inline-artifact-code");
+    pre.append(lit?.node ?? el("code", "", currentRaw));
+    return pre;
+  };
+
+  node = liveFrame({
+    id,
+    feed: text.feed,
+    page: true,
+    keep: keepFor(message, slot),
+    actions,
+    label: `${title} · ${done ? artifactLabel(kind) : "Building…"}`,
+    tools: [
+      [
+        "Code",
+        () => {
+          showingCode = !showingCode;
+          codeBtn.textContent = showingCode ? "Preview" : "Code";
+          codeBtn.setAttribute("aria-pressed", String(showingCode));
+          node.classList.toggle("showing-code", showingCode);
+          if (showingCode) {
+            codePane?.remove();
+            codePane = renderInlineCode();
+            node.append(codePane);
+          } else {
+            codePane?.remove();
+            codePane = null;
+          }
+        },
+      ],
+      [
+        "Expand",
+        () => {
+          const expanded = node.classList.toggle("expanded");
+          expandBtn.textContent = expanded ? "Compact" : "Expand";
+          expandBtn.setAttribute("aria-pressed", String(expanded));
+          node.dispatchEvent(new Event("muse:refit"));
+        },
+      ],
+      [
+        "Reset",
+        () => {
+          if (showingCode) {
+            showingCode = false;
+            codeBtn.textContent = "Code";
+            codeBtn.setAttribute("aria-pressed", "false");
+            node.classList.remove("showing-code");
+            codePane?.remove();
+            codePane = null;
+          }
+          node.reload?.();
+        },
+      ],
+      [
+        "Copy",
+        () => void copyText(currentRaw).then((ok) => notice(ok ? "Copied." : "Copy failed.")),
+      ],
+      [
+        "Save",
+        () =>
+          void invoke("chat_save_page", { name: currentTitle, html: currentRaw, ext: artifactExt(kind) }).then(
+            () => notice("Saved to Downloads."),
+            problem,
+          ),
+      ],
+    ],
+    resized: keepScrolled,
+  });
+
+  node.classList.add("is-artifact");
+  node.dataset.artifactTitle = title;
+  const barButtons = node.querySelectorAll<HTMLButtonElement>(":scope > .widget-bar > button");
+  codeBtn = barButtons[0];
+  expandBtn = barButtons[1];
+  const barLabel = node.querySelector<HTMLElement>(":scope > .widget-bar > span");
+
+  const updateBar = (nextTitle: string, nextDone: boolean, nextRaw: string) => {
+    currentTitle = nextTitle;
+    currentRaw = nextRaw;
+    node.dataset.artifactTitle = nextTitle;
+    if (barLabel) {
+      const nextLabel = `${nextTitle} · ${nextDone ? artifactLabel(kind) : "Building…"}`;
+      if (barLabel.textContent !== nextLabel) barLabel.textContent = nextLabel;
+    }
+    if (showingCode && codePane) {
+      const fresh = renderInlineCode();
+      codePane.replaceWith(fresh);
+      codePane = fresh;
+    }
+  };
+
+  liveFrames.set(id, { node, text, page: true, rawSource, title, kind, updateBar });
   return node;
 }
 
@@ -706,7 +991,6 @@ function frameFor(message: Message, slot: string, source: string, done: boolean,
     actions,
     label: page ? "Interactive" : "Interactive widget",
     tools: [
-      ["Open in panel", () => openArtifact(artifactTitle(text.text, "html"), text.text, "html", text.done, message)],
       ["Reset", () => node.reload?.()],
       ["Copy code", () => void copyText(text.text).then((ok) => notice(ok ? "Copied." : "Copy failed."))],
     ],
@@ -749,33 +1033,21 @@ function settle(now: HTMLElement, next: HTMLElement) {
   }
 }
 
-/** Artifacts in this chat, by title (page.ts), and how many versions each had. */
+/** Artifacts in this chat, by title (page.ts), for the quick jump menu. */
 let pages = new Map<string, Artifact>();
-let pageCounts: Map<string, number> | null = null;
-/** Artifacts the user closed in this chat: title -> version count dismissed. */
-const dismissedArtifacts = new Map<string, number>();
+let fenced: Message[] | null = null;
+let lastActivitySig = "";
 
 const artifactsPicker = createPicker($("artifacts-picker"), $<HTMLButtonElement>("artifacts-button"), $("artifacts-menu"));
 
-function syncActiveArtifactCards(shownTitle: string | null) {
-  for (const card of log.querySelectorAll<HTMLElement>(".artifact-card[data-artifact-title]")) {
-    const active = shownTitle !== null && card.dataset.artifactTitle === shownTitle;
-    card.classList.toggle("active", active);
-    const cta = card.querySelector(".artifact-cta");
-    if (cta) cta.textContent = active ? "Viewing" : card.classList.contains("building") ? "Live" : "Open";
-  }
-  for (const item of $("artifacts-menu").querySelectorAll<HTMLButtonElement>("[data-artifact-title]")) {
-    item.setAttribute("aria-checked", String(shownTitle !== null && item.dataset.artifactTitle === shownTitle));
-  }
+function jumpToInlineArtifact(title: string) {
+  const matches = [...log.querySelectorAll<HTMLElement>(`[data-artifact-title="${CSS.escape(title)}"]`)];
+  const target = matches[matches.length - 1];
+  if (!target) return;
+  target.scrollIntoView({ behavior: "smooth", block: "center" });
+  target.classList.add("artifact-highlight");
+  setTimeout(() => target.classList.remove("artifact-highlight"), 1600);
 }
-
-onViewerChange((shownTitle, dismissedTitle) => {
-  if (dismissedTitle) {
-    const art = pages.get(dismissedTitle);
-    dismissedArtifacts.set(dismissedTitle, art?.versions.length ?? 1);
-  }
-  syncActiveArtifactCards(shownTitle);
-});
 
 function drawArtifactsMenu() {
   const picker = $("artifacts-picker");
@@ -788,75 +1060,42 @@ function drawArtifactsMenu() {
     menu.replaceChildren();
     return;
   }
-  const active = pageShown();
   const list = [...pages.values()].reverse();
   menu.replaceChildren(
     ...list.map((art) => {
       const btn = el("button");
       btn.type = "button";
-      btn.setAttribute("role", "menuitemradio");
+      btn.setAttribute("role", "menuitem");
       btn.dataset.artifactTitle = art.title;
-      btn.setAttribute("aria-checked", String(active === art.title));
       const latest = art.versions[art.versions.length - 1];
       const icon = el("span", "art-menu-icon");
       icon.append(artifactSvg(latest?.kind ?? art.kind));
       const copy = el("span", "art-menu-copy");
       copy.append(
         el("b", "", art.title),
-        el("small", "", `${artifactLabel(latest?.kind ?? art.kind)}${art.versions.length > 1 ? ` · ${art.versions.length} versions` : ""}`),
+        el("small", "", `${artifactLabel(latest?.kind ?? art.kind)}${art.versions.length > 1 ? ` · ${art.versions.length} versions` : ""} · Jump in chat`),
       );
       btn.append(icon, copy);
       btn.addEventListener("click", (event) => {
         if (!event.isTrusted) return;
         artifactsPicker.setOpen(false);
-        dismissedArtifacts.delete(art.title);
-        void viewPage(art, art.versions.length - 1, problem, "preview", frameActions(null));
+        jumpToInlineArtifact(art.title);
       });
       return btn;
     }),
   );
 }
 
-function openArtifact(title: string, source: string, kind: ArtifactKind = "html", complete = true, message: Message | null = null) {
-  dismissedArtifacts.delete(title);
-  const existing = pages.get(title);
-  const artifact: Artifact = existing ?? { title, kind, versions: [{ source, kind, complete }] };
-  const at = artifact.versions.findIndex((v) => v.source === source);
-  void viewPage(artifact, at >= 0 ? at : artifact.versions.length - 1, problem, "preview", frameActions(message));
-}
-
-/** Track every Artifact in the chat: keep the header switcher up to date,
-    stream live into an open Artifact pane, and auto-open brand new Artifacts
-    beside the chat on wide screens (just like Claude). */
+/** Track every inline Artifact in the chat for the header jump picker,
+    memoized so unchanged message history is never re-parsed. */
 function trackPages(messages: Message[]) {
-  pages = collectArtifacts(messages);
+  const next = messages.filter(m => m.role === "assistant" && m.text.includes("```"));
+  const prior = fenced;
+  if (prior && next.length === prior.length && next.every((m, i) =>
+    m === prior[i] || (m.text === prior[i].text && m.done === prior[i].done))) return;
+  fenced = next;
+  pages = collectArtifacts(next);
   drawArtifactsMenu();
-  const before = pageCounts;
-  if (!messages.length) return;
-  pageCounts = new Map([...pages].map(([title, page]) => [title, page.versions.length]));
-  const shown = pageShown();
-  if (shown && pages.has(shown)) {
-    pageUpdated(pages.get(shown)!, problem, frameActions(null));
-  }
-  if (!before) return;
-  const newest = messages[messages.length - 1];
-  if (!newest || (newest.at_ms && Date.now() - newest.at_ms > 5 * 60_000)) return;
-  for (const [title, art] of pages) {
-    const prevCount = before.get(title) ?? 0;
-    if (prevCount >= art.versions.length) continue;
-    if (shown === title) {
-      pageUpdated(art, problem, frameActions(null));
-      continue;
-    }
-    const dismissedCount = dismissedArtifacts.get(title) ?? 0;
-    if (dismissedCount >= art.versions.length) continue;
-    // Wait until a streaming artifact has a real title or enough substance before auto-opening.
-    const latest = art.versions[art.versions.length - 1];
-    if (latest && !latest.complete && title === "Artifact" && latest.source.length < 240) continue;
-    if (window.innerWidth >= 1000) {
-      void viewPage(art, art.versions.length - 1, problem, "preview", frameActions(null));
-    }
-  }
 }
 
 function draw(message: Message, answer: string | null, byId: Map<string, Message>): HTMLElement {
@@ -866,19 +1105,46 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   if (message.push) node.append(el("span", "note", `${museName()} wrote first`));
   if (message.uses?.length) node.append(usesView(message.uses));
   let links: string[] = [];
-  if (message.text) {
+  const inlineMediaSeen = new Set<string>();
+  const photoLabel = message.role === "assistant" && message.files.some(file =>
+    file.kind === "image" && (message.text.trim() === file.name || message.text.trim() === file.path));
+  if (message.text && !photoLabel) {
     const body = el("div", "body");
     if (message.role === "assistant") {
-      // Only an assistant message may carry widget blocks; a user's message,
-      // a quote and a tool result never reach this branch. A block still
-      // being written shows as code until it is complete.
-      body.append(markdown(message.text, open, (index, source, complete, lang, info) => liveBlock(message, answer, index, source, complete, lang, info)));
-    }
-    else body.textContent = message.text;
+      // Only an assistant message may carry live blocks, inline images, and
+      // interactive checklists; user messages stay plain text.
+      body.append(
+        markdown(
+          separateAnswers(message.text),
+          open,
+          (index, source, complete, lang, info) => liveBlock(message, answer, index, source, complete, lang, info),
+          {
+            streaming: !message.done,
+            media: (src, alt) => inlineImageNode(src, alt, inlineMediaSeen, message),
+            onCheckSubmit: (items) => {
+              const lines = items.map((it) => `- [${it.checked ? "x" : " "}] ${it.label}`);
+              void send(`Checklist update:\n${lines.join("\n")}`, message.id || null);
+            },
+          },
+        ),
+      );
+    } else body.textContent = message.text;
     links = linksIn(body);
     node.append(body);
   }
-  for (const file of message.files) node.append(fileView(file));
+  for (const file of message.files) {
+    if (inlineMediaSeen.size > 0) {
+      const classified = classifyImageSource(file.path);
+      const norm = classified ? (classified.kind === "tunnel" ? classified.path : classified.url) : file.path;
+      if (inlineMediaSeen.has(file.path) || inlineMediaSeen.has(norm)) continue;
+    }
+    node.append(fileView(file));
+  }
+  if (message.role === "user" && message.files.length) {
+    const sent = el("span", "file-sent", "✓ Sent to Muse");
+    sent.title = "Attachment appears in the conversation history";
+    node.append(sent);
+  }
   if (message.card) node.append(cardView(message.card));
   if (message.html !== null) {
     // Interactive HTML: scripts run in a sandbox with no access to the
@@ -958,8 +1224,20 @@ function msgHead(): HTMLElement {
   return head;
 }
 
-const day = (ms: number) => new Date(ms).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
+const dayFormat = new Intl.DateTimeFormat([], { weekday: "long", month: "long", day: "numeric" });
 
+// Stream frames reuse completed rows by reference. For full snapshots compare
+// large strings directly, never hash the entire transcript in JavaScript.
+function sameMessage(a: Message, b: Message): boolean {
+  return a === b || (
+    a.seq === b.seq && a.id === b.id && a.role === b.role && a.done === b.done &&
+    a.push === b.push && a.at_ms === b.at_ms && a.reply_to === b.reply_to &&
+    a.intro === b.intro && a.text === b.text && a.tool_result === b.tool_result &&
+    a.html === b.html && a.widget_id === b.widget_id &&
+    JSON.stringify([a.files, a.choices, a.card, a.voices, a.uses]) ===
+      JSON.stringify([b.files, b.choices, b.card, b.voices, b.uses])
+  );
+}
 /** Trails, asks and turn heads, kept so what is unfolded stays so. */
 const stepNodes = new Map<string, { key: string; node: HTMLElement }>();
 const dayNodes = new Map<string, HTMLElement>();
@@ -970,7 +1248,10 @@ const unfolded = new Set<string>();
     live iframes and players inside messages never reload. */
 function place(nodes: Node[]) {
   const keep = new Set<Node>(nodes);
-  for (const child of [...log.childNodes]) if (!keep.has(child)) child.remove();
+  for (const child of [...log.childNodes]) if (!keep.has(child)) {
+    if (child instanceof HTMLElement) child.querySelectorAll("img[data-path]").forEach(img => nearby.unobserve(img));
+    child.remove();
+  }
   let at = log.firstChild;
   for (const node of nodes) {
     if (node === at) at = at.nextSibling;
@@ -1020,20 +1301,18 @@ function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolea
     const answer = answers.get(message.seq) ?? (pending[0]?.text || null);
     // Live backend widget state/version mirrors the running iframe; changing
     // it on a background poll must never trigger a DOM redraw of the widget.
-    const { widget_state: _ws, widget_version: _wv, ...stable } = message;
-    const key = JSON.stringify([stable, answer]);
     const id = msgKey(message);
     let entry = drawn.get(id);
-    if (entry?.key !== key) {
+    if (!entry || entry.answer !== answer || !sameMessage(entry.message, message)) {
       let node = message.tool_result === null ? draw(message, answer, byId) : resultView(message.tool_result);
       if (entry && node.querySelector(".live-here")) {
         settle(entry.node, node);
         node = entry.node;
       }
-      entry = { key, node };
+      node.dataset.id = message.id;
+      entry = { message, answer, node };
       drawn.set(id, entry);
     }
-    entry.node.dataset.id = message.id;
     entry.node.classList.toggle("follow", !first);
     nodes.push(entry.node);
   };
@@ -1041,7 +1320,7 @@ function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolea
   const waiting = pending.some((p) => !p.stopped);
   for (const item of plan(shown, steps.filter((s) => s.at_ms >= from), busy && !waiting)) {
     if (item.kind === "day") {
-      const text = day(item.at_ms);
+      const text = dayFormat.format(item.at_ms);
       let node = dayNodes.get(text);
       if (!node) dayNodes.set(text, (node = el("h4", "day", text)));
       nodes.push(node);
@@ -1065,7 +1344,6 @@ function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolea
   for (const k of drawn.keys()) if (!present.has(k)) drawn.delete(k);
   for (const [id, frame] of liveFrames) if (!frame.node.isConnected) liveFrames.delete(id);
   for (const id of stepNodes.keys()) if (!kept.has(id)) stepNodes.delete(id);
-  syncActiveArtifactCards(pageShown());
 }
 
 function resultView(result: string): HTMLElement {
@@ -1091,7 +1369,9 @@ function sendingView(entry: Pending): HTMLElement {
       node.append(img);
     } else node.append(el("span", "note", `${file.name} · ${size(file.size)}`));
   }
-  node.append(el("span", "note", entry.files.length ? "Uploading…" : "Sending…"));
+  const status = el("span", "note", entry.files.length ? "Uploading…" : "Sending…");
+  status.setAttribute("role", "status");
+  node.append(status);
   return node;
 }
 
@@ -1220,7 +1500,8 @@ window.addEventListener("keydown", (event) => {
   } else if (Date.now() - firstCard!.since >= READ_MS) firstCard!.press(said);
 });
 setInterval(() => {
-  for (const node of document.querySelectorAll<HTMLElement>("[data-expires]")) node.textContent = expiry(Number(node.dataset.expires));
+  if (document.hidden || !firstCard) return;
+  for (const node of $("approvals").querySelectorAll<HTMLElement>("[data-expires]")) node.textContent = expiry(Number(node.dataset.expires));
 }, 1000);
 
 /** Logins already on this computer. */
@@ -1269,8 +1550,13 @@ $("signin-web").addEventListener("click", (event) => {
 
 function render(toEnd = false) {
   if (!view) return;
-  const atEnd = toEnd || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-  const fromBottom = scroller.scrollHeight - scroller.scrollTop;
+  const atEnd = toEnd || stuck;
+  // Only compensate for prepended history. Streaming below the viewport
+  // must never move someone reading an older answer.
+  const firstKey = view.messages.length ? msgKey(view.messages[0]) : "";
+  const anchor = !atEnd && firstKey !== log.dataset.first && log.firstElementChild;
+  if (log.dataset.first !== firstKey) log.dataset.first = firstKey;
+  const oldTop = anchor ? anchor.getBoundingClientRect().top : 0;
   pending = pending.filter(
     (p) =>
       !view!.messages.some(
@@ -1284,8 +1570,8 @@ function render(toEnd = false) {
   trackPages(view.messages);
   drawApprovals(view.approvals, view.local ?? []);
   $("older").hidden = !view.more;
-  name();
   const muse = museName();
+  if ($("muse").textContent !== muse) name();
   const busy = busyNow(view);
   if (busy && work.since === null) work = { ...work, since: view.working_since_ms ?? Date.now() };
   if (!busy) work = { ...work, since: null, reconnecting: false };
@@ -1309,8 +1595,19 @@ function render(toEnd = false) {
   paintComposer();
   const doing = line?.text ?? "";
   drawLog(view.messages, view.activity ?? [], view.more, busy, doing, work.since);
-  const asks = view.messages.filter((m) => m.role === "user" && m.tool_result === null && m.at_ms);
-  drawActivity($("activity-list"), tasks(asks, view.activity ?? [], busy), doing);
+  if (document.body.classList.contains("activity-open")) {
+    const acts = view.activity ?? [];
+    const lastAct = acts[acts.length - 1];
+    // Plain text growth does not change task cards. A task update or a
+    // newly available reply link does, even if the text length is unchanged.
+    const reports = view.messages.filter(m => m.task_updates?.length)
+      .map(m => [m.id, m.at_ms, !!m.text.trim(), m.task_updates]);
+    const actSig = `${view.session ?? ""}|${JSON.stringify(reports)}|${acts.length}|${lastAct?.id ?? ""}|${lastAct?.state ?? ""}|${lastAct?.output?.length ?? 0}`;
+    if (actSig !== lastActivitySig) {
+      lastActivitySig = actSig;
+      drawActivity($("activity-list"), tasks(view.messages, acts, view.session));
+    }
+  }
   const out = view.connection === "signed_out" || view.connection === "expired";
   const empty = $("empty");
   empty.hidden = out || busy || view.messages.length > 0 || pending.length > 0;
@@ -1321,13 +1618,20 @@ function render(toEnd = false) {
       : view.connection === "offline"
         ? [`Can't reach ${muse}`, "Check your connection. It will try again on its own."]
         : [`Connecting to ${muse}…`, "Fetching your conversation."];
-  empty.querySelector("h2")!.textContent = title;
-  empty.querySelector("p")!.textContent = about;
+  if (!empty.hidden) {
+    empty.querySelector("h2")!.textContent = title;
+    empty.querySelector("p")!.textContent = about;
+  }
   drawSignIn(out, view.connection === "expired");
   if (view.connection === "offline" && view.error) problem(view.error);
   else if ($("problem").textContent === lastError) problem(null);
   lastError = view.error;
-  scroller.scrollTop = atEnd ? scroller.scrollHeight : scroller.scrollHeight - fromBottom;
+  if (toEnd) {
+    stuck = true;
+    stay();
+  } else if (anchor && anchor.isConnected && anchor !== log.firstElementChild) {
+    scroller.scrollTop += anchor.getBoundingClientRect().top - oldTop;
+  }
   seek();
 }
 /** A search result to scroll to once its chat is loaded. */
@@ -1353,6 +1657,7 @@ function seek() {
 }
 
 const chats = createChats(
+  label,
   () => view?.session ?? null,
   (session, id) => {
     wanted = id ? { session, id, tries: 0 } : null;
@@ -1400,24 +1705,35 @@ function setModeUI(mode: ApprovalMode) {
   }
 }
 function setModeDisabled(disabled: boolean) {
+  if (modeButton.disabled === disabled) return;
   modeButton.disabled = disabled;
   if (disabled) modeOpen(false);
 }
 let workMode = true;
-function setWorkUI(work: boolean) {
+function setWorkUI(work: boolean, enabled = view?.app_tools !== false) {
   workMode = work;
-  $("work-label").textContent = work ? "Work" : "Chat";
+  $("work-label").textContent = !work ? "Chat" : enabled ? "Work · App" : "Work · App off";
+  $("work-mode").title = !work ? "Chat mode · No app actions. Switch to Work mode."
+    : enabled ? "Work mode · Muse can use app tabs and tools. Switch to Chat mode."
+    : "App access is off. Enable Let Muse use this app in Settings.";
   $("work-mode").setAttribute("aria-pressed", String(work));
   $("work-mode").classList.toggle("chat", !work);
 }
 $("work-mode").addEventListener("click", (event) => {
   if (!event.isTrusted || !view) return;
   const session = view.session;
+  if (changingWork) return;
   const work = !workMode;
   setWorkUI(work);
-  invoke("chat_work_mode", { session, work }).catch((error) => {
+  const button = $<HTMLButtonElement>("work-mode");
+  button.disabled = true;
+  changingWork = invoke<void>("chat_work_mode", { session, work });
+  void changingWork.catch((error) => {
     setWorkUI(view?.work_mode ?? true);
     problem(error);
+  }).finally(() => {
+    button.disabled = false;
+    changingWork = null;
   });
 });
 /** Pick a mode: same invoke and same recovery as the old selector. */
@@ -1460,24 +1776,30 @@ function show(next: View) {
     if (next.working_since_ms && work.since !== null) work = { ...work, since: next.working_since_ms };
   }
   if (switched) {
-    if (dictating) stopDictation(true, false);
+    if (dictating) stopDictation(false, false);
     pending = [];
-    pageCounts = null;
-    dismissedArtifacts.clear();
+    fenced = null;
+    lastActivitySig = "";
     closeViewer(false);
+    nearby.disconnect();
+    widgetStates.clear();
+    unfolded.clear();
+    dayNodes.clear();
     drawn.clear();
     liveFrames.clear();
     stepNodes.clear();
-    for (const url of files.values()) url.then(URL.revokeObjectURL, () => {});
+    for (const url of files.values()) url.then((u) => u.startsWith("blob:") && URL.revokeObjectURL(u), () => {});
     files.clear();
   }
   const first = !view?.messages.length;
   const expired = next.connection === "expired" && view !== null && view.connection !== "expired";
   if (opened || view?.approval_mode !== next.approval_mode) setModeUI(next.approval_mode);
-  if (opened || view?.work_mode !== next.work_mode) setWorkUI(next.work_mode);
+  if (opened || view?.work_mode !== next.work_mode || view?.app_tools !== next.app_tools) setWorkUI(next.work_mode, next.app_tools !== false);
   setModeDisabled(changingApproval !== null || next.connection !== "online");
   chats.drawTabs(next.tabs ?? []);
+  const online = next.connection === "online" && view?.connection !== "online";
   view = next;
+  if (online) warmMic();
   if (opened) {
     box.value = localStorage.getItem(draftKey(next.session)) ?? "";
     grow();
@@ -1493,6 +1815,7 @@ async function join() {
   const reply = await invoke<{ view: View; draft: string | null; sources: Source[] }>("subscribe");
   const { view: current, draft } = reply;
   sources = reply.sources;
+  queued = null;
   show(current);
   if (draft !== null) {
     box.value = draft;
@@ -1530,7 +1853,8 @@ function paintComposer() {
   $("send").hidden = busy && !hasDraft();
   // Muse takes several tasks at once: a message sent now is not lost or
   // held back, it runs alongside what Muse is already doing.
-  if (!dictating) box.placeholder = busy ? `Add another task — ${museName()} takes it on alongside` : `Message ${museName()}`;
+  const placeholder = busy ? `Add another task — ${museName()} takes it on alongside` : `Message ${museName()}`;
+  if (!dictating && box.placeholder !== placeholder) box.placeholder = placeholder;
 }
 
 /** The one status line, in the header: what Muse is doing, nothing when ready. */
@@ -1565,7 +1889,7 @@ let dictating: {
   spoken: string;
   stopping: boolean;
   sendOnDone: boolean;
-  cancelled: boolean;
+  early: (() => void)[];
 } | null = null;
 const mic = $<HTMLButtonElement>("mic");
 const voiceUI = createVoiceUI({
@@ -1616,9 +1940,11 @@ function finishDictationUI(submitNow: boolean) {
 
 function stopDictation(keep = true, sendAfter = false) {
   if (!dictating) return;
+  const active = dictating;
+  // If start is still in flight, its completion sends the scoped stop.
+  const stop = () => active.session === null ? Promise.resolve() : invoke("dictate_stop", { session: active.session });
   if (!keep) {
     const before = dictating.before;
-    dictating.cancelled = true;
     dictating = null;
     box.value = before;
     keepDraft();
@@ -1626,7 +1952,7 @@ function stopDictation(keep = true, sendAfter = false) {
     micState();
     grow();
     box.focus();
-    void invoke("dictate_stop").catch(problem);
+    void stop().catch(problem);
     return;
   }
   // If the user already has words and wants to send immediately, stop the mic
@@ -1634,7 +1960,7 @@ function stopDictation(keep = true, sendAfter = false) {
   if (sendAfter && combineDictation(dictating.before, dictating.spoken).trim()) {
     box.value = combineDictation(dictating.before, dictating.spoken);
     keepDraft();
-    void invoke("dictate_stop").catch(problem);
+    void stop().catch(problem);
     finishDictationUI(true);
     return;
   }
@@ -1642,7 +1968,8 @@ function stopDictation(keep = true, sendAfter = false) {
   dictating.sendOnDone = sendAfter;
   voiceUI.setPhase("stopping");
   micState();
-  void invoke("dictate_stop").catch((e) => {
+  void stop().catch((e) => {
+    if (dictating !== active) return;
     problem(e);
     finishDictationUI(false);
   });
@@ -1676,19 +2003,22 @@ function toggleDictation() {
   if (!canStartDictation()) return;
   problem(null);
   const before = box.value;
-  dictating = { session: null, before, spoken: "", stopping: false, sendOnDone: false, cancelled: false };
+  dictating = { session: null, before, spoken: "", stopping: false, sendOnDone: false, early: [] };
+  const active = dictating;
   voiceUI.open(before);
   micState();
   invoke<number>("dictate_start")
     .then((session) => {
-      if (!dictating || dictating.cancelled) {
-        void invoke("dictate_stop").catch(() => {});
+      if (dictating !== active) {
+        void invoke("dictate_stop", { session }).catch(problem);
         return;
       }
-      dictating.session = session;
+      active.session = session;
+      if (active.stopping) stopDictation(true, active.sendOnDone);
+      for (const deliver of active.early.splice(0)) deliver();
     })
     .catch((e) => {
-      if (!dictating) return;
+      if (dictating !== active) return;
       dictating = null;
       voiceUI.close();
       micState();
@@ -1703,18 +2033,13 @@ mic.addEventListener("click", (event) => {
   toggleDictation();
 });
 
-function matchesDictationSession(session: number): boolean {
-  if (!dictating) return false;
-  if (dictating.session === null) {
-    dictating.session = session;
-    return true;
-  }
-  return dictating.session === session;
-}
-
 function onDictationPhase({ session, phase }: { session: number; phase: VoicePhase }) {
   if (!dictating) return;
-  if (session !== 0 && !matchesDictationSession(session)) return;
+  if (dictating.session === null) {
+    dictating.early.push(() => onDictationPhase({ session, phase }));
+    return;
+  }
+  if (session !== dictating.session || (dictating.stopping && phase !== "idle")) return;
   if (phase === "idle") {
     finishDictationUI(dictating.sendOnDone);
     return;
@@ -1725,22 +2050,27 @@ function onDictationPhase({ session, phase }: { session: number; phase: VoicePha
 }
 
 function onDictationLevel({ session, level, bands }: { session: number; level: number; bands: number[] }) {
-  if (!matchesDictationSession(session)) return;
+  if (dictating?.session !== session) return;
   voiceUI.setLevel(level, bands);
 }
 
 function heard({ session, text, done, error }: { session: number; text: string; done: boolean; error: string | null }) {
-  if (!matchesDictationSession(session)) return;
-  dictating!.spoken = text;
-  box.value = combineDictation(dictating!.before, text);
+  if (!dictating) return;
+  if (dictating.session === null) {
+    dictating.early.push(() => heard({ session, text, done, error }));
+    return;
+  }
+  if (session !== dictating.session) return;
+  dictating.spoken = text;
+  box.value = combineDictation(dictating.before, text);
   keepDraft();
   voiceUI.setText(text);
   if (error) problem(error);
-  else if (done && !text.trim() && !dictating!.before.trim()) {
+  else if (done && !text.trim() && !dictating.before.trim()) {
     notice("Didn't hear anything — check the microphone and try again.");
   }
   if (done) {
-    const submitNow = dictating!.sendOnDone && !error;
+    const submitNow = dictating.sendOnDone && !error;
     finishDictationUI(submitNow);
   } else {
     grow();
@@ -1786,6 +2116,14 @@ box.addEventListener("keydown", (event) => {
 });
 
 const composer = $<HTMLFormElement>("composer");
+$("add-task").onclick = () => {
+  box.value = addTask(box.value);
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  keepDraft();
+  grow();
+};
+
 composer.addEventListener("submit", (event) => {
   event.preventDefault();
   if (dictating) {
@@ -1796,6 +2134,11 @@ composer.addEventListener("submit", (event) => {
     micState();
   }
   const text = box.value.trim();
+  if (/^Task \d+:[ \t]*$/im.test(text) && !text.includes("```")) {
+    problem("Fill in each task or remove the empty line.");
+    box.focus();
+    return;
+  }
   if (!attachments.ready || (!text && !attachments.count && !mentions.count)) return;
   const target = replyTo?.id ?? null;
   const cited = quoted;
@@ -1847,7 +2190,7 @@ const askSel = $("ask-sel");
 let selectTimer = 0;
 let selected: { message: Message; text: string } | null = null;
 const hideAsk = () => {
-  askSel.hidden = true;
+  if (!askSel.hidden) askSel.hidden = true;
   selected = null;
 };
 function readSelection() {
@@ -1922,6 +2265,7 @@ $("older").addEventListener("click", () => void invoke("get_history").catch(prob
 function showActivity(open: boolean) {
   document.body.classList.toggle("activity-open", open);
   $("activity-toggle").setAttribute("aria-expanded", String(open));
+  if (open && view) render();
 }
 const activityChoice = () => localStorage.getItem("muse.activity");
 const roomy = window.matchMedia("(min-width: 820px)");
@@ -1934,10 +2278,12 @@ $("activity-toggle").addEventListener("click", () => {
   const open = !document.body.classList.contains("activity-open");
   if (roomy.matches) localStorage.setItem("muse.activity", open ? "open" : "closed");
   showActivity(open);
+  if (open) void peekPage();
 });
 startClock($("activity-list"));
 startTrailClock(log);
-createPages($("pages"), $("activity-badge"), () => document.body.classList.contains("activity-open"), problem);
+const peekPage = createPages($("pages"), $("activity-badge"),
+  () => document.body.classList.contains("activity-open"), problem);
 
 $("jump").addEventListener("click", () => {
   scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
@@ -2051,7 +2397,27 @@ callEnd.addEventListener("click", (event) => {
 
 void listen<CallView | null>("call://state", (event) => renderCall(event.payload), { target });
 void invoke<CallView | null>("call_state").then(renderCall).catch(() => {});
-void listen<View>("chat://state", (event) => show(event.payload), { target });
+// Coalesce streaming frames with queued snapshots, but apply a session
+// switch immediately so the composer always targets the visible session.
+let queued: View | null = null;
+let paintFrame = 0;
+void listen<View>("chat://state", ({ payload }) => {
+  const messages = streamMessages(queued ?? view, payload);
+  if (!messages) return; // Stale frame during a switch. Full snapshots own navigation.
+  payload.messages = messages;
+  if (!view || payload.session !== view.session) {
+    queued = null;
+    show(payload);
+    return;
+  }
+  queued = payload;
+  if (!paintFrame) paintFrame = requestAnimationFrame(() => {
+    paintFrame = 0;
+    const next = queued;
+    queued = null;
+    if (next) show(next);
+  });
+}, { target });
 void listen("chat://compose", () => void join().catch(problem), { target });
 void listen("chat://toggle-mic", () => toggleDictation(), { target });
 void listen<Parameters<typeof heard>[0]>("dictation://text", (event) => heard(event.payload), { target });
@@ -2064,9 +2430,13 @@ void listen<string | null>(
     if (event.payload) return signInStatus(event.payload, true);
     signInStatus("");
     view = null;
-    pageCounts = null;
-    dismissedArtifacts.clear();
+    fenced = null;
+    lastActivitySig = "";
     closeViewer(false);
+    nearby.disconnect();
+    widgetStates.clear();
+    unfolded.clear();
+    dayNodes.clear();
     drawn.clear();
     liveFrames.clear();
     stepNodes.clear();
@@ -2076,6 +2446,5 @@ void listen<string | null>(
 );
 join().then(() => {
   chats.load();
-  warmMic();
 }, problem).catch(problem);
 box.focus();

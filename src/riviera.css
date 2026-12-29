@@ -1,0 +1,107 @@
+/* Keep the Tauri child webview boundary at --top. */
+.app { --gutter: clamp(12px, 2.5vw, 48px); }
+.top { padding: 9px var(--gutter) 5px; gap: 12px; }
+.pill, .pill button, .button, .segmented, .segmented button { border-radius: 999px; }
+.pill {  box-shadow: var(--glass-edge), var(--lift); }
+.brand { gap: 8px; padding: 0 20px 0 14px; font: 24px var(--display); letter-spacing: -.04em; }
+.brand i, .bloom i { display: block; width: 31px; aspect-ratio: 1; background: var(--focus); mask: url("/scenes/bloom.svg") center / contain no-repeat; }
+.top-nav { margin-left: auto; }
+.top-gap { flex: 0 1 auto; margin-left: auto; }
+.top-nav button { padding: 0 13px; font-size: 14px; }
+.top-nav svg { display: block; }
+.top-nav button[aria-current="page"] { background: var(--focus); }
+.top-muses { flex-shrink: 1; }
+.muse-state:empty { display: none; }
+.finished, .working-label { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--good); }
+.finished { animation: arrive .35s ease-out; }
+.working-label { color: var(--soft); }
+@container (max-width: 1360px) {
+  .muse-name { display: none; }
+}
+@container (max-width: 1090px) {
+  .top-nav button { padding: 0 10px; }
+  .top-nav button span:not(.live-dot), .working-label { display: none; }
+  .brand span { display: none; }
+  .brand { padding: 0 9px; }
+}
+@container (max-width: 820px) {
+  .brand, .finished span { display: none; }
+  .top-nav button { padding: 0 8px; }
+  .top-muses .icon-button { width: 32px; }
+}
+@media (max-width: 720px) {
+  .top { gap: 4px; overflow-x: auto; scrollbar-width: none; }
+  .top-muses { flex: none; max-width: 280px; }
+}
+.now { align-items: center; padding: clamp(16px, 8vh, 100px) var(--gutter) 30px; }
+[data-scene] .now-silk { display: none; }
+.bloom { display: grid; place-items: center; width: clamp(60px, 9vh, 88px); aspect-ratio: 1; border-radius: 50%; background: var(--glass); box-shadow: var(--glass-edge), var(--lift); }
+.bloom i { width: 72%; animation: breathe 9s ease-in-out infinite; }
+@keyframes breathe { 50% { transform: rotate(45deg) scale(.88); } }
+@keyframes arrive { from { opacity: 0; transform: translateY(7px); } }
+.now h1 { font-size: clamp(46px, 5vw, 76px); margin: 16px 0 0; text-align: center; text-shadow: 0 2px 28px var(--canvas); }
+.now-summary { margin-top: 10px; padding: 4px 14px; font-size: 14px; border-radius: 20px; background: var(--glass); text-align: center; }
+.now-start { width: min(100%, 760px); padding: 18px 18px 14px; gap: 9px; margin-top: 18px; background: var(--raised); border-radius: 26px; animation: arrive .38s ease-out; }
+.now-start textarea { flex: 1 0 100%; min-height: 54px; padding: 5px 8px; font-size: 19px; }
+.now-start:focus-within { box-shadow: var(--glass-edge), var(--lift); }
+.now-start .segmented button { min-height: 32px; font-size: 14px; }
+.now-start .button { min-height: 40px; font-size: 15px; }
+.now-board, .now-flows { width: min(100%, 1140px); }
+.now-board { padding-top: clamp(34px, 7vh, 86px); }
+.now-board:not(:has(.now-day)) { grid-template-columns: minmax(0, 1fr); max-width: 1020px; }
+.now-cards { gap: 18px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 272px), 1fr)); }
+.now-card { padding: 18px 20px; gap: 10px; border-radius: 22px;  }
+.now-gem { width: 44px; height: 44px; top: 14px; right: 16px; }
+.now-line { padding-right: 44px; font-size: 13px; margin-bottom: 0; }
+.now-card h2 { font-size: 23px; letter-spacing: -.035em; }
+.now-card .button { min-height: 36px; }
+.now-flows header { border-radius: 18px; padding: 8px 16px; background: var(--glass); }
+@media (max-height: 760px) {
+  .now { padding-top: 22px; }
+  .now-board { padding-top: 30px; }
+  .now h1 { margin-top: 10px; font-size: 48px; }
+}
+
+/* The same inset surface for screen-sized tools and settings. */
+.content > :is(.page, .desk, .meet-screen) {
+  margin: 10px var(--gutter) 20px;
+  border-radius: var(--r-xl);
+  background: var(--sheet, var(--glass));
+
+  box-shadow: var(--lift), var(--glass-edge);
+  animation: arrive .25s ease-out;
+}
+.page-column, .page-column.with-sections { max-width: 1190px; padding-top: 32px; }
+.page-head h1, .desk-head h1 { letter-spacing: -.045em; }
+.page-head h1 { font-size: 44px; }
+.group > h2 { letter-spacing: -.03em; }
+.group > h2 .segmented { font: 14px var(--sans); letter-spacing: normal; }
+.scenery { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 4px 0 22px; }
+.scenery button { background: var(--raised); color: var(--text); border-radius: 18px; overflow: hidden; box-shadow: var(--lift); transition: transform var(--move); }
+.scenery button:hover { transform: translateY(-3px); }
+.scenery button[aria-checked=true] { outline: 2px solid var(--focus); outline-offset: 2px; }
+.landscape { display: block; aspect-ratio: 2; background: var(--scene) center var(--horizon) / 100% 201%; }
+.landscape + span { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; font-size: 15px; }
+.theme-card .theme-art { height: 94px; }
+.theme-card .theme-art .mark { --size: 42px; }
+.theme-card .theme-text strong { font-size: 20px; }
+@container (max-width: 850px) { .scenery { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+[data-scene] :is(.item, .meet-card, .desk-side) { background: var(--raised); box-shadow: 0 0 0 1px var(--line); }
+[data-scene] .segmented button.on { background: var(--focus); color: var(--ink-on-hue); }
+[data-scene] .button.primary:not(:disabled) { color: var(--ink-on-hue); }
+
+
+.toolbar { background: var(--sheet, var(--glass)); border-radius: 16px 16px 0 0; }
+.page-tabs, .page-tabs button, .address { border-radius: 999px; }
+.page-tabs button[aria-selected=true] { background: var(--raised); box-shadow: var(--glass-edge); }
+.today-chats { width: min(100%, 1020px); margin-top: 16px; background: var(--raised); border-radius: 22px; padding: 14px 20px; box-shadow: var(--lift); }
+.today-chats h2 { font: 22px var(--title); margin-bottom: 6px; }
+.today-chats button { width: 100%; display: grid; grid-template-columns: 24px minmax(60px, 16%) 1fr auto; align-items: center; gap: 10px; padding: 10px; border-radius: 14px; }
+.today-chats button:hover { background: var(--soft-fill); }
+.today-chats :is(strong, span) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.today-chats small { color: var(--soft); font: 13px var(--sans); text-transform: capitalize; }
+.today-chats .working { color: var(--good); }
+.today-chats .waiting { color: var(--wait); }
+
+.page-tabs button:has(.acting-page) { display: flex; align-items: center; gap: 6px; width: auto; max-width: 135px; padding: 0 12px; }
+.acting-page { font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

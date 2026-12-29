@@ -3093,11 +3093,12 @@ dependencies = [
 
 [[package]]
 name = "muse-client"
-version = "0.2.39"
+version = "0.2.40"
 dependencies = [
  "aec3",
  "base64 0.23.1",
  "cairo-rs",
+ "chrono",
  "cpal",
  "futures-util",
  "getrandom 0.3.4",
