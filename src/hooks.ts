@@ -44,7 +44,11 @@ export function useLook(command: string | null, args: Record<string, unknown>) {
   useEffect(() => {
     if (!command) return;
     let [gone, timer, held] = [false, 0, ""];
+    let reading = false;
     const look = async () => {
+      timer = 0;
+      if (document.hidden || reading) return;
+      reading = true;
       try {
         const url = URL.createObjectURL(new Blob([await invoke<ArrayBuffer>(command, JSON.parse(key) as Record<string, unknown>)], { type: "image/png" }));
         if (gone) return URL.revokeObjectURL(url);
@@ -55,10 +59,16 @@ export function useLook(command: string | null, args: Record<string, unknown>) {
       } catch {
         // Not loaded yet, or closed: keep the last one.
       }
+      reading = false;
       if (!gone) timer = window.setTimeout(() => void look(), 1200);
     };
+    const resume = () => {
+      if (!document.hidden && !timer) void look();
+    };
+    document.addEventListener("visibilitychange", resume);
     void look();
     return () => {
+      document.removeEventListener("visibilitychange", resume);
       gone = true;
       window.clearTimeout(timer);
       if (held) URL.revokeObjectURL(held);

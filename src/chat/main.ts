@@ -1,6 +1,5 @@
-// The chat: a message list and a box. The Rust side talks to Muse and
-// sends the whole state when something changes; only changed messages are
-// redrawn.
+// Rust sends full snapshots for navigation and history changes, and only
+// the mutable end of the conversation while a reply streams.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "../fonts";
@@ -11,7 +10,8 @@ import { ALLOW, ALWAYS, answerKey, DENY, expiry, inView, KEYS, READ_MS, SESSION 
 import { createAttachments, size, type Attachment } from "./attach";
 import { createChats, type ChatTab } from "./chats";
 import { copyButton, copyText, el, highlight, linksIn, markdown, setRunner } from "./markdown";
-import { checklistView, classifyImageSource, parseChecklist } from "./checklist";
+import { streamMessages } from "./stream";
+import { checklistView, classifyImageSource, imageCaption, parseChecklist } from "./checklist";
 import { createMentions, type Mention } from "./mention";
 import { createPicker } from "./picker";
 import { drawActivity, startClock } from "./activity";
@@ -75,6 +75,7 @@ type Decision = { kind: string; label: string; scope: string | null };
 type Approval = { id: string; title: string; summary: string; details: [string, string][]; options: Decision[]; target: string | null; expires_at_ms: number | null };
 type ApprovalMode = "ask" | "routine" | "all";
 type View = {
+  prefix?: [number, number, string];
   session: string | null;
   messages: Message[];
   approvals: Approval[];
@@ -230,7 +231,7 @@ let quoted = "";
 /** Sent but not yet in the history. */
 type Pending = { text: string; after: number; files: Attachment[]; uses: string[]; stopped?: boolean };
 let pending: Pending[] = [];
-const drawn = new Map<string, { key: string; node: HTMLElement }>();
+const drawn = new Map<string, { message: Message; answer: string | null; node: HTMLElement }>();
 const files = new Map<string, Promise<string>>();
 const normId = (id: string) => id.replace(/^assistant-msg-/, "");
 const msgKey = (m: Message) => (m.id ? `id:${normId(m.id)}` : `seq:${m.seq}`);
@@ -241,7 +242,8 @@ scroller.addEventListener(
   () => {
     const below = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
     stuck = below < 80;
-    $("jump").hidden = below < 500;
+    const jump = $("jump");
+    if (jump.hidden !== (below < 500)) jump.hidden = below < 500;
   },
   { passive: true },
 );
@@ -251,7 +253,10 @@ scroller.addEventListener(
 const stay = () => {
   if (stuck) scroller.scrollTop = scroller.scrollHeight;
 };
-new ResizeObserver(stay).observe(scroller);
+// Follow growth after layout, once per frame even when several pictures load.
+const follow = new ResizeObserver(stay);
+follow.observe(scroller);
+follow.observe(log);
 void document.fonts.ready.then(stay);
 
 function problem(text: unknown) {
@@ -537,12 +542,13 @@ function fileView(file: MuseFile): HTMLElement {
   if (file.kind === "file") {
     caption.append(el("span", "ext", extension(file.name).slice(0, 4).toUpperCase() || "FILE"));
   }
-  const label = el("span", "name", file.name);
-  caption.append(label, el("span", "faint", size(file.bytes)));
+  if (file.kind !== "image") {
+    caption.append(el("span", "name", file.name), el("span", "faint", size(file.bytes)));
+  }
   if (how(file) !== null) {
     // Clicking opens a zoom/document overlay inside the chat (never a right sidebar).
     wrap.classList.add("openable");
-    wrap.title = how(file) === "outside" ? `Open ${file.name} in its program` : `Inspect ${file.name}`;
+    wrap.title = file.kind === "image" ? "Click to zoom" : how(file) === "outside" ? `Open ${file.name} in its program` : `Inspect ${file.name}`;
     wrap.addEventListener("click", (event) => {
       if (!event.isTrusted || (event.target as HTMLElement).closest("button, audio, video")) return;
       void viewFile(file, problem, frameActions(null));
@@ -572,10 +578,7 @@ function fileView(file: MuseFile): HTMLElement {
   if (file.kind === "image") {
     const img = el("img");
     img.decoding = "async";
-    img.alt = file.name;
-    img.addEventListener("load", () => {
-      if (stuck) scroller.scrollTop = scroller.scrollHeight;
-    });
+    img.alt = "Attached image";
     img.dataset.path = file.path;
     nearby.observe(img);
     wrap.append(img);
@@ -660,18 +663,17 @@ function inlineImageNode(src: string, alt: string, seen: Set<string>, message: M
   const resolved = classified.kind === "tunnel" ? classified.path : classified.url;
   seen.add(resolved);
   seen.add(src.trim());
-  const rawName = decodeURIComponent(resolved.split(/[?#]/)[0].split("/").pop() || "image.png");
+  let rawName = resolved.startsWith("data:") ? "image.png" : resolved.split(/[?#]/)[0].split("/").pop() || "image.png";
+  try { rawName = decodeURIComponent(rawName); } catch { /* Keep a literal percent sign. */ }
+  const caption = imageCaption(alt, src, rawName);
   const fileName = /\.[a-z0-9]{2,5}$/i.test(rawName) ? rawName : `${alt.trim().replace(/[^a-z0-9_-]+/gi, "-") || "image"}.png`;
   const file: MuseFile = { path: resolved, kind: "image", name: fileName, bytes: null };
 
   const wrap = el("span", "md-media");
   const img = el("img", "md-img");
   img.decoding = "async";
-  img.alt = alt || fileName;
-  img.title = `${alt || fileName} · Click to zoom`;
-  img.addEventListener("load", () => {
-    if (stuck) scroller.scrollTop = scroller.scrollHeight;
-  });
+  img.alt = caption || "Image";
+  img.title = "Click to zoom";
   img.addEventListener("click", (event) => {
     if (!event.isTrusted) return;
     void viewFile(file, problem, frameActions(message));
@@ -680,7 +682,7 @@ function inlineImageNode(src: string, alt: string, seen: Set<string>, message: M
     img.loading = "lazy";
     img.src = resolved;
     img.addEventListener("error", () => {
-      const fallback = el("button", "md-img-fallback", `Open image: ${alt || resolved}`);
+      const fallback = el("button", "md-img-fallback", caption ? `Open image: ${caption}` : "Open image");
       fallback.type = "button";
       fallback.addEventListener("click", (ev) => ev.isTrusted && open(resolved));
       wrap.replaceWith(fallback);
@@ -691,8 +693,7 @@ function inlineImageNode(src: string, alt: string, seen: Set<string>, message: M
   }
 
   const bar = el("span", "md-media-bar");
-  const labelText = alt && alt !== src && alt !== rawName ? alt : fileName;
-  bar.append(el("span", "md-media-caption", labelText));
+  if (caption) bar.append(el("span", "md-media-caption", caption));
 
   const zoom = el("button", "", "Zoom");
   zoom.type = "button";
@@ -1034,7 +1035,7 @@ function settle(now: HTMLElement, next: HTMLElement) {
 
 /** Artifacts in this chat, by title (page.ts), for the quick jump menu. */
 let pages = new Map<string, Artifact>();
-let lastPagesSig = "";
+let fenced: Message[] | null = null;
 let lastActivitySig = "";
 
 const artifactsPicker = createPicker($("artifacts-picker"), $<HTMLButtonElement>("artifacts-button"), $("artifacts-menu"));
@@ -1088,11 +1089,12 @@ function drawArtifactsMenu() {
 /** Track every inline Artifact in the chat for the header jump picker,
     memoized so unchanged message history is never re-parsed. */
 function trackPages(messages: Message[]) {
-  const last = messages[messages.length - 1];
-  const sig = `${messages.length}|${last?.seq ?? 0}|${last?.id ?? ""}|${last?.done ? 1 : 0}|${last?.text.length ?? 0}`;
-  if (sig === lastPagesSig) return;
-  lastPagesSig = sig;
-  pages = collectArtifacts(messages);
+  const next = messages.filter(m => m.role === "assistant" && m.text.includes("```"));
+  const prior = fenced;
+  if (prior && next.length === prior.length && next.every((m, i) =>
+    m === prior[i] || (m.text === prior[i].text && m.done === prior[i].done))) return;
+  fenced = next;
+  pages = collectArtifacts(next);
   drawArtifactsMenu();
 }
 
@@ -1104,7 +1106,9 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   if (message.uses?.length) node.append(usesView(message.uses));
   let links: string[] = [];
   const inlineMediaSeen = new Set<string>();
-  if (message.text) {
+  const photoLabel = message.role === "assistant" && message.files.some(file =>
+    file.kind === "image" && (message.text.trim() === file.name || message.text.trim() === file.path));
+  if (message.text && !photoLabel) {
     const body = el("div", "body");
     if (message.role === "assistant") {
       // Only an assistant message may carry live blocks, inline images, and
@@ -1220,36 +1224,19 @@ function msgHead(): HTMLElement {
   return head;
 }
 
-const day = (ms: number) => new Date(ms).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
+const dayFormat = new Intl.DateTimeFormat([], { weekday: "long", month: "long", day: "numeric" });
 
-/** Fast zero-allocation 32-bit FNV-1a hash so drawLog never runs JSON.stringify
-    over 200 full markdown messages on every streaming frame. */
-function fnv32(text: string): number {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return h >>> 0;
-}
-
-function messageRenderKey(m: Message, answer: string | null): string {
-  let k = `${m.seq}|${m.id}|${m.role}|${m.done ? 1 : 0}|${m.push ? 1 : 0}|${m.at_ms}|${m.reply_to ?? ""}|${m.intro ? 1 : 0}|${m.text.length}:${fnv32(m.text)}`;
-  if (m.tool_result !== null) k += `|tr:${m.tool_result.length}:${fnv32(m.tool_result)}`;
-  if (m.html !== null) k += `|h:${m.html.length}:${fnv32(m.html)}`;
-  if (m.files.length) {
-    k += "|f:" + m.files.map((f) => `${f.path}:${f.kind}:${f.name}:${f.bytes ?? ""}`).join(",");
-  }
-  if (m.choices.length) {
-    k += "|ch:" + m.choices.map((c) => `${c.selected ?? ""}:${c.options.join("\x1f")}`).join(",");
-  }
-  if (m.card) {
-    k += `|c:${m.card.id ?? ""}:${m.card.kind}:${m.card.title}:${m.card.subtitle ?? ""}:${m.card.url ?? ""}:${m.card.status ?? ""}`;
-  }
-  if (m.voices.length) k += `|v:${m.voices.join(",")}`;
-  if (m.uses?.length) k += `|u:${m.uses.join(",")}`;
-  if (answer !== null) k += `|a:${answer.length}:${fnv32(answer)}`;
-  return k;
+// Stream frames reuse completed rows by reference. For full snapshots compare
+// large strings directly, never hash the entire transcript in JavaScript.
+function sameMessage(a: Message, b: Message): boolean {
+  return a === b || (
+    a.seq === b.seq && a.id === b.id && a.role === b.role && a.done === b.done &&
+    a.push === b.push && a.at_ms === b.at_ms && a.reply_to === b.reply_to &&
+    a.intro === b.intro && a.text === b.text && a.tool_result === b.tool_result &&
+    a.html === b.html && a.widget_id === b.widget_id &&
+    JSON.stringify([a.files, a.choices, a.card, a.voices, a.uses]) ===
+      JSON.stringify([b.files, b.choices, b.card, b.voices, b.uses])
+  );
 }
 /** Trails, asks and turn heads, kept so what is unfolded stays so. */
 const stepNodes = new Map<string, { key: string; node: HTMLElement }>();
@@ -1314,19 +1301,18 @@ function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolea
     const answer = answers.get(message.seq) ?? (pending[0]?.text || null);
     // Live backend widget state/version mirrors the running iframe; changing
     // it on a background poll must never trigger a DOM redraw of the widget.
-    const key = messageRenderKey(message, answer);
     const id = msgKey(message);
     let entry = drawn.get(id);
-    if (entry?.key !== key) {
+    if (!entry || entry.answer !== answer || !sameMessage(entry.message, message)) {
       let node = message.tool_result === null ? draw(message, answer, byId) : resultView(message.tool_result);
       if (entry && node.querySelector(".live-here")) {
         settle(entry.node, node);
         node = entry.node;
       }
-      entry = { key, node };
+      node.dataset.id = message.id;
+      entry = { message, answer, node };
       drawn.set(id, entry);
     }
-    entry.node.dataset.id = message.id;
     entry.node.classList.toggle("follow", !first);
     nodes.push(entry.node);
   };
@@ -1334,7 +1320,7 @@ function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolea
   const waiting = pending.some((p) => !p.stopped);
   for (const item of plan(shown, steps.filter((s) => s.at_ms >= from), busy && !waiting)) {
     if (item.kind === "day") {
-      const text = day(item.at_ms);
+      const text = dayFormat.format(item.at_ms);
       let node = dayNodes.get(text);
       if (!node) dayNodes.set(text, (node = el("h4", "day", text)));
       nodes.push(node);
@@ -1514,7 +1500,8 @@ window.addEventListener("keydown", (event) => {
   } else if (Date.now() - firstCard!.since >= READ_MS) firstCard!.press(said);
 });
 setInterval(() => {
-  for (const node of document.querySelectorAll<HTMLElement>("[data-expires]")) node.textContent = expiry(Number(node.dataset.expires));
+  if (document.hidden || !firstCard) return;
+  for (const node of $("approvals").querySelectorAll<HTMLElement>("[data-expires]")) node.textContent = expiry(Number(node.dataset.expires));
 }, 1000);
 
 /** Logins already on this computer. */
@@ -1563,10 +1550,12 @@ $("signin-web").addEventListener("click", (event) => {
 
 function render(toEnd = false) {
   if (!view) return;
-  const atEnd = toEnd || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+  const atEnd = toEnd || stuck;
   // Only compensate for prepended history. Streaming below the viewport
   // must never move someone reading an older answer.
-  const anchor = !atEnd && view.messages.length && log.firstElementChild;
+  const firstKey = view.messages.length ? msgKey(view.messages[0]) : "";
+  const anchor = !atEnd && firstKey !== log.dataset.first && log.firstElementChild;
+  if (log.dataset.first !== firstKey) log.dataset.first = firstKey;
   const oldTop = anchor ? anchor.getBoundingClientRect().top : 0;
   pending = pending.filter(
     (p) =>
@@ -1581,8 +1570,8 @@ function render(toEnd = false) {
   trackPages(view.messages);
   drawApprovals(view.approvals, view.local ?? []);
   $("older").hidden = !view.more;
-  name();
   const muse = museName();
+  if ($("muse").textContent !== muse) name();
   const busy = busyNow(view);
   if (busy && work.since === null) work = { ...work, since: view.working_since_ms ?? Date.now() };
   if (!busy) work = { ...work, since: null, reconnecting: false };
@@ -1609,8 +1598,11 @@ function render(toEnd = false) {
   if (document.body.classList.contains("activity-open")) {
     const acts = view.activity ?? [];
     const lastAct = acts[acts.length - 1];
-    const lastMsg = view.messages[view.messages.length - 1];
-    const actSig = `${view.session ?? ""}|${view.messages.length}|${lastMsg?.seq ?? 0}|${lastMsg?.text.length ?? 0}|${acts.length}|${lastAct?.id ?? ""}|${lastAct?.state ?? ""}|${lastAct?.output?.length ?? 0}`;
+    // Plain text growth does not change task cards. A task update or a
+    // newly available reply link does, even if the text length is unchanged.
+    const reports = view.messages.filter(m => m.task_updates?.length)
+      .map(m => [m.id, m.at_ms, !!m.text.trim(), m.task_updates]);
+    const actSig = `${view.session ?? ""}|${JSON.stringify(reports)}|${acts.length}|${lastAct?.id ?? ""}|${lastAct?.state ?? ""}|${lastAct?.output?.length ?? 0}`;
     if (actSig !== lastActivitySig) {
       lastActivitySig = actSig;
       drawActivity($("activity-list"), tasks(view.messages, acts, view.session));
@@ -1626,14 +1618,18 @@ function render(toEnd = false) {
       : view.connection === "offline"
         ? [`Can't reach ${muse}`, "Check your connection. It will try again on its own."]
         : [`Connecting to ${muse}…`, "Fetching your conversation."];
-  empty.querySelector("h2")!.textContent = title;
-  empty.querySelector("p")!.textContent = about;
+  if (!empty.hidden) {
+    empty.querySelector("h2")!.textContent = title;
+    empty.querySelector("p")!.textContent = about;
+  }
   drawSignIn(out, view.connection === "expired");
   if (view.connection === "offline" && view.error) problem(view.error);
   else if ($("problem").textContent === lastError) problem(null);
   lastError = view.error;
-  if (atEnd) scroller.scrollTop = scroller.scrollHeight;
-  else if (anchor && anchor.isConnected && anchor !== log.firstElementChild) {
+  if (toEnd) {
+    stuck = true;
+    stay();
+  } else if (anchor && anchor.isConnected && anchor !== log.firstElementChild) {
     scroller.scrollTop += anchor.getBoundingClientRect().top - oldTop;
   }
   seek();
@@ -1709,6 +1705,7 @@ function setModeUI(mode: ApprovalMode) {
   }
 }
 function setModeDisabled(disabled: boolean) {
+  if (modeButton.disabled === disabled) return;
   modeButton.disabled = disabled;
   if (disabled) modeOpen(false);
 }
@@ -1779,9 +1776,9 @@ function show(next: View) {
     if (next.working_since_ms && work.since !== null) work = { ...work, since: next.working_since_ms };
   }
   if (switched) {
-    if (dictating) stopDictation(true, false);
+    if (dictating) stopDictation(false, false);
     pending = [];
-    lastPagesSig = "";
+    fenced = null;
     lastActivitySig = "";
     closeViewer(false);
     nearby.disconnect();
@@ -1800,7 +1797,9 @@ function show(next: View) {
   if (opened || view?.work_mode !== next.work_mode || view?.app_tools !== next.app_tools) setWorkUI(next.work_mode, next.app_tools !== false);
   setModeDisabled(changingApproval !== null || next.connection !== "online");
   chats.drawTabs(next.tabs ?? []);
+  const online = next.connection === "online" && view?.connection !== "online";
   view = next;
+  if (online) warmMic();
   if (opened) {
     box.value = localStorage.getItem(draftKey(next.session)) ?? "";
     grow();
@@ -1816,6 +1815,7 @@ async function join() {
   const reply = await invoke<{ view: View; draft: string | null; sources: Source[] }>("subscribe");
   const { view: current, draft } = reply;
   sources = reply.sources;
+  queued = null;
   show(current);
   if (draft !== null) {
     box.value = draft;
@@ -1853,7 +1853,8 @@ function paintComposer() {
   $("send").hidden = busy && !hasDraft();
   // Muse takes several tasks at once: a message sent now is not lost or
   // held back, it runs alongside what Muse is already doing.
-  if (!dictating) box.placeholder = busy ? `Add another task — ${museName()} takes it on alongside` : `Message ${museName()}`;
+  const placeholder = busy ? `Add another task — ${museName()} takes it on alongside` : `Message ${museName()}`;
+  if (!dictating && box.placeholder !== placeholder) box.placeholder = placeholder;
 }
 
 /** The one status line, in the header: what Muse is doing, nothing when ready. */
@@ -1888,7 +1889,7 @@ let dictating: {
   spoken: string;
   stopping: boolean;
   sendOnDone: boolean;
-  cancelled: boolean;
+  early: (() => void)[];
 } | null = null;
 const mic = $<HTMLButtonElement>("mic");
 const voiceUI = createVoiceUI({
@@ -1939,9 +1940,11 @@ function finishDictationUI(submitNow: boolean) {
 
 function stopDictation(keep = true, sendAfter = false) {
   if (!dictating) return;
+  const active = dictating;
+  // If start is still in flight, its completion sends the scoped stop.
+  const stop = () => active.session === null ? Promise.resolve() : invoke("dictate_stop", { session: active.session });
   if (!keep) {
     const before = dictating.before;
-    dictating.cancelled = true;
     dictating = null;
     box.value = before;
     keepDraft();
@@ -1949,7 +1952,7 @@ function stopDictation(keep = true, sendAfter = false) {
     micState();
     grow();
     box.focus();
-    void invoke("dictate_stop").catch(problem);
+    void stop().catch(problem);
     return;
   }
   // If the user already has words and wants to send immediately, stop the mic
@@ -1957,7 +1960,7 @@ function stopDictation(keep = true, sendAfter = false) {
   if (sendAfter && combineDictation(dictating.before, dictating.spoken).trim()) {
     box.value = combineDictation(dictating.before, dictating.spoken);
     keepDraft();
-    void invoke("dictate_stop").catch(problem);
+    void stop().catch(problem);
     finishDictationUI(true);
     return;
   }
@@ -1965,7 +1968,8 @@ function stopDictation(keep = true, sendAfter = false) {
   dictating.sendOnDone = sendAfter;
   voiceUI.setPhase("stopping");
   micState();
-  void invoke("dictate_stop").catch((e) => {
+  void stop().catch((e) => {
+    if (dictating !== active) return;
     problem(e);
     finishDictationUI(false);
   });
@@ -1999,19 +2003,22 @@ function toggleDictation() {
   if (!canStartDictation()) return;
   problem(null);
   const before = box.value;
-  dictating = { session: null, before, spoken: "", stopping: false, sendOnDone: false, cancelled: false };
+  dictating = { session: null, before, spoken: "", stopping: false, sendOnDone: false, early: [] };
+  const active = dictating;
   voiceUI.open(before);
   micState();
   invoke<number>("dictate_start")
     .then((session) => {
-      if (!dictating || dictating.cancelled) {
-        void invoke("dictate_stop").catch(() => {});
+      if (dictating !== active) {
+        void invoke("dictate_stop", { session }).catch(problem);
         return;
       }
-      dictating.session = session;
+      active.session = session;
+      if (active.stopping) stopDictation(true, active.sendOnDone);
+      for (const deliver of active.early.splice(0)) deliver();
     })
     .catch((e) => {
-      if (!dictating) return;
+      if (dictating !== active) return;
       dictating = null;
       voiceUI.close();
       micState();
@@ -2026,18 +2033,13 @@ mic.addEventListener("click", (event) => {
   toggleDictation();
 });
 
-function matchesDictationSession(session: number): boolean {
-  if (!dictating) return false;
-  if (dictating.session === null) {
-    dictating.session = session;
-    return true;
-  }
-  return dictating.session === session;
-}
-
 function onDictationPhase({ session, phase }: { session: number; phase: VoicePhase }) {
   if (!dictating) return;
-  if (session !== 0 && !matchesDictationSession(session)) return;
+  if (dictating.session === null) {
+    dictating.early.push(() => onDictationPhase({ session, phase }));
+    return;
+  }
+  if (session !== dictating.session || (dictating.stopping && phase !== "idle")) return;
   if (phase === "idle") {
     finishDictationUI(dictating.sendOnDone);
     return;
@@ -2048,22 +2050,27 @@ function onDictationPhase({ session, phase }: { session: number; phase: VoicePha
 }
 
 function onDictationLevel({ session, level, bands }: { session: number; level: number; bands: number[] }) {
-  if (!matchesDictationSession(session)) return;
+  if (dictating?.session !== session) return;
   voiceUI.setLevel(level, bands);
 }
 
 function heard({ session, text, done, error }: { session: number; text: string; done: boolean; error: string | null }) {
-  if (!matchesDictationSession(session)) return;
-  dictating!.spoken = text;
-  box.value = combineDictation(dictating!.before, text);
+  if (!dictating) return;
+  if (dictating.session === null) {
+    dictating.early.push(() => heard({ session, text, done, error }));
+    return;
+  }
+  if (session !== dictating.session) return;
+  dictating.spoken = text;
+  box.value = combineDictation(dictating.before, text);
   keepDraft();
   voiceUI.setText(text);
   if (error) problem(error);
-  else if (done && !text.trim() && !dictating!.before.trim()) {
+  else if (done && !text.trim() && !dictating.before.trim()) {
     notice("Didn't hear anything — check the microphone and try again.");
   }
   if (done) {
-    const submitNow = dictating!.sendOnDone && !error;
+    const submitNow = dictating.sendOnDone && !error;
     finishDictationUI(submitNow);
   } else {
     grow();
@@ -2183,7 +2190,7 @@ const askSel = $("ask-sel");
 let selectTimer = 0;
 let selected: { message: Message; text: string } | null = null;
 const hideAsk = () => {
-  askSel.hidden = true;
+  if (!askSel.hidden) askSel.hidden = true;
   selected = null;
 };
 function readSelection() {
@@ -2390,11 +2397,14 @@ callEnd.addEventListener("click", (event) => {
 
 void listen<CallView | null>("call://state", (event) => renderCall(event.payload), { target });
 void invoke<CallView | null>("call_state").then(renderCall).catch(() => {});
-// State events are full snapshots. Coalesce bursts, but apply a session
+// Coalesce streaming frames with queued snapshots, but apply a session
 // switch immediately so the composer always targets the visible session.
 let queued: View | null = null;
 let paintFrame = 0;
 void listen<View>("chat://state", ({ payload }) => {
+  const messages = streamMessages(queued ?? view, payload);
+  if (!messages) return; // Stale frame during a switch. Full snapshots own navigation.
+  payload.messages = messages;
   if (!view || payload.session !== view.session) {
     queued = null;
     show(payload);
@@ -2420,7 +2430,7 @@ void listen<string | null>(
     if (event.payload) return signInStatus(event.payload, true);
     signInStatus("");
     view = null;
-    lastPagesSig = "";
+    fenced = null;
     lastActivitySig = "";
     closeViewer(false);
     nearby.disconnect();
@@ -2436,6 +2446,5 @@ void listen<string | null>(
 );
 join().then(() => {
   chats.load();
-  warmMic();
 }, problem).catch(problem);
 box.focus();

@@ -1,3 +1,4 @@
+import { useUsage } from "../usage";
 import { OpenChats } from "./Board";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
@@ -47,26 +48,6 @@ function Request({ request, now, keys, more }: { request: Approval; now: number;
   );
 }
 
-/** What each Muse has used of its plan. Asked once in ten minutes: every
-    visit to this screen would ask muse.ai again. */
-const USAGE_MS = 600_000;
-const usages = new Map<string, { at: number; usage: Usage }>();
-function useUsage(account: string, signedIn: boolean) {
-  const [usage, setUsage] = useState(usages.get(account)?.usage);
-  useEffect(() => {
-    if (!signedIn || Date.now() - (usages.get(account)?.at ?? 0) < USAGE_MS) return;
-    let gone = false;
-    void invoke<Usage>("muse_usage", { account }).then((next) => {
-      usages.set(account, { at: Date.now(), usage: next });
-      if (!gone) setUsage(next);
-    }, () => {}); // The Usage screen says why.
-    return () => {
-      gone = true;
-    };
-  }, [account, signedIn]);
-  return signedIn ? usage : undefined;
-}
-
 function Room({ usage }: { usage: Usage }) {
   const percent = usage.main.percent === null ? null : Math.round(usage.main.percent);
   if (percent === null) return null;
@@ -102,7 +83,8 @@ function MuseCard({ account, accounts, tabs, approvals, now, first, last, onShow
   const open = () => onShow(account.id, account.id);
   const signedOut = chat && !chat.signed_in;
   const request = approvals[0];
-  const usage = useUsage(account.id, !!chat?.signed_in);
+  const sample = useUsage(account.id);
+  const usage = chat?.signed_in && sample?.usage;
   const working = !request && !waiting && !signedOut && status.tone === "work";
   const picture = useLook(working && acting ? "page_look" : null, { tabId: acting?.tab_id });
 

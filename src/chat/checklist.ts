@@ -468,3 +468,10 @@ export function checklistView(
 
   return card;
 }
+
+/** A caption comes from the author. Storage paths and download names stay in file actions. */
+export function imageCaption(alt: string, src: string, filename: string): string {
+  const text = alt.trim();
+  if (text === filename || text === src.trim() || /^(?:https?:\/\/|sandbox:|local:|data:image\/|\/media\/raw\/|ga-child-tool-)/i.test(text)) return "";
+  return text;
+}

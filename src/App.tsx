@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import "./fonts";
+import { refreshUsage, useUsageTracking } from "./usage";
 import "./App.css";
 import "./riviera.css";
 import { Avatars, Favicon, Mark } from "./components/bits";
@@ -82,6 +83,7 @@ function useFinished() {
     const next = [{ account: account_id, title, at: Date.now() }, ...loadFinished()].slice(0, 20);
     localStorage.setItem(STORAGE_FINISHED, JSON.stringify(next));
     setFinished(next);
+    void refreshUsage(account_id, 30_000);
   });
   return finished;
 }
@@ -96,6 +98,7 @@ export default function App() {
   useEffect(() => { localStorage.setItem("muse-client.last-view", view); }, [view]);
   const [palette, setPalette] = useState(false);
   const [section, setSection] = useState("look");
+  useUsageTracking(tabs);
   const finished = useFinished();
   const [desk, setDesk] = useState<Desk>({});
   const runs = useLiveRuns();
@@ -146,7 +149,15 @@ export default function App() {
     for (const id of veiled.current) if (!want.has(id)) void invoke("veil_tab", { tabId: id, on: false }).catch(console.error);
     veiled.current = want;
   }, [tabs]);
-  useTauriEvent("tabs://changed", () => void refreshTabs());
+  const tabFrame = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(tabFrame.current), []);
+  useTauriEvent("tabs://changed", () => {
+    if (tabFrame.current) return;
+    tabFrame.current = requestAnimationFrame(() => {
+      tabFrame.current = 0;
+      void refreshTabs();
+    });
+  });
 
   // Tell Rust about the accounts and which are on screen.
   // Only the visible ones get a webview; the rest load when first opened.
@@ -379,6 +390,7 @@ export default function App() {
       icon: <Icon name={paused ? "play" : "pause"} />,
       run: () => void invoke("set_all_takeover", { on: !paused }).catch(console.error),
     },
+    { key: "usage", label: "Usage", hint: "Settings", icon: <Icon name="usage" />, run: () => openSettings("usage") },
     { key: "skills", label: "Skills", hint: "Settings", icon: <Icon name="skills" />, run: () => openSettings("skills") },
     ...(["now", "workflows", "settings", "debug"] as View[]).map((v) => ({
       key: v,

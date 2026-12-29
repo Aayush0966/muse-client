@@ -3098,6 +3098,7 @@ dependencies = [
  "aec3",
  "base64 0.23.1",
  "cairo-rs",
+ "chrono",
  "cpal",
  "futures-util",
  "getrandom 0.3.4",

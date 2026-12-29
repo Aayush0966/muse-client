@@ -147,6 +147,9 @@ pub(crate) struct View {
     /// None is the main chat.
     session: Option<String>,
     messages: Vec<Message>,
+    /// Count, sequence and ID of the last unchanged row, only for streaming frames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefix: Option<(usize, i64, String)>,
     approvals: Vec<Approval>,
     approval_mode: ApprovalMode,
     /// Work mode: app browser, the other Muse, skills, interactive replies.
@@ -176,6 +179,20 @@ pub(crate) struct View {
     tabs: Vec<ChatTab>,
     /// This chat is temporary: nothing of it is kept, and closing deletes it.
     temporary: bool,
+}
+
+impl View {
+    /// Drafts can overlap. Include the whole mutable tail so a skipped
+    /// intermediate frame never loses a chunk or changes message order.
+    fn stream_frame(mut self) -> Self {
+        let count = self.messages.iter().take_while(|m| m.done).count();
+        if count > 0 {
+            let last = &self.messages[count - 1];
+            self.prefix = Some((count, last.seq, last.id.clone()));
+            self.messages.drain(..count);
+        }
+        self
+    }
 }
 
 /// One chat's own state while it is not on screen. The chat on screen keeps
@@ -592,7 +609,8 @@ impl Account {
     fn publish_stream(&self, app: &AppHandle) {
         let label = crate::webview_label(&self.id);
         if app.get_webview(&label).is_some() {
-            let _ = app.emit_to(EventTarget::webview(label), "chat://state", self.snapshot(app));
+            let view = self.snapshot(app).stream_frame();
+            let _ = app.emit_to(EventTarget::webview(label), "chat://state", view);
         }
     }
 
@@ -3506,10 +3524,6 @@ pub(crate) async fn dictate_start(app: AppHandle, webview: tauri::Webview) -> st
 
     let app_run = app.clone();
     tauri::async_runtime::spawn(async move {
-        let mic_ok = Arc::new(AtomicBool::new(false));
-        let asr_ok = Arc::new(AtomicBool::new(false));
-        let mic_failed = Arc::new(AtomicBool::new(false));
-
         let emit_phase = |app: &AppHandle, target: &EventTarget, phase: &'static str| {
             let _ = app.emit_to(target.clone(), "dictation://state", MicPhase { session, phase });
         };
@@ -3533,91 +3547,38 @@ pub(crate) async fn dictate_start(app: AppHandle, webview: tauri::Webview) -> st
             }
         });
 
-        // Watch microphone open result concurrently with speech-service connect.
-        let open_app = app_run.clone();
-        let open_target = target.clone();
-        let open_mic_ok = mic_ok.clone();
-        let open_asr_ok = asr_ok.clone();
-        let open_mic_failed = mic_failed.clone();
-        let open_task = tauri::async_runtime::spawn(async move {
-            match opened.await {
-                Ok(Ok(())) => {
-                    open_mic_ok.store(true, Ordering::Release);
-                    if open_asr_ok.load(Ordering::Acquire) && is_mic_session(&open_app, session) {
-                        let _ = open_app.emit_to(open_target, "dictation://state", MicPhase { session, phase: "listening" });
-                    }
-                    Ok(())
-                }
-                Ok(Err(error)) => {
-                    open_mic_failed.store(true, Ordering::Release);
-                    stop_mic_if(&open_app, session);
-                    Err(error.to_string())
-                }
-                Err(_) => {
-                    open_mic_failed.store(true, Ordering::Release);
-                    stop_mic_if(&open_app, session);
-                    Err("microphone initialization ended unexpectedly".into())
-                }
-            }
-        });
-
-        let ready_app = app_run.clone();
-        let ready_target = target.clone();
-        let ready_mic_ok = mic_ok.clone();
-        let ready_asr_ok = asr_ok.clone();
+        // CPAL is already queuing speech when play() succeeds. The first
+        // words needn't wait for network authentication or a second click.
         let mut so_far = String::new();
-        let mut mic_open_error: Option<String> = None;
         let result = {
-            let transcribe_fut = super::dictation::transcribe_live(
-                Some(&id),
-                &cookies,
-                pieces,
-                move || {
-                    ready_asr_ok.store(true, Ordering::Release);
-                    if ready_mic_ok.load(Ordering::Acquire) && is_mic_session(&ready_app, session) {
-                        let _ = ready_app.emit_to(ready_target.clone(), "dictation://state", MicPhase { session, phase: "listening" });
-                    }
-                },
-                |words| {
-                    so_far = words.to_string();
-                    let _ = app_run.emit_to(
-                        target.clone(),
-                        "dictation://text",
-                        Heard { session, text: words.to_string(), done: false, error: None },
-                    );
-                },
-            );
-
-            tokio::pin!(open_task);
-            tokio::pin!(transcribe_fut);
-            let res = loop {
-                tokio::select! {
-                    open_res = &mut open_task, if mic_open_error.is_none() && !mic_ok.load(Ordering::Acquire) => {
-                        if let Ok(Err(err)) = open_res {
-                            mic_open_error = Some(err);
-                            break Err(Error::failed("dictation", mic_open_error.clone().unwrap_or_default()));
+            let transcribe = super::dictation::transcribe_live(Some(&id), &cookies, pieces, |words| {
+                so_far = words.to_string();
+                let _ = app_run.emit_to(
+                    target.clone(), "dictation://text",
+                    Heard { session, text: words.to_string(), done: false, error: None },
+                );
+            });
+            tokio::pin!(transcribe);
+            tokio::select! {
+                biased;
+                opened = tokio::time::timeout(Duration::from_secs(8), opened) => match opened {
+                    Ok(Ok(Ok(()))) => {
+                        if is_mic_session(&app_run, session) {
+                            emit_phase(&app_run, &target, "listening");
                         }
+                        transcribe.await
                     }
-                    res = &mut transcribe_fut => break res,
-                }
-            };
-            open_task.abort();
-            res
+                    Ok(Ok(Err(error))) => Err(error),
+                    Ok(Err(_)) => Err(Error::failed("dictation", "microphone initialization failed")),
+                    Err(_) => Err(Error::failed("dictation", "microphone did not start")),
+                },
+                result = &mut transcribe => result,
+            }
         };
 
         level_task.abort();
         stop_mic_if(&app_run, session);
         crate::debug::event("dictation", &format!("finished: {} chars, {}", so_far.len(), stats.summary()));
-        if let Some(err) = mic_open_error {
-            crate::debug::error(&format!("Muse dictation mic open failed: {err}"));
-            let _ = app_run.emit_to(target.clone(), "dictation://text", Heard { session, text: so_far, done: true, error: Some(err) });
-            emit_phase(&app_run, &target, "idle");
-            return;
-        }
-        if mic_failed.load(Ordering::Acquire) {
-            emit_phase(&app_run, &target, "idle");
-            return;
-        }
         match result {
             Ok(words) => {
                 // Nothing heard: say why instead of silently doing nothing.
@@ -3639,15 +3600,18 @@ pub(crate) async fn dictate_start(app: AppHandle, webview: tauri::Webview) -> st
 }
 
 #[tauri::command]
-pub(crate) async fn dictate_stop(app: AppHandle, webview: tauri::Webview) -> std::result::Result<(), String> {
+pub(crate) async fn dictate_stop(app: AppHandle, webview: tauri::Webview, session: u64) -> std::result::Result<(), String> {
     let id = own(&webview)?;
-    if let Some((session, stopped_id)) = stop_mic(&app) {
-        let target = EventTarget::webview(crate::webview_label(&stopped_id));
-        let _ = app.emit_to(target, "dictation://state", MicPhase { session, phase: "stopping" });
-    } else {
-        let target = EventTarget::webview(crate::webview_label(&id));
-        let _ = app.emit_to(target, "dictation://state", MicPhase { session: 0, phase: "idle" });
+    {
+        let state = app.state::<Mic>();
+        let mut mic = state.0.lock().map_err(|e| e.to_string())?;
+        if !mic.as_ref().is_some_and(|m| m.session == session && m.account == id) {
+            return Ok(());
+        }
+        mic.take();
     }
+    let target = EventTarget::webview(crate::webview_label(&id));
+    let _ = app.emit_to(target, "dictation://state", MicPhase { session, phase: "stopping" });
     Ok(())
 }
 
@@ -3708,7 +3672,7 @@ pub(crate) async fn muse_usage(account: String) -> std::result::Result<super::us
     let id = crate::sanitize_id(&account);
     let jar = login::load(&cookie_file(&id)).map_err(|_| "Sign this account in first.".to_string())?;
     let mut usage = super::usage::read(&login::header(&jar)).await.map_err(text)?;
-    usage.delta_today = usage.main.percent.and_then(|p| super::usage::record_today(&id, p));
+    usage.history = usage.main.percent.and_then(|p| super::usage::record_today(&id, p));
     Ok(usage)
 }
 
@@ -4269,6 +4233,19 @@ mod tests {
 
     fn message(seq: i64, role: &'static str, done: bool) -> Message {
         Message { seq, role, done, text: "x".into(), at_ms: ops::now_ms(), ..Message::default() }
+    }
+
+    #[test]
+    fn streaming_skips_only_the_completed_prefix() {
+        let mut view = View::default();
+        let mut first = message(1, "user", true);
+        first.id = "one".into();
+        view.messages = vec![first, message(2, "assistant", false), message(3, "user", true), message(4, "assistant", false)];
+        let frame = view.clone().stream_frame();
+        assert_eq!(frame.prefix, Some((1, 1, "one".into())));
+        assert_eq!(frame.messages, view.messages[1..]);
+        view.messages[0].done = false;
+        assert_eq!(view.stream_frame().prefix, None);
     }
 
     #[test]

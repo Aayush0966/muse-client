@@ -23,8 +23,9 @@ const SERVICE: &str = "wss://shortwave.meta.ai/voyager/v1/asr/duplex";
 const RATE: u32 = 16_000;
 /// 80 ms per PCM16 chunk (1280 samples * 2 bytes = 2560 bytes) for crisp streaming.
 const CHUNK_BYTES: usize = (RATE as usize * 2 * 80) / 1000;
-/// Maximum pre-connect audio kept while the speech session finishes opening (~2.4 s).
-const MAX_PREBUF_CHUNKS: usize = 30;
+/// Keep all first words during the bounded handshake (16s of PCM is 512 KiB).
+const STARTUP: Duration = Duration::from_secs(15);
+const MAX_PREBUF_CHUNKS: usize = 200;
 /// Lead-in chunks kept ahead of the first detected speech while connecting (~240 ms).
 const PREBUF_LEAD_CHUNKS: usize = 3;
 /// PCM16 peak above which a pre-connect chunk counts as speech (~1% full scale).
@@ -91,7 +92,7 @@ fn token_ttl(token: &str) -> Duration {
         let exp = json["exp"].as_u64()?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         let left = exp.saturating_sub(now).saturating_sub(25);
-        Some(Duration::from_secs(left.clamp(15, 240)))
+        Some(Duration::from_secs(left.min(240)))
     })();
     parsed.unwrap_or_else(|| Duration::from_secs(45))
 }
@@ -124,26 +125,35 @@ fn invalidate_token(account: Option<&str>) {
     }
 }
 
-async fn fetch_fresh_token(client: &wreq::Client, cookies: &str) -> Result<String> {
-    match auth::dictation_token(client, cookies).await {
-        Ok(token) => Ok(token),
-        Err(_) => {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            auth::dictation_token(client, cookies).await
+// A hover and a click commonly overlap. Recheck the token after acquiring
+// the account lock, and don't hold the global map lock across network I/O.
+type FetchLock = Arc<tokio::sync::Mutex<()>>;
+static FETCHES: LazyLock<Mutex<HashMap<String, FetchLock>>> = LazyLock::new(Default::default);
+
+async fn speech_token(client: &wreq::Client, account: Option<&str>, cookies: &str, warm: bool) -> Result<(String, bool)> {
+    let fp = hash_bytes(cookies.as_bytes());
+    let _guard = if let Some(id) = account {
+        let lock = FETCHES.lock().map_err(|_| failed("token cache unavailable"))?.entry(id.into()).or_default().clone();
+        let guard = lock.lock_owned().await;
+        if let Some(token) = cached_token(id, fp, Duration::from_secs(if warm { 15 } else { 6 })) {
+            return Ok((token, true));
         }
+        Some(guard)
+    } else {
+        None
+    };
+    let token = tokio::time::timeout(Duration::from_secs(5), auth::dictation_token(client, cookies))
+        .await.map_err(|_| failed("speech token timed out"))??;
+    if let Some(id) = account {
+        store_token(id, fp, &token);
     }
+    Ok((token, false))
 }
 
-/// Pre-warm the shared HTTP client and short-lived speech token for `account`
-/// so clicking the mic starts streaming right away.
+/// Pre-warm only the network, never the recording device.
 pub async fn warm_token(account: &str, cookies: &str) {
-    let fp = hash_bytes(cookies.as_bytes());
-    if cached_token(account, fp, Duration::from_secs(15)).is_some() {
-        return;
-    }
-    let Ok(client) = shared_client() else { return };
-    if let Ok(token) = auth::dictation_token(&client, cookies).await {
-        store_token(account, fp, &token);
+    if let Ok(client) = shared_client() {
+        let _ = speech_token(&client, Some(account), cookies, true).await;
     }
 }
 
@@ -360,71 +370,45 @@ pub async fn transcribe(
     audio: mpsc::UnboundedReceiver<Vec<u8>>,
     heard: impl FnMut(&str),
 ) -> Result<String> {
-    transcribe_live(None, cookies, audio, || {}, heard).await
+    transcribe_live(None, cookies, audio, heard).await
 }
 
 /// Like `transcribe`, with per-account token caching, automatic refresh on
-/// expired cached tokens, smart pre-connect buffering, and an `on_ready`
-/// callback fired the exact moment the speech service accepts the session.
+/// expired cached tokens and buffering while the service connects.
 pub async fn transcribe_live(
     account: Option<&str>,
     cookies: &str,
     mut audio: mpsc::UnboundedReceiver<Vec<u8>>,
-    mut on_ready: impl FnMut(),
     mut heard: impl FnMut(&str),
 ) -> Result<String> {
     let client = shared_client()?;
-    let cookies_fp = hash_bytes(cookies.as_bytes());
-
     let mut pre_buf: VecDeque<Vec<u8>> = VecDeque::with_capacity(MAX_PREBUF_CHUNKS);
     let mut mic_closed = false;
-
-    // Drain any audio arriving while we fetch the token & open the WebSocket so
-    // early speech isn't lost and bounded memory is kept.
-    let mut allow_cache = true;
-    let mut attempt = 0u8;
+    let deadline = tokio::time::Instant::now() + STARTUP;
+    let mut attempt = 0;
     let (mut socket, mut words, mut text) = loop {
         attempt += 1;
-        let (token, from_cache) = match account.and_then(|a| allow_cache.then(|| cached_token(a, cookies_fp, Duration::from_secs(6))).flatten()) {
-            Some(tok) => (tok, true),
-            None => {
-                let tok = fetch_fresh_token(&client, cookies).await?;
-                if let Some(a) = account {
-                    store_token(a, cookies_fp, &tok);
-                }
-                (tok, false)
-            }
-        };
-
         let id = request_id();
-        let open = client.websocket(format!("{SERVICE}?sessionId={id}")).header("Origin", "https://muse.ai").send();
-        let connect = tokio::time::timeout(Duration::from_secs(18), open).await;
-        let response = match connect {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(_)) if from_cache && attempt == 1 => {
-                invalidate_token(account);
-                allow_cache = false;
-                continue;
-            }
-            Ok(Err(_)) => return Err(failed("could not reach the speech service")),
+        // Authorization is sent in the first message, not the upgrade request.
+        let connect = async {
+            let response = client.websocket(format!("{SERVICE}?sessionId={id}"))
+                .header("Origin", "https://muse.ai").send().await.map_err(failed)?;
+            response.into_websocket().await.map_err(failed)
+        };
+        let start = async { tokio::try_join!(speech_token(&client, account, cookies, false), connect) };
+        let ((token, from_cache), mut socket) = match tokio::time::timeout_at(deadline, start).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(_)) if attempt == 1 => continue,
+            Ok(Err(error)) => return Err(error),
             Err(_) => return Err(failed("the speech service did not answer")),
         };
-        let mut socket = match response.into_websocket().await {
-            Ok(ws) => ws,
-            Err(_) if from_cache && attempt == 1 => {
-                invalidate_token(account);
-                allow_cache = false;
-                continue;
-            }
-            Err(_) => return Err(failed("the speech service refused the connection")),
-        };
         let hello = json!({"mode": "DEFAULT", "authorization": {"accessToken": token}, "audioEncoding": "PCM_16KHZ", "model": "prod"});
-        socket.send(Message::Text(hello.to_string().into())).await.map_err(failed)?;
+        tokio::time::timeout_at(deadline, socket.send(Message::Text(hello.to_string().into())))
+            .await.map_err(|_| failed("speech handshake timed out"))?.map_err(failed)?;
 
         // Wait for session acceptance while buffering any early mic audio.
         let mut words = Words::default();
         let mut text = String::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
         let mut retry_fresh = false;
         let accepted = loop {
             tokio::select! {
@@ -487,9 +471,7 @@ pub async fn transcribe_live(
         };
 
         if retry_fresh {
-            let _ = SinkExt::close(&mut socket).await;
             invalidate_token(account);
-            allow_cache = false;
             continue;
         }
         if accepted {
@@ -503,7 +485,6 @@ pub async fn transcribe_live(
         }
         pre_buf.push_back(piece);
     }
-    on_ready();
     trim_preconnect(&mut pre_buf);
 
     let mut ended = false;

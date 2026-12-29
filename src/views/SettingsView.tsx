@@ -1,3 +1,4 @@
+import { UsageSection } from "./UsageView";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Page, Segmented, Switch } from "../components/bits";
@@ -531,6 +532,11 @@ export function SettingsView({
             <Accounts accounts={accounts} museNameOf={museNameOf} onAdd={onAdd} onRename={onRename} onRemove={onRemove} />
             </>
           ),
+        },
+        {
+          id: "usage",
+          name: "Usage",
+          content: section === "usage" && <UsageSection accounts={accounts} museNameOf={museNameOf} />,
         },
         { id: "skills", name: "Skills", content: skills, later: true },
         { id: "meetings", name: "Meetings", content: meetings, later: true },

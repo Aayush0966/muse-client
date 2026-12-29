@@ -109,7 +109,7 @@ export type UpdateState = {
 };
 // Mirrors Usage in src-tauri/src/gateway/usage.rs.
 export type Meter = { label: string; value: string; percent: number | null };
-export type Usage = { plan: string; main: Meter; extra: Meter | null; note: string | null; delta_today?: number | null };
+export type Usage = { plan: string; main: Meter; extra: Meter | null; note: string | null; history: { today: string; daily: Record<string, number>; month: number } | null };
 
 /** A Muse silently listening to a Google Meet call (src-tauri/src/meet/mod.rs). */
 export type Meeting = {
