@@ -117,8 +117,8 @@ export function Page({ title, intro, actions, sections, section, onSection, chil
   title: string;
   intro?: string;
   actions?: ReactNode;
-  /** `later`: made when first opened, because it asks a Muse's computer. */
-  sections?: { id: string; name: string; content: ReactNode; later?: boolean }[];
+  /** Mount each section on its first visit so hidden screens never start work at launch. */
+  sections?: { id: string; name: string; content: ReactNode }[];
   /** The section on screen, when whoever uses the page keeps track of it. */
   section?: string;
   onSection?: (id: string) => void;
@@ -144,7 +144,7 @@ export function Page({ title, intro, actions, sections, section, onSection, chil
             {/* All stay mounted: a pairing or an update goes on out of sight. */}
             {sections.map((s) => (
               <div key={s.id} className="page-sections" hidden={s.id !== at}>
-                {(!s.later || seen.current.has(s.id)) && s.content}
+                {seen.current.has(s.id) && s.content}
               </div>
             ))}
           </>

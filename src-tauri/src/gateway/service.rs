@@ -49,7 +49,7 @@ const STOP_GRACE_MS: i64 = 20_000;
 const SHOWN_ACTIVITY: usize = 120;
 /// Bounded in-memory LRU cache for media files so scrolling never re-fetches
 /// images over the tunnel while keeping RAM strictly capped.
-const MEDIA_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+const MEDIA_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
 const MEDIA_CACHE_MAX_ITEM: usize = 6 * 1024 * 1024;
 /// Minimum interval between streaming `delta.text_append` UI snapshots (~35 fps).
 const STREAM_PUBLISH_MS: u64 = 28;
@@ -226,6 +226,7 @@ impl ChatState {
 #[derive(Default)]
 struct Track {
     view: View,
+    published_session: Option<String>,
     limit: u32,
     newest: i64,
     /// Old messages are not news.
@@ -250,6 +251,8 @@ struct Track {
     /// When the user last pressed Stop in each chat (ms), until they send
     /// again. Work reported from before it (and its short wind-down) is over.
     stopped: HashMap<String, i64>,
+    /// Sending again clears the stop grace period, but must not revive earlier task reports.
+    task_cutoff: HashMap<String, i64>,
     log: Vec<Activity>,
     log_dirty: bool,
     memory: Memory,
@@ -583,7 +586,7 @@ impl Account {
     fn publish(&self, app: &AppHandle) {
         // Serialize changes in tab order. Never overwrite the saved workspace
         // with the initial main-only view while the gateway reconnects.
-        self.change(|t| {
+        let switched = self.change(|t| {
             if t.sessions_primed && !self.stopped.load(Ordering::Relaxed) {
                 let next = super::open_tabs::Layout::capture(t.layout.vm(), &t.open, &t.view.session, &t.temp);
                 if next != t.layout {
@@ -591,7 +594,16 @@ impl Account {
                     t.layout = next;
                 }
             }
-        });
+            let switched = t.published_session != t.view.session;
+            if switched {
+                t.published_session.clone_from(&t.view.session);
+            }
+            switched
+        }).unwrap_or(false);
+        if switched {
+            let _ = crate::layout_visible(app);
+            crate::tabs::changed(app);
+        }
         // Only invalidate. Reply text stays inside the main window's on-demand snapshot.
         let _ = app.emit_to(EventTarget::webview("main"), "desk://changed", ());
         let label = crate::webview_label(&self.id);
@@ -607,6 +619,14 @@ impl Account {
     /// updates the open chat webview without spamming `desk://changed`, disk
     /// writes, or Wayland pill account syncs on every token.
     fn publish_stream(&self, app: &AppHandle) {
+        // Keep receiving tokens, but don't clone and serialize history for a
+        // webview hidden behind Settings or another account.
+        let shell = app.state::<crate::AppState>();
+        if shell.covered.load(Ordering::Relaxed)
+            || !shell.visible_ids.lock().is_ok_and(|ids| ids.contains(&self.id))
+        {
+            return;
+        }
         let label = crate::webview_label(&self.id);
         if app.get_webview(&label).is_some() {
             let view = self.snapshot(app).stream_frame();
@@ -773,12 +793,46 @@ impl Account {
     }
 }
 
+/// Catch up a newly visible chat in one snapshot, including a partial reply.
+pub(crate) fn resume_chat(app: &AppHandle) {
+    let shell = app.state::<crate::AppState>();
+    if shell.covered.load(Ordering::Relaxed) {
+        return;
+    }
+    let id = shell.visible_ids.lock().ok().and_then(|ids| ids.first().cloned());
+    if let Some(account) = id.and_then(|id| existing(app, &id)) {
+        let target = EventTarget::webview(crate::webview_label(&account.id));
+        let _ = app.emit_to(target, "chat://state", account.snapshot(app));
+    }
+}
+
 /// Something shown beside the messages changed.
 pub(crate) fn publish_all(app: &AppHandle) {
     let accounts: Vec<Arc<Account>> =
         app.state::<Light>().0.lock().map(|a| a.values().cloned().collect()).unwrap_or_default();
     for account in accounts {
         account.publish(app);
+    }
+}
+
+pub(crate) fn current_session(app: &AppHandle, id: &str) -> Option<String> {
+    existing(app, id)?.change(|t| t.view.session.clone()).flatten()
+}
+
+// Relay requests have no conversation ID. Capture the only working chat
+// before queuing, or require a chat-scoped action when ambiguous.
+fn relay_owner(track: &Track) -> Option<Option<String>> {
+    let now = Instant::now();
+    let visible = (!track.open.contains(&track.view.session)).then_some(&track.view.session);
+    let mut working = track.open.iter().chain(visible).filter(|s| chat_working(track, s, now));
+    let owner = working.next().unwrap_or(&track.view.session);
+    working.next().is_none().then(|| owner.clone())
+}
+
+pub(crate) fn relay_session(app: &AppHandle, id: &str) -> Option<Option<String>> {
+    match existing(app, id) {
+        Some(account) => account.change(|t| relay_owner(t)).flatten(),
+        None => Some(None),
     }
 }
 
@@ -933,13 +987,45 @@ pub(crate) fn status(app: &AppHandle, id: &str) -> (progress::Phase, Option<i64>
         .unwrap_or((progress::Phase::Reconnecting, None, None, None))
 }
 
+/// Between tool calls a finished message can itself be a progress report.
+/// Only use these reports for display. They never authorize or start a tool.
+fn reported_phase(messages: &[Message], cutoff: i64) -> progress::Phase {
+    let mut seen = HashSet::new();
+    let mut phase = progress::Phase::Idle;
+    for message in messages.iter().rev() {
+        if message.role != "assistant" || message.at_ms <= cutoff {
+            continue;
+        }
+        for update in message.task_updates.iter().rev() {
+            if !seen.insert(update.id) {
+                continue;
+            }
+            match update.state.as_str() {
+                "working" | "queued" => return progress::Phase::Working,
+                "blocked" => phase = progress::Phase::WaitingInput,
+                _ => {}
+            }
+        }
+    }
+    phase
+}
+
 /// One chat's unified phase + run start. Updates working_since on
 /// transitions so elapsed covers the whole run, subagents included.
 fn phase_of(track: &mut Track, session: &Option<String>, now: Instant) -> (progress::Phase, Option<i64>) {
     let working = chat_working(track, session, now);
     let waiting = *session == track.view.session && !track.view.approvals.is_empty();
-    let phase = progress::derive(track.view.connection, working, waiting);
+    let mut phase = progress::derive(track.view.connection, working, waiting);
     let key = apptools::key(session.as_deref());
+    if phase == progress::Phase::Idle && !track.stopped.contains_key(&key) {
+        let messages = if session == &track.view.session {
+            track.view.messages.as_slice()
+        } else {
+            track.chats.get(session).map_or(&[][..], |chat| chat.messages.as_slice())
+        };
+        let cutoff = (ops::now_ms() - STATUS_MS).max(track.task_cutoff.get(&key).copied().unwrap_or(0));
+        phase = reported_phase(messages, cutoff);
+    }
     match phase {
         progress::Phase::Working | progress::Phase::WaitingInput => {
             let since = *track.working_since.entry(key).or_insert_with(ops::now_ms);
@@ -1618,10 +1704,6 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
         let mut request = request;
         let task = apptools::take_task(&mut request);
         let (title, detail) = apptools::describe(Some(&app), &request);
-        let title = match task {
-            Some(number) => format!("Task {number}: {title}"),
-            None => title,
-        };
         let mut entry = Activity {
             id: format!("app-{}", &super::conn::request_id()[..12]),
             session: session.clone(),
@@ -1643,7 +1725,7 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
             let (app, account, session) = (app.clone(), account.clone(), session.clone());
             let work = account.change(|t| apptools::work_mode(&t.memory, &apptools::key(session.as_deref()))).unwrap_or(false);
             tauri::async_runtime::spawn_blocking(move || {
-                apptools::run(&app, &account.id, &request, account.approval_mode(&session), work)
+                apptools::run(&app, &account.id, Some(session.as_deref()), &request, account.approval_mode(&session), work)
             })
                 .await
                 .unwrap_or_else(|e| Outcome { ok: false, text: e.to_string(), image: None })
@@ -2778,7 +2860,9 @@ pub(crate) async fn stop_session(
         let key = apptools::key(session.as_deref());
         t.statuses.remove(&key);
         t.drafts.retain(|d| d.session != session);
-        t.stopped.insert(key.clone(), ops::now_ms());
+        let stopped = ops::now_ms();
+        t.stopped.insert(key.clone(), stopped);
+        t.task_cutoff.insert(key.clone(), stopped);
         t.voice_turns.remove(&session);
         t.working_since.remove(&key);
         progress::settle(&mut t.log, &session, ops::now_ms());
@@ -2868,7 +2952,10 @@ async fn clear_temp(app: AppHandle, account: Arc<Account>) {
         if ops::delete_session(&gateway, &session).await.is_err() {
             failed.push(session);
         } else {
-            crate::widgets::forget_chat(&account.id, &session);
+            for page in crate::pages::all(&app).iter().filter(|p| p.belongs_to(&account.id, Some(&session))) {
+        let _ = crate::pages::close(&app, &page.id);
+    }
+    crate::widgets::forget_chat(&account.id, &session);
         }
     }
     // Chats made since this run began are still open: keep them listed too.
@@ -2914,6 +3001,7 @@ fn remove_deleted_session(track: &mut Track, session: &str) -> bool {
     track.statuses.remove(&key);
     track.drafts.retain(|d| d.session.as_deref() != Some(session));
     track.stopped.remove(&key);
+    track.task_cutoff.remove(&key);
     track.working_since.remove(&key);
     track.voice_turns.remove(&target);
     track.temp.remove(session);
@@ -4236,6 +4324,31 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_message_does_not_finish_other_active_jobs() {
+        use progress::Phase;
+        let mut track = Track::default();
+        track.view.connection = "online";
+        let report = |seq, id, state: &str| {
+            let mut row = message(seq, "assistant", true);
+            row.task_updates.push(chat::TaskUpdate {
+                id, title: "Test".into(), state: state.into(), note: String::new(), progress: None,
+            });
+            row
+        };
+        track.view.messages = vec![report(1, 1, "working"), report(2, 2, "done")];
+        let now = Instant::now();
+        assert_eq!(account_status(&mut track, now).0, Phase::Working);
+        track.view.messages.push(report(3, 1, "blocked"));
+        assert_eq!(account_status(&mut track, now).0, Phase::WaitingInput);
+        track.view.messages.push(report(4, 1, "done"));
+        assert_eq!(account_status(&mut track, now).0, Phase::Idle);
+        track.view.messages.push(report(5, 2, "working"));
+        track.task_cutoff.insert(apptools::key(None), ops::now_ms());
+        assert_eq!(account_status(&mut track, now).0, Phase::Idle);
+        assert_eq!(reported_phase(&track.view.messages, ops::now_ms() + STATUS_MS), Phase::Idle);
+    }
+
+    #[test]
     fn streaming_skips_only_the_completed_prefix() {
         let mut view = View::default();
         let mut first = message(1, "user", true);
@@ -4269,6 +4382,19 @@ mod tests {
         switch(&mut track, Some("selected".into()));
         let modes: Vec<_> = chat::approvals(&reply, 0).iter().map(|a| approval_mode_for(&track, a)).collect();
         assert_eq!(modes, [ApprovalMode::All, ApprovalMode::Routine, ApprovalMode::Ask, ApprovalMode::All]);
+    }
+
+    #[test]
+    fn relay_browser_owner_follows_background_work_and_rejects_ambiguity() {
+        let mut track = Track { limit: PAGE_SIZE, open: vec![None], ..Track::default() };
+        assert_eq!(relay_owner(&track), Some(None));
+        switch(&mut track, Some("side".into()));
+        assert_eq!(relay_owner(&track), Some(Some("side".into())));
+        track.sent = Some(Instant::now());
+        switch(&mut track, None);
+        assert_eq!(relay_owner(&track), Some(Some("side".into())));
+        track.sent = Some(Instant::now());
+        assert_eq!(relay_owner(&track), None);
     }
 
     #[test]
@@ -4989,12 +5115,12 @@ mod tests {
     #[test]
     fn media_cache_evicts_lru_and_clears_account() {
         let mut cache = MediaCache::default();
-        let chunk = vec![7u8; 6 * 1024 * 1024]; // 6 MiB (max item size)
+        let chunk = vec![7u8; MEDIA_CACHE_MAX_BYTES / 4];
         cache.put("a", "/media/raw/1".into(), &chunk);
         cache.put("a", "/media/raw/2".into(), &chunk);
         cache.put("b", "/media/raw/3".into(), &chunk);
         cache.put("b", "/media/raw/4".into(), &chunk);
-        assert_eq!(cache.total_bytes, 24 * 1024 * 1024);
+        assert_eq!(cache.total_bytes, MEDIA_CACHE_MAX_BYTES);
         // Touch /media/raw/1 so /media/raw/2 becomes LRU.
         assert_eq!(cache.get("a", "/media/raw/1").unwrap().len(), chunk.len());
         cache.put("a", "/media/raw/5".into(), &chunk);

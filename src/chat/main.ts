@@ -18,7 +18,7 @@ import { drawActivity, startClock } from "./activity";
 import { addTask, separateAnswers, tasks, type TaskUpdate } from "./taskTimeline";
 import { idleWork, onEvent, onTick, statusLine, type WorkState } from "./working";
 import { canRun, run } from "./run";
-import { fileFeed, type FrameActions, framesIn, isSubmit, type Keep, type LiveFrameEl, LiveText, liveFrame, usesNetwork } from "./sandbox";
+import { fileFeed, type FrameActions, framesIn, isSubmit, type Keep, type LiveFrameEl, LiveText, liveFrame, tidyFrames, usesNetwork } from "./sandbox";
 import type { Step } from "./steps";
 import { startTrailClock, trailView } from "./trail";
 import { plan } from "./turns";
@@ -449,41 +449,63 @@ function load(path: string): Promise<string> {
       const type = /\.svg$/i.test(path) ? "image/svg+xml" : "";
       return URL.createObjectURL(new Blob([bytes], { type }));
     });
-    url.catch(() => files.delete(path));
+    url.catch(() => { if (files.get(path) === url) files.delete(path); });
     files.set(path, url);
   }
   return url;
 }
 
-// Pictures load well ahead of the scroll viewport so scrolling never flashes;
-// only multi-megapixel (>4MP) images release decoded bitmaps when far away.
-const nearby = new IntersectionObserver(
-  (entries) => {
-    for (const entry of entries) {
-      const img = entry.target as HTMLImageElement;
-      const path = img.dataset.path;
-      if (!path) continue;
-      if (!entry.isIntersecting) {
-        if (!isDirectMedia(path) && img.naturalWidth && img.naturalWidth * img.naturalHeight > 4_000_000) {
-          img.style.width = img.width + "px";
-          img.style.aspectRatio = img.naturalWidth + " / " + img.naturalHeight;
-          img.removeAttribute("src");
-          const url = files.get(path);
-          files.delete(path);
-          url?.then((u) => u.startsWith("blob:") && URL.revokeObjectURL(u), () => {});
-        }
-        continue;
-      }
-      load(path).then(
-        (url) => {
-          if (img.isConnected && img.src !== url) img.src = url;
-        },
-        (e) => img.replaceWith(el("span", "missing", `Could not show ${img.alt || "image"}: ${e}`)),
-      );
+function releaseMedia(path: string) {
+  const url = files.get(path);
+  files.delete(path);
+  void url?.then(u => URL.revokeObjectURL(u), () => {});
+}
+
+function clearMedia() {
+  for (const path of files.keys()) releaseMedia(path);
+  visibleImages.clear();
+}
+
+// Reserve the measured size when releasing distant bitmaps. Multiple copies
+// of an image share one URL until the last one leaves the preload area.
+const visibleImages = new Map<HTMLImageElement, string>();
+function releaseImage(img: HTMLImageElement) {
+  const path = visibleImages.get(img);
+  if (!path) return;
+  visibleImages.delete(img);
+  if (img.isConnected && img.naturalWidth) {
+    img.style.width = img.width + "px";
+    img.style.aspectRatio = img.naturalWidth + " / " + img.naturalHeight;
+  }
+  img.removeAttribute("src");
+  if (![...visibleImages.values()].includes(path)) releaseMedia(path);
+}
+
+const nearby = new IntersectionObserver(entries => {
+  for (const entry of entries) {
+    const img = entry.target as HTMLImageElement;
+    const path = img.dataset.path;
+    if (!path) continue;
+    if (!entry.isIntersecting || !img.isConnected) {
+      releaseImage(img);
+      if (!img.isConnected) nearby.unobserve(img);
+      continue;
     }
-  },
-  { root: scroller, rootMargin: "1200px 0px" },
-);
+    visibleImages.set(img, path);
+    const pending = load(path);
+    const current = () => img.isConnected && visibleImages.has(img) &&
+      (isDirectMedia(path) || files.get(path) === pending);
+    pending.then(url => {
+      if (current() && img.src !== url) img.src = url;
+    }, () => {
+      if (img.isConnected && visibleImages.has(img) && !files.has(path)) {
+        visibleImages.delete(img);
+        nearby.unobserve(img);
+        img.replaceWith(el("span", "missing", "Image unavailable"));
+      }
+    });
+  }
+}, { root: scroller, rootMargin: "1200px 0px" });
 
 /** File kinds whose contents copy to the clipboard as text or an image. */
 const COPY_IMAGE: Record<string, string> = {
@@ -512,7 +534,20 @@ async function copyFile(file: MuseFile): Promise<void> {
   }
 }
 
-function fileView(file: MuseFile): HTMLElement {
+function replyButton(message: Message, preview: string) {
+  const button = el("button", "", "Reply");
+  button.type = "button";
+  button.addEventListener("click", () => {
+    replyTo = message;
+    quoted = "";
+    quote.querySelector("span")!.textContent = preview;
+    quote.hidden = false;
+    box.focus();
+  });
+  return button;
+}
+
+function fileView(file: MuseFile, message: Message): HTMLElement {
   const wrap = el("figure", file.kind);
   const save = el("button", "", isDirectMedia(file.path) && !file.path.startsWith("data:") ? "Open" : "Save");
   save.type = "button";
@@ -576,6 +611,7 @@ function fileView(file: MuseFile): HTMLElement {
   }
   caption.append(save);
   if (file.kind === "image") {
+    if (message.id) caption.append(replyButton(message, "Image"));
     const img = el("img");
     img.decoding = "async";
     img.alt = "Attached image";
@@ -605,7 +641,8 @@ function fileView(file: MuseFile): HTMLElement {
 }
 
 function cardView(card: Card): HTMLElement {
-  const node = el(card.url ? "button" : "div", "card");
+  const url = card.url || (/^https?:\/\/[^\s]+$/i.test(card.title) ? card.title : null);
+  const node = el(url ? "button" : "div", "card");
   const head = el("span", "card-title", card.title);
   node.append(head);
   if (card.subtitle) node.append(el("span", "card-sub", card.subtitle));
@@ -615,12 +652,15 @@ function cardView(card: Card): HTMLElement {
     meta.append(...facts.map((f) => el("span", "", f)));
     node.append(meta);
   }
-  if (card.url) {
-    (node as HTMLButtonElement).type = "button";
-    node.title = card.url;
-    node.addEventListener("click", () => open(card.url!));
-  }
-  return node;
+  if (!url) return node;
+  const row = el("div", "card-link");
+  (node as HTMLButtonElement).type = "button";
+  node.title = url;
+  node.addEventListener("click", () => open(url));
+  const copy = copyButton(url, "Copy link");
+  copy.title = "Copy link";
+  row.append(node, copy);
+  return row;
 }
 
 function choiceView(message: Message, options: string[], picked: string | null, closed: boolean): HTMLElement {
@@ -754,6 +794,7 @@ function inlineImageNode(src: string, alt: string, seen: Set<string>, message: M
   });
   bar.append(save);
 
+  if (message.id) bar.append(replyButton(message, caption || "Image"));
   wrap.append(img, bar);
   return wrap;
 }
@@ -1037,6 +1078,15 @@ function settle(now: HTMLElement, next: HTMLElement) {
 let pages = new Map<string, Artifact>();
 let fenced: Message[] | null = null;
 let lastActivitySig = "";
+let lastSteps: Step[] = [];
+function sameSteps(steps: Step[]) {
+  return steps.length === lastSteps.length && steps.every((s, i) => {
+    const old = lastSteps[i];
+    return old.id === s.id && old.state === s.state && old.title === s.title &&
+      old.muse_task === s.muse_task && old.at_ms === s.at_ms && old.done_ms === s.done_ms &&
+      old.name === s.name && old.source === s.source && old.detail === s.detail && old.output === s.output;
+  });
+}
 
 const artifactsPicker = createPicker($("artifacts-picker"), $<HTMLButtonElement>("artifacts-button"), $("artifacts-menu"));
 
@@ -1101,7 +1151,10 @@ function trackPages(messages: Message[]) {
 function draw(message: Message, answer: string | null, byId: Map<string, Message>): HTMLElement {
   const node = el("article", `${message.role}${message.done ? "" : " draft"}`);
   const quoted = message.reply_to ? byId.get(message.reply_to) : undefined;
-  if (quoted?.text) node.append(el("blockquote", "quoted", quoted.text.slice(0, 160)));
+  if (quoted) {
+    const photo = quoted.files.some(f => f.kind === "image") || /!\[[^\]]*\]\(/.test(quoted.text);
+    if (photo || quoted.text) node.append(el("blockquote", "quoted", photo ? "Image" : quoted.text.slice(0, 160)));
+  }
   if (message.push) node.append(el("span", "note", `${museName()} wrote first`));
   if (message.uses?.length) node.append(usesView(message.uses));
   let links: string[] = [];
@@ -1138,7 +1191,7 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
       const norm = classified ? (classified.kind === "tunnel" ? classified.path : classified.url) : file.path;
       if (inlineMediaSeen.has(file.path) || inlineMediaSeen.has(norm)) continue;
     }
-    node.append(fileView(file));
+    node.append(fileView(file, message));
   }
   if (message.role === "user" && message.files.length) {
     const sent = el("span", "file-sent", "✓ Sent to Muse");
@@ -1169,7 +1222,7 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   if (message.at_ms) {
     meta.append(el("time", "", new Date(message.at_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })));
   }
-  if (message.text) meta.append(copyButton(message.text));
+  if (message.text && !photoLabel) meta.append(copyButton(message.text));
   if (links.length) {
     // Every URL in plain text, each with Copy: link text never hides one.
     const list = el("ul", "links");
@@ -1189,16 +1242,9 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
     meta.append(toggle);
     node.append(list);
   }
-  if (message.role === "assistant" && message.id && message.text) {
-    const reply = el("button", "", "Reply");
-    reply.type = "button";
-    reply.addEventListener("click", () => {
-      replyTo = message;
-      quote.querySelector("span")!.textContent = message.text.slice(0, 120);
-      quote.hidden = false;
-      box.focus();
-    });
-    meta.append(reply);
+  if (message.role === "assistant" && message.id && message.text && !photoLabel &&
+      !inlineMediaSeen.size && !message.files.some(f => f.kind === "image")) {
+    meta.append(replyButton(message, message.text.slice(0, 120)));
   }
   node.append(meta);
   return node;
@@ -1249,8 +1295,11 @@ const unfolded = new Set<string>();
 function place(nodes: Node[]) {
   const keep = new Set<Node>(nodes);
   for (const child of [...log.childNodes]) if (!keep.has(child)) {
-    if (child instanceof HTMLElement) child.querySelectorAll("img[data-path]").forEach(img => nearby.unobserve(img));
     child.remove();
+    if (child instanceof HTMLElement) child.querySelectorAll<HTMLImageElement>("img[data-path]").forEach(img => {
+      nearby.unobserve(img);
+      releaseImage(img);
+    });
   }
   let at = log.firstChild;
   for (const node of nodes) {
@@ -1298,7 +1347,10 @@ function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolea
     nodes.push(entry.node);
   };
   const sayMessage = (message: Message, first: boolean) => {
-    const answer = answers.get(message.seq) ?? (pending[0]?.text || null);
+    // Only questions depend on the next answer. In particular, interacting
+    // with a chart must not rebuild it when a new user message appears.
+    const interactive = message.choices.length || message.text.includes("muse-ask") || message.text.includes("checklist");
+    const answer = interactive ? answers.get(message.seq) ?? (pending[0]?.text || null) : null;
     // Live backend widget state/version mirrors the running iframe; changing
     // it on a background poll must never trigger a DOM redraw of the widget.
     const id = msgKey(message);
@@ -1342,6 +1394,7 @@ function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolea
   place(nodes);
   const present = new Set(shown.map(msgKey));
   for (const k of drawn.keys()) if (!present.has(k)) drawn.delete(k);
+  if (liveFrames.size) tidyFrames();
   for (const [id, frame] of liveFrames) if (!frame.node.isConnected) liveFrames.delete(id);
   for (const id of stepNodes.keys()) if (!kept.has(id)) stepNodes.delete(id);
 }
@@ -1597,13 +1650,12 @@ function render(toEnd = false) {
   drawLog(view.messages, view.activity ?? [], view.more, busy, doing, work.since);
   if (document.body.classList.contains("activity-open")) {
     const acts = view.activity ?? [];
-    const lastAct = acts[acts.length - 1];
-    // Plain text growth does not change task cards. A task update or a
-    // newly available reply link does, even if the text length is unchanged.
-    const reports = view.messages.filter(m => m.task_updates?.length)
-      .map(m => [m.id, m.at_ms, !!m.text.trim(), m.task_updates]);
-    const actSig = `${view.session ?? ""}|${JSON.stringify(reports)}|${acts.length}|${lastAct?.id ?? ""}|${lastAct?.state ?? ""}|${lastAct?.output?.length ?? 0}`;
-    if (actSig !== lastActivitySig) {
+    // Include updates to earlier parallel steps, even at equal output length.
+    // Ignore ordinary text deltas: they don't change task state.
+    const reports = view.messages.filter(m => m.task_updates?.length).map(m => [m.at_ms, m.task_updates]);
+    const actSig = JSON.stringify([view.session, reports]);
+    if (actSig !== lastActivitySig || !sameSteps(acts)) {
+      lastSteps = acts;
       lastActivitySig = actSig;
       drawActivity($("activity-list"), tasks(view.messages, acts, view.session));
     }
@@ -1777,19 +1829,25 @@ function show(next: View) {
   }
   if (switched) {
     if (dictating) stopDictation(false, false);
+    replyTo = null;
+    quoted = "";
+    quote.hidden = true;
     pending = [];
     fenced = null;
     lastActivitySig = "";
+    lastSteps = [];
     closeViewer(false);
     nearby.disconnect();
     widgetStates.clear();
+    widgetSent.clear();
     unfolded.clear();
     dayNodes.clear();
     drawn.clear();
+    log.replaceChildren();
+    tidyFrames();
     liveFrames.clear();
     stepNodes.clear();
-    for (const url of files.values()) url.then((u) => u.startsWith("blob:") && URL.revokeObjectURL(u), () => {});
-    files.clear();
+    clearMedia();
   }
   const first = !view?.messages.length;
   const expired = next.connection === "expired" && view !== null && view.connection !== "expired";
@@ -1801,6 +1859,7 @@ function show(next: View) {
   view = next;
   if (online) warmMic();
   if (opened) {
+    if (switched) resetPages();
     box.value = localStorage.getItem(draftKey(next.session)) ?? "";
     grow();
     chats.show();
@@ -2282,7 +2341,7 @@ $("activity-toggle").addEventListener("click", () => {
 });
 startClock($("activity-list"));
 startTrailClock(log);
-const peekPage = createPages($("pages"), $("activity-badge"),
+const { peek: peekPage, reset: resetPages } = createPages($("pages"), $("activity-badge"),
   () => document.body.classList.contains("activity-open"), problem);
 
 $("jump").addEventListener("click", () => {
@@ -2430,14 +2489,22 @@ void listen<string | null>(
     if (event.payload) return signInStatus(event.payload, true);
     signInStatus("");
     view = null;
+    replyTo = null;
+    quoted = "";
+    quote.hidden = true;
+    clearMedia();
     fenced = null;
     lastActivitySig = "";
+    lastSteps = [];
     closeViewer(false);
     nearby.disconnect();
     widgetStates.clear();
+    widgetSent.clear();
     unfolded.clear();
     dayNodes.clear();
     drawn.clear();
+    log.replaceChildren();
+    tidyFrames();
     liveFrames.clear();
     stepNodes.clear();
     void join().then(chats.load).catch(problem);

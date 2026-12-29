@@ -177,28 +177,38 @@ pub(crate) fn get_settings(app: AppHandle) -> Settings {
 #[tauri::command]
 pub(crate) fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
     // A folder added now must be a real folder; saved ones stay as they are.
-    let saved = self::settings(&app).allowed_folders;
+    let saved = self::settings(&app);
     let mut folders: Vec<String> = Vec::new();
     for folder in &settings.allowed_folders {
-        let folder = if saved.contains(folder) { folder.clone() } else { crate::computer::check_folder(folder)? };
+        let folder = if saved.allowed_folders.contains(folder) { folder.clone() } else { crate::computer::check_folder(folder)? };
         if !folders.contains(&folder) {
             folders.push(folder);
         }
     }
     settings.allowed_folders = folders;
-    let shell_was_on = self::settings(&app).shell_access;
-    let shell_off = shell_was_on && !settings.shell_access;
-    with(&app, |s| s.settings = settings.bounded())?;
+    let settings = settings.bounded();
+    let shell_off = saved.shell_access && !settings.shell_access;
+    let zoom_changed = saved.text_size != settings.text_size;
+    let access_changed = saved.app_tools != settings.app_tools
+        || saved.shell_access != settings.shell_access
+        || saved.desktop_access != settings.desktop_access
+        || saved.allowed_folders != settings.allowed_folders;
+    with(&app, |s| s.settings = settings)?;
     persist(&app);
-    super::apply_zoom(&app);
-    super::layout_visible(&app)?;
+    if zoom_changed {
+        super::apply_zoom(&app);
+        super::layout_visible(&app)?;
+    }
     if shell_off {
         // The kill switch: jobs stop and session approvals are forgotten.
         crate::shell::forget_sessions();
         std::thread::spawn(|| crate::shell::stop_all("Full shell turned off"));
     }
-    crate::gateway::service::context_changed(&app);
-    crate::gateway::service::publish_all(&app);
+    // Painting a new theme doesn't change Muse's capabilities or chat history.
+    if access_changed {
+        crate::gateway::service::context_changed(&app);
+        crate::gateway::service::publish_all(&app);
+    }
     use tauri::Emitter;
     let _ = app.emit("settings://changed", ());
     Ok(())

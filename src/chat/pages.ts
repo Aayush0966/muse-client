@@ -190,5 +190,15 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
     if (main()?.acting) void peek();
   }, LOOK_EVERY_MS);
   void read();
-  return peek;
+  function reset() {
+    // Discard the old chat's snapshot before waiting for the new tab list.
+    pages = [];
+    all = false;
+    if (look) URL.revokeObjectURL(look.url);
+    look = null;
+    window.clearTimeout(timer);
+    draw();
+    void read();
+  }
+  return { peek, reset };
 }

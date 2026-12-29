@@ -26,10 +26,10 @@ test("three independent tasks complete out of order, never by tool completion", 
   const list = tasks([start, finish], [step(2, "Task 3: Draft"), { ...step(3, "Read"), muse_task: 2 }]);
   assert.equal(list.length, 3);
   assert.equal(list[0].state, "working");
-  assert.equal(find(list, 1).reply.number, 1);
+  assert.equal(find(list, 1).state, "done");
   assert.equal(find(list, 2).steps[0].id, "3");
   assert.equal(find(list, 3).steps[0].id, "2");
-  assert.equal(find(list, 3).reply.number, 3);
+  assert.equal(find(list, 3).state, "done");
 });
 
 test("an acknowledgement then a second request cannot finish the rename", () => {
@@ -80,4 +80,22 @@ test("task button preserves drafts and supports adding to an existing list", () 
   assert.equal(addTask("Task 1: Draft\nTask 2: Check"), "Task 1: Draft\nTask 2: Check\nTask 3: ");
   assert.equal(addTask("Task 1: "), "Task 1: ");
   assert.equal(addTask("- first\n- second"), "- first\n- second\n- ");
+});
+
+test("newest updates first within active and completed tasks, including overlapping steps", () => {
+  const history = [
+    report(10, [task(1, "Task 1: Build", "working", "Task 1: Task 1: Starting")]),
+    report(20, [task(2, "Deploy", "working")]),
+    report(30, [task(3, "Review", "done")]),
+    report(40, [task(4, "Check", "done")]),
+  ];
+  assert.deepEqual(tasks(history, []).map(t => t.updatedAt), [20, 10, 40, 30]);
+  const action = step(50, "Task 1: Task 1: Read page", "running");
+  const list = tasks(history, [action]);
+  assert.equal(list[0].title, "1. Build");
+  assert.equal(list[0].steps[0].title, "Read page");
+  assert.equal(list[0].reports[0].text, "Starting");
+  assert.equal(action.title, "Task 1: Task 1: Read page");
+  assert.equal(list[0].updatedAt, 50);
+  assert.equal(list[0].state, "working");
 });

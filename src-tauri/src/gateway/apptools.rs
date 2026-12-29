@@ -201,7 +201,7 @@ pub fn skill_file(skills: &[(String, String, String)], relay: Option<(&str, bool
 
 /// Keep task ownership with Muse even before skill sync, or with app access off.
 /// A report is display metadata, independent of the app-tool permission.
-const TASK_NOTE: &str = r#"You own task tracking. Identify independent jobs, including in ordinary prose. Reuse a stable positive id per job across turns in this chat. Assign a new id for new work. Report each job at start, meaningful changes and finish in a fenced muse-tasks JSON block:
+const TASK_NOTE: &str = r#"You own task tracking. Identify independent jobs, including in ordinary prose. Reuse a stable positive id per job across turns in this chat. Assign a new id for new work. Report each job at start, when its current action changes, when blocked and at finish in a fenced muse-tasks JSON block. Keep the title stable. Use a short note for the specific current action or result. Omit task numbers from titles and notes. Tag related app calls with muse_task. Example:
 ```muse-tasks
 [{"id":1,"title":"Check build","state":"working","note":"Running tests","progress":40}]
 ```
@@ -474,7 +474,7 @@ fn result_cap(request: &Value) -> usize {
 /// Do one request for `account`. Blocks (a question may wait for the user):
 /// never call it on an async worker or the main thread. `work`: the chat is
 /// in Work mode (all app tools require it).
-pub fn run(app: &AppHandle, account: &str, request: &Value, mode: crate::approvals::ApprovalMode, work: bool) -> Outcome {
+pub fn run(app: &AppHandle, account: &str, owner: Option<Option<&str>>, request: &Value, mode: crate::approvals::ApprovalMode, work: bool) -> Outcome {
     let fail = |text: String| Outcome { ok: false, text, image: None };
     if let Some(error) = request["error"].as_str() {
         return fail(error.to_string());
@@ -522,7 +522,10 @@ pub fn run(app: &AppHandle, account: &str, request: &Value, mode: crate::approva
             Err(error) => fail(error),
         };
     }
-    let result = crate::browser::app_call(app, account, action, args, mode);
+    let Some(session) = owner else {
+        return fail("Several chats are working. Use a chat-scoped muse-app block for this browser action.".into());
+    };
+    let result = crate::browser::app_call(app, account, session, action, args, mode);
     match result {
         Err(error) => fail(error),
         Ok(mut value) => {

@@ -604,6 +604,10 @@ pub(crate) fn page_loaded(app: &AppHandle, label: &str) {
 
 #[tauri::command]
 pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, String> {
+    status_for(app, None)
+}
+
+pub(crate) fn status_for(app: AppHandle, owner: Option<(&str, Option<&str>)>) -> Result<Vec<TabStatus>, String> {
     let mut accounts: Vec<String> = app
         .state::<super::AppState>()
         .known_ids
@@ -619,7 +623,12 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
     for account in &accounts {
         let shown = super::pages::shown_tab(&app, account);
         list.push((account.clone(), account.clone(), "chat", shown == *account));
-        for page in pages.iter().filter(|p| p.account == *account) {
+        let session = match owner {
+            Some((id, session)) if id == account => session.map(str::to_owned),
+            Some(_) => continue,
+            None => super::gateway::service::current_session(&app, account),
+        };
+        for page in pages.iter().filter(|p| p.belongs_to(account, session.as_deref())) {
             list.push((page.id.clone(), account.clone(), "page", shown == page.id));
         }
     }
@@ -643,8 +652,10 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
     with(&app, |inner| {
         let now = Instant::now();
         // Forget closed tabs and removed accounts.
-        inner.tabs.retain(|id, _| list.iter().any(|(t, ..)| t == id));
-        inner.muse_tabs.retain(|actor, (tid, _)| accounts.contains(actor) && list.iter().any(|(t, ..)| t == tid));
+        // Hidden chats still own live pages and their action histories.
+        let exists = |id: &String| accounts.contains(id) || pages.iter().any(|p| p.id == *id);
+        inner.tabs.retain(|id, _| exists(id));
+        inner.muse_tabs.retain(|actor, (tid, _)| accounts.contains(actor) && exists(tid));
         for tab in inner.tabs.values_mut() {
             tab.active.retain(|_, (actor, _)| accounts.contains(actor));
             tab.recent.retain(|actor, (at, _)| accounts.contains(actor) && now.duration_since(*at) < WORKING_FOR);

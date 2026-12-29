@@ -701,6 +701,14 @@ pub(crate) fn tab_builder(
             return tauri::webview::NewWindowResponse::Allow;
         }
         let actor = tabs::working_actor(&handle, &source);
+        let session = if pages::is_page_id(&source) {
+            let Some(parent) = pages::all(&handle).into_iter().find(|p| p.id == source) else {
+                return tauri::webview::NewWindowResponse::Deny;
+            };
+            parent.session
+        } else {
+            gateway::service::current_session(&handle, &owner)
+        };
         let (app, source, owner) = (handle.clone(), source.clone(), owner.clone());
         // add_child waits for the main thread, which is running this
         // callback: create the tab from a worker instead.
@@ -714,7 +722,9 @@ pub(crate) fn tab_builder(
                     .lock()
                     .is_ok_and(|v| v.contains(&owner))
                 && pages::shown_tab(&app, &owner) == source;
-            if let Err(e) = pages::open(&app, &owner, url, actor.as_deref(), on_screen, None) {
+            if let Err(e) = pages::open_url(
+                &app, &owner, session.as_deref(), tauri::WebviewUrl::External(url), actor.as_deref(), on_screen, None, false,
+            ) {
                 crate::debug::error(&format!("Muse: could not open tab: {e}"));
             }
         });
@@ -931,6 +941,9 @@ async fn set_visible_accounts(app: tauri::AppHandle, ids: Vec<String>) -> Result
         }
     }
     layout_visible(&app)?;
+    if switched {
+        gateway::service::resume_chat(&app);
+    }
     pill::sync_accounts(&app);
     Ok(())
 }
@@ -939,8 +952,11 @@ async fn set_visible_accounts(app: tauri::AppHandle, ids: Vec<String>) -> Result
 /// them back.
 #[tauri::command]
 async fn set_covered(app: tauri::AppHandle, covered: bool) -> Result<(), String> {
-    app.state::<AppState>().covered.store(covered, Ordering::Relaxed);
+    let was_covered = app.state::<AppState>().covered.swap(covered, Ordering::Relaxed);
     layout_visible(&app)?;
+    if was_covered && !covered {
+        gateway::service::resume_chat(&app);
+    }
     if covered {
         if let Some(main) = app.get_webview("main") {
             let _ = main.set_focus();

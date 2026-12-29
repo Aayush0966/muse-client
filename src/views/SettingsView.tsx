@@ -1,6 +1,6 @@
 import { UsageSection } from "./UsageView";
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Page, Segmented, Switch } from "../components/bits";
 import { useCommand, useTauriEvent } from "../hooks";
 import { Accounts } from "./Accounts";
@@ -335,6 +335,51 @@ function Relay({ accounts }: { accounts: Account[] }) {
   );
 }
 
+// Preview the same artwork at card size. Only the selected wallpaper needs
+// a full-resolution decode. Chat status changes should not rebuild this grid.
+const ThemeChoices = memo(function ThemeChoices({ theme, pick }: { theme: string; pick: (theme: string) => void }) {
+  return (
+    <>
+      <div className="scenery" role="radiogroup" aria-label="Scenery">
+        {SCENES.map(name => {
+          const id = name.toLowerCase() + (theme.endsWith("-dark") ? "-dark" : "");
+          const picked = themeOf(theme) === id;
+          return (
+            <button key={name} role="radio" aria-checked={picked} data-theme={id} data-scene=""
+              onClick={() => pick(id)}>
+              <span className="landscape" style={name === "Linen" || name === "Slate" ? undefined : {
+                backgroundImage: `url("/previews/${name.toLowerCase()}.webp")`,
+              }} />
+              <span>{name}{picked && <b>✓</b>}</span>
+            </button>
+          );
+        })}
+      </div>
+      <h2>Classic themes</h2>
+      <div className="themes" role="radiogroup" aria-label="Theme">
+        {THEMES.map((t) => {
+          const picked = themeOf(theme) === t.id;
+          return (
+            <button key={t.id} type="button" role="radio" aria-checked={picked} data-theme={t.id} className="theme-card" onClick={() => pick(t.id)}>
+              <span className="theme-art" aria-hidden="true" style={{
+                backgroundImage: `url("/previews/${t.id === "wallpaper" ? "monochrome" : t.id}.webp")`,
+              }}>
+                <i className="mark" style={{ "--gem": "var(--gem-1)" } as CSSProperties} />
+                <i className="mark" style={{ "--gem": "var(--gem-2)" } as CSSProperties} />
+              </span>
+              <span className="theme-text">
+                <strong>{t.label}</strong>
+                <span>{t.about}</span>
+              </span>
+              <span className="theme-picked">{picked ? "In use" : "Use"}</span>
+            </button>
+          );
+        })}
+      </div>
+    </>
+  );
+});
+
 export function SettingsView({
   accounts,
   museNameOf,
@@ -358,7 +403,7 @@ export function SettingsView({
   onRemove: (id: string) => void;
   onDebug: () => void;
 }) {
-  const [settings, refresh] = useCommand<Settings>("get_settings", {}, "settings://changed");
+  const [settings] = useCommand<Settings>("get_settings", {}, "settings://changed");
   const [wallpaper, setWallpaper] = useState<WallpaperTheme | null>(() => loadWallpaperTheme());
   const [syncingWallpaper, setSyncingWallpaper] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -370,8 +415,9 @@ export function SettingsView({
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, []);
-  const save = (patch: Partial<Settings>) =>
-    settings ? invoke("set_settings", { settings: { ...settings, ...patch } }).then(refresh) : Promise.resolve();
+  const save = useCallback((patch: Partial<Settings>) =>
+    settings ? invoke("set_settings", { settings: { ...settings, ...patch } }) : Promise.resolve(), [settings]);
+  const pickTheme = useCallback((theme: string) => void save({ theme }).catch(console.error), [save]);
   const change = (patch: Partial<Settings>) => void save(patch).catch(console.error);
   const baseName = (path: string | null) => (path ? path.split(/[\\/]/).pop() || path : "");
   const wallpaperLabel = !wallpaper
@@ -415,7 +461,7 @@ export function SettingsView({
         {
           id: "look",
           name: "Appearance",
-          content: (
+          content: section === "look" && (
             <>
             {settings && (
               <section className="group">
@@ -427,38 +473,7 @@ export function SettingsView({
                     onChange={mode => change({ theme: (sceneOf(settings.theme) ?? "Riviera").toLowerCase() + (mode === "dark" ? "-dark" : "") })}
                   />
                 </h2>
-                <div className="scenery" role="radiogroup" aria-label="Scenery">
-                  {SCENES.map(name => {
-                    const id = name.toLowerCase() + (settings.theme.endsWith("-dark") ? "-dark" : "");
-                    const picked = themeOf(settings.theme) === id;
-                    return (
-                      <button key={name} role="radio" aria-checked={picked} data-theme={id} data-scene=""
-                        onClick={() => change({ theme: id })}>
-                        <span className="landscape" />
-                        <span>{name}{picked && <b>✓</b>}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-                <h2>Classic themes</h2>
-                <div className="themes" role="radiogroup" aria-label="Theme">
-                  {THEMES.map((t) => {
-                    const picked = themeOf(settings.theme) === t.id;
-                    return (
-                      <button key={t.id} type="button" role="radio" aria-checked={picked} data-theme={t.id} className="theme-card" onClick={() => change({ theme: t.id })}>
-                        <span className="theme-art" aria-hidden="true">
-                          <i className="mark" style={{ "--gem": "var(--gem-1)" } as CSSProperties} />
-                          <i className="mark" style={{ "--gem": "var(--gem-2)" } as CSSProperties} />
-                        </span>
-                        <span className="theme-text">
-                          <strong>{t.label}</strong>
-                          <span>{t.about}</span>
-                        </span>
-                        <span className="theme-picked">{picked ? "In use" : "Use"}</span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <ThemeChoices theme={settings.theme} pick={pickTheme} />
                 {themeOf(settings.theme) === "wallpaper" && (
                   <div className="wallpaper-bar">
                     <div className="wallpaper-swatches" aria-hidden="true">
@@ -538,8 +553,8 @@ export function SettingsView({
           name: "Usage",
           content: section === "usage" && <UsageSection accounts={accounts} museNameOf={museNameOf} />,
         },
-        { id: "skills", name: "Skills", content: skills, later: true },
-        { id: "meetings", name: "Meetings", content: meetings, later: true },
+        { id: "skills", name: "Skills", content: skills },
+        { id: "meetings", name: "Meetings", content: meetings },
         {
           id: "notifications",
           name: "Notifications",

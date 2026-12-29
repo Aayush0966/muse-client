@@ -70,7 +70,7 @@ export function TopBar({
   }, [settled]);
   useEffect(() => {
     setSettled(old => {
-      const running = tabs.filter(t => t.kind === "chat" && t.phase === "working" && old[t.account_id]);
+      const running = tabs.filter(t => t.kind === "chat" && (t.working || t.phase !== "idle") && old[t.account_id]);
       if (!running.length) return old;
       const next = { ...old };
       for (const tab of running) delete next[tab.account_id];
@@ -104,7 +104,7 @@ export function TopBar({
         <div className="muses">
           {accounts.map((a) => {
             const { chat, status } = museOf(a.id, tabs, approvals.some((r) => r.account === a.id));
-            const done = chat?.phase === "idle" && chat.signed_in && status.tone !== "wait" && status.tone !== "work" && !!settled[a.id];
+            const done = chat?.phase === "idle" && chat.signed_in && !status.tone && !!settled[a.id];
             const activity = done ? "Finished" : status.text;
             const name = chat?.muse_name || a.label;
             const hue = hueFor(accounts, a.id);
