@@ -53,6 +53,12 @@ const MEDIA_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
 const MEDIA_CACHE_MAX_ITEM: usize = 6 * 1024 * 1024;
 /// Minimum interval between streaming `delta.text_append` UI snapshots (~35 fps).
 const STREAM_PUBLISH_MS: u64 = 28;
+/// Event emitted to `main` whenever any account's Muse memory sync status changes.
+const MEMORY_CHANGED_EVENT: &str = "memory://changed";
+/// Maximum wait for Muse to confirm the one-time curated memory bootstrap.
+const MEMORY_SYNC_TIMEOUT: Duration = Duration::from_secs(120);
+/// Cooldown after a failed automatic memory bootstrap before auto-retrying on send.
+const MEMORY_AUTO_RETRY_COOLDOWN_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Default)]
 struct MediaCache {
@@ -61,15 +67,15 @@ struct MediaCache {
 }
 
 impl MediaCache {
-    fn get(&mut self, account: &str, route: &str) -> Option<Vec<u8>> {
+    fn get(&mut self, account: &str, route: &str) -> Option<Arc<[u8]>> {
         let pos = self.entries.iter().position(|(a, r, _)| a == account && r == route)?;
         let entry = self.entries.remove(pos)?;
-        let bytes = entry.2.to_vec();
+        let bytes = Arc::clone(&entry.2);
         self.entries.push_back(entry);
         Some(bytes)
     }
 
-    fn put(&mut self, account: &str, route: String, bytes: &[u8]) {
+    fn put(&mut self, account: &str, route: String, bytes: Arc<[u8]>) {
         if bytes.is_empty() || bytes.len() > MEDIA_CACHE_MAX_ITEM {
             return;
         }
@@ -85,9 +91,8 @@ impl MediaCache {
             };
             self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
         }
-        let shared: Arc<[u8]> = Arc::from(bytes);
-        self.total_bytes += shared.len();
-        self.entries.push_back((account.to_string(), route, shared));
+        self.total_bytes += bytes.len();
+        self.entries.push_back((account.to_string(), route, bytes));
     }
 
     fn clear_account(&mut self, account: &str) {
@@ -140,6 +145,37 @@ pub(crate) struct ChatTab {
     temporary: bool,
 }
 
+/// Compact Muse memory bootstrap state included on `View` (`chat://state`).
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub(crate) struct ViewMemorySync {
+    pub state: &'static str,
+    pub updated: bool,
+    pub updated_at_ms: Option<i64>,
+    pub error: Option<String>,
+}
+
+impl Default for ViewMemorySync {
+    fn default() -> Self {
+        Self { state: "not_synced", updated: false, updated_at_ms: None, error: None }
+    }
+}
+
+/// Full per-account Muse memory bootstrap status for Settings & chat controls.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub(crate) struct MemoryStatus {
+    pub account: String,
+    pub signed_in: bool,
+    /// "syncing" | "synced" | "outdated" | "failed" | "not_synced"
+    pub state: &'static str,
+    pub updated: bool,
+    pub outdated: bool,
+    pub syncing: bool,
+    pub spec_version: u32,
+    pub current_spec_version: u32,
+    pub updated_at_ms: Option<i64>,
+    pub last_error: Option<String>,
+}
+
 /// Everything the chat page draws.
 #[derive(Serialize, Clone, Default, PartialEq)]
 pub(crate) struct View {
@@ -179,8 +215,11 @@ pub(crate) struct View {
     tabs: Vec<ChatTab>,
     /// This chat is temporary: nothing of it is kept, and closing deletes it.
     temporary: bool,
+    /// Curated Muse memory bootstrap status for this account.
+    memory_sync: ViewMemorySync,
 }
 
+#[cfg(test)]
 impl View {
     /// Drafts can overlap. Include the whole mutable tail so a skipped
     /// intermediate frame never loses a chunk or changes message order.
@@ -283,12 +322,17 @@ struct Track {
     /// Chats currently running a voice-originated pill turn: ApprovalMode::All
     /// is capped via the voice seatbelt so destructive/desktop actions ask.
     voice_turns: HashSet<Option<String>>,
+    /// Cached VM id for this account (mirrors `chat.json` / `gateway.vm`).
+    vm: String,
+    /// True while a one-time curated Muse memory bootstrap turn is in flight.
+    syncing_memory: bool,
 }
 
 pub(crate) struct Account {
     id: String,
     gateway: tokio::sync::Mutex<Option<Gateway>>,
     deciding: tokio::sync::Mutex<()>,
+    memory_sync_lock: tokio::sync::Mutex<()>,
     track: Mutex<Track>,
     wake: Notify,
     stopped: AtomicBool,
@@ -396,6 +440,7 @@ fn account(app: &AppHandle, id: &str) -> Result<Arc<Account>> {
         return Ok(found.clone());
     }
     let memory: Memory = kept(id, "app.json");
+    let vm = saved(id).vm;
     let work_mode = apptools::work_mode(&memory, "main");
     // Presets picked before the last restart still hold.
     let approval_modes: HashMap<Option<String>, ApprovalMode> = memory
@@ -408,6 +453,7 @@ fn account(app: &AppHandle, id: &str) -> Result<Arc<Account>> {
         id: id.to_string(),
         gateway: Default::default(),
         deciding: Default::default(),
+        memory_sync_lock: Default::default(),
         track: Mutex::new(Track {
             view: View { account: id.to_string(), connection: "connecting", work_mode, approval_mode, ..View::default() },
             open: vec![None],
@@ -416,6 +462,7 @@ fn account(app: &AppHandle, id: &str) -> Result<Arc<Account>> {
             log: saved_activity(id),
             memory,
             approval_modes,
+            vm,
             ..Track::default()
         }),
         wake: Notify::new(),
@@ -509,6 +556,18 @@ impl Account {
             kept.vm = gateway.vm.clone();
             store(&self.id, &kept)?;
         }
+        let vm_changed = self
+            .change(|t| {
+                let changed = t.vm != gateway.vm;
+                if changed {
+                    t.vm = gateway.vm.clone();
+                }
+                changed
+            })
+            .unwrap_or(false);
+        if vm_changed {
+            emit_memory_changed(app);
+        }
         *slot = Some(gateway.clone());
         Ok(gateway)
     }
@@ -529,15 +588,61 @@ impl Account {
         .unwrap_or_default()
     }
 
-    /// The view with the live extras.
-    fn snapshot(&self, app: &AppHandle) -> View {
+    /// The view with the live extras. When `stream_only` is true, skips cloning
+    /// the immutable `done` message prefix so 35fps streaming frames only clone
+    /// the active tail.
+    fn snapshot_inner(&self, app: &AppHandle, stream_only: bool) -> View {
         let mut view = self
             .change(|t| {
-                let mut view = t.view.clone();
+                let prefix_len = if stream_only {
+                    t.view.messages.iter().take_while(|m| m.done).count()
+                } else {
+                    0
+                };
+                let mut view = if stream_only {
+                    let prefix = if prefix_len > 0 {
+                        let last = &t.view.messages[prefix_len - 1];
+                        Some((prefix_len, last.seq, last.id.clone()))
+                    } else {
+                        None
+                    };
+                    View {
+                        account: t.view.account.clone(),
+                        session: t.view.session.clone(),
+                        messages: t.view.messages[prefix_len..].to_vec(),
+                        prefix,
+                        approvals: t.view.approvals.clone(),
+                        approval_mode: t.view.approval_mode,
+                        work_mode: t.view.work_mode,
+                        app_tools: t.view.app_tools,
+                        connection: t.view.connection,
+                        error: t.view.error.clone(),
+                        name: t.view.name.clone(),
+                        avatar: t.view.avatar.clone(),
+                        working: t.view.working,
+                        phase: t.view.phase,
+                        working_since_ms: t.view.working_since_ms,
+                        more: t.view.more,
+                        status: None,
+                        activity: Vec::new(),
+                        local: Vec::new(),
+                        tabs: Vec::new(),
+                        temporary: false,
+                        memory_sync: ViewMemorySync::default(),
+                    }
+                } else {
+                    t.view.clone()
+                };
                 let key = apptools::key(view.session.as_deref());
                 let now = Instant::now();
                 let now_ms = ops::now_ms();
-                progress::merge_drafts(&mut view.messages, &t.drafts, &view.session, |at| before_stop(t, &key, at));
+                progress::merge_drafts_with_prefix(
+                    &t.view.messages[..prefix_len],
+                    &mut view.messages,
+                    &t.drafts,
+                    &view.session,
+                    |at| before_stop(t, &key, at),
+                );
                 let mine: Vec<&Activity> = t.log.iter().filter(|a| a.session == view.session).collect();
                 view.activity = mine[mine.len().saturating_sub(SHOWN_ACTIVITY)..].iter().map(|a| (*a).clone()).collect();
                 view.tabs = tabs(t, now);
@@ -575,12 +680,19 @@ impl Account {
                         })
                 };
                 view.temporary = view.session.as_ref().is_some_and(|s| t.temp.contains(s));
+                let mem_status = memory_status_from(&self.id, true, &t.vm, &t.memory.memory_sync, t.syncing_memory);
+                view.memory_sync = view_memory_sync(&mem_status);
                 view
             })
             .unwrap_or_default();
         view.app_tools = crate::agents::settings(app).app_tools;
         view.local = crate::approvals::local_for(app, &self.id);
         view
+    }
+
+    /// The view with the live extras.
+    fn snapshot(&self, app: &AppHandle) -> View {
+        self.snapshot_inner(app, false)
     }
 
     fn publish(&self, app: &AppHandle) {
@@ -629,7 +741,7 @@ impl Account {
         }
         let label = crate::webview_label(&self.id);
         if app.get_webview(&label).is_some() {
-            let view = self.snapshot(app).stream_frame();
+            let view = self.snapshot_inner(app, true);
             let _ = app.emit_to(EventTarget::webview(label), "chat://state", view);
         }
     }
@@ -1862,6 +1974,372 @@ async fn sync_context(app: &AppHandle, account: &Account) {
     }
 }
 
+fn emit_memory_changed(app: &AppHandle) {
+    let _ = app.emit_to(EventTarget::webview("main"), MEMORY_CHANGED_EVENT, ());
+}
+
+fn memory_status_from(
+    account: &str,
+    is_signed_in: bool,
+    vm: &str,
+    sync: &apptools::MemorySync,
+    syncing: bool,
+) -> MemoryStatus {
+    let syncing = is_signed_in && syncing;
+    let updated = is_signed_in && sync.is_current(vm);
+    let outdated = is_signed_in && sync.is_outdated(vm);
+    let last_error = if is_signed_in { sync.last_error.clone() } else { None };
+    let state = if syncing {
+        "syncing"
+    } else if updated {
+        "synced"
+    } else if outdated {
+        "outdated"
+    } else if last_error.is_some() {
+        "failed"
+    } else {
+        "not_synced"
+    };
+    MemoryStatus {
+        account: account.to_string(),
+        signed_in: is_signed_in,
+        state,
+        updated,
+        outdated,
+        syncing,
+        spec_version: sync.spec_version,
+        current_spec_version: apptools::MEMORY_SPEC_VERSION,
+        updated_at_ms: sync.updated_at_ms,
+        last_error,
+    }
+}
+
+fn view_memory_sync(status: &MemoryStatus) -> ViewMemorySync {
+    ViewMemorySync {
+        state: status.state,
+        updated: status.updated,
+        updated_at_ms: status.updated_at_ms,
+        error: status.last_error.clone(),
+    }
+}
+
+fn account_memory_status(account: &Account) -> MemoryStatus {
+    let signed = signed_in(&account.id);
+    account
+        .change(|t| {
+            let vm = if t.vm.is_empty() { saved(&account.id).vm } else { t.vm.clone() };
+            memory_status_from(&account.id, signed, &vm, &t.memory.memory_sync, t.syncing_memory)
+        })
+        .unwrap_or_else(|| {
+            let mem: Memory = kept(&account.id, "app.json");
+            let vm = saved(&account.id).vm;
+            memory_status_from(&account.id, signed, &vm, &mem.memory_sync, false)
+        })
+}
+
+fn memory_status_of(app: &AppHandle, id: &str) -> MemoryStatus {
+    let id = crate::sanitize_id(id);
+    if let Some(acct) = existing(app, &id) {
+        return account_memory_status(&acct);
+    }
+    let signed = signed_in(&id);
+    let mem: Memory = kept(&id, "app.json");
+    let vm = saved(&id).vm;
+    memory_status_from(&id, signed, &vm, &mem.memory_sync, false)
+}
+
+fn auto_sync_due(sync: &apptools::MemorySync, current_vm: &str, now_ms: i64) -> bool {
+    if sync.is_current(current_vm) {
+        return false;
+    }
+    sync.last_attempt_ms
+        .is_none_or(|at| now_ms.saturating_sub(at) >= MEMORY_AUTO_RETRY_COOLDOWN_MS)
+}
+
+/// Send the curated memory bootstrap prompt to an ephemeral side chat and wait
+/// for Muse to finish saving to memory and reply. Fast-paths immediately once
+/// a finalized reply confirms `ADDED`; otherwise waits through internal tool
+/// calls and settles briefly after Muse goes idle.
+async fn await_memory_sync_reply(
+    gateway: &Gateway,
+    node_id: &str,
+    session: &str,
+    prompt: &str,
+    wait: Duration,
+) -> std::result::Result<String, String> {
+    let mut live = gateway
+        .open("chat.subscribe", &json!({"capabilities": ["chat_cancel", "delta_stream"]}))
+        .ok();
+    let items = ops::items(gateway, prompt, &[]).await.map_err(text)?;
+    let baseline = ops::send(gateway, node_id, Some(session), items, None)
+        .await
+        .map_err(text)?;
+    let end = Instant::now() + wait;
+    let mut next_poll = tokio::time::Instant::now() + Duration::from_millis(600);
+    let mut agent_busy = false;
+    let mut running_tools: HashSet<String> = HashSet::new();
+    let mut settled: Option<(usize, Instant)> = None;
+
+    while Instant::now() < end {
+        let mut check_now = false;
+        tokio::select! {
+            biased;
+            record = next_live(&mut live) => match record {
+                Ok(Some(record)) => {
+                    let payload = &record["payload"];
+                    let ev = record["event"].as_str().unwrap_or("");
+                    let for_me = payload["session_id"].as_str() == Some(session)
+                        || record["session_id"].as_str() == Some(session);
+                    if for_me {
+                        match ev {
+                            "agent.status" | "task.status" => {
+                                let mut st = None;
+                                let mut dummy = Vec::new();
+                                progress::apply_in(&record, Some(session.to_string()), ops::now_ms(), &mut st, &mut dummy);
+                                if let Some(status) = st {
+                                    agent_busy = status.busy;
+                                    if !status.busy {
+                                        running_tools.clear();
+                                        check_now = true;
+                                    }
+                                }
+                            }
+                            "delta.tool_start" => {
+                                if let Some(tid) = payload["tool_id"].as_str().or_else(|| payload["message_id"].as_str()) {
+                                    running_tools.insert(tid.to_string());
+                                }
+                                settled = None;
+                            }
+                            "delta.tool_done" => {
+                                if let Some(tid) = payload["tool_id"].as_str().or_else(|| payload["message_id"].as_str()) {
+                                    running_tools.remove(tid);
+                                }
+                            }
+                            "delta.message_done" | "message.assistant" => {
+                                check_now = true;
+                            }
+                            _ => {}
+                        }
+                    } else if ev == "sessions.updated" {
+                        check_now = true;
+                    }
+                }
+                _ => {
+                    live = None;
+                }
+            },
+            _ = tokio::time::sleep_until(next_poll) => {
+                check_now = true;
+            }
+        }
+        if !check_now {
+            continue;
+        }
+        next_poll = tokio::time::Instant::now() + Duration::from_millis(800);
+        let (messages, _) = ops::history(gateway, Some(session), 15).await.map_err(text)?;
+        let replies: Vec<&str> = messages
+            .iter()
+            .filter(|m| chat::is_reply(m, baseline))
+            .map(|m| m.text.as_str())
+            .collect();
+        if !replies.is_empty() {
+            let joined = replies.join("\n\n");
+            if apptools::is_memory_confirmed(&joined) {
+                return Ok(joined);
+            }
+        }
+        let writing = messages
+            .iter()
+            .any(|m| m.role == "assistant" && m.seq > baseline && !m.done);
+        if !replies.is_empty() && !writing && !agent_busy && running_tools.is_empty() {
+            match settled {
+                Some((count, since)) if count == replies.len() && since.elapsed() >= Duration::from_secs(5) => {
+                    return Ok(replies.join("\n\n"));
+                }
+                Some((count, _)) if count == replies.len() => {}
+                _ => settled = Some((replies.len(), Instant::now())),
+            }
+        } else {
+            settled = None;
+        }
+    }
+    Err(format!("Muse did not confirm memory update within {} seconds", wait.as_secs()))
+}
+
+/// Run the curated one-time Muse memory bootstrap in an ephemeral setup chat.
+/// Serialized per account via `memory_sync_lock`. Always deletes the ephemeral
+/// session on every exit path and broadcasts status updates to Settings & chat.
+async fn sync_memory_now(
+    app: &AppHandle,
+    account: &Account,
+    force: bool,
+) -> std::result::Result<MemoryStatus, String> {
+    let _guard = account.memory_sync_lock.lock().await;
+    if !force {
+        let already = account
+            .change(|t| t.memory.memory_sync.is_current(&t.vm))
+            .unwrap_or(false);
+        if already {
+            return Ok(account_memory_status(account));
+        }
+    }
+
+    account.change(|t| {
+        t.syncing_memory = true;
+    });
+    emit_memory_changed(app);
+    account.publish(app);
+
+    let outcome: std::result::Result<(), String> = async {
+        let gateway = account.gateway(app).await.map_err(text)?;
+        let vm = gateway.vm.clone();
+        if !force {
+            let already = account
+                .change(|t| t.memory.memory_sync.is_current(&vm))
+                .unwrap_or(false);
+            if already {
+                return Ok(());
+            }
+        }
+        if crate::agents::settings(app).app_tools {
+            sync_context(app, account).await;
+        }
+
+        let sid = ops::new_session(&gateway).await.map_err(text)?;
+        let _ = ops::rename_session(&gateway, &sid, "Muse client setup").await;
+
+        // Track immediately in temp.json so a crash mid-sync cleans it up on next start.
+        let temp_list = account
+            .change(|t| {
+                t.temp.insert(sid.clone());
+                t.temp.iter().cloned().collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        keep(&account.id, "temp.json", &temp_list);
+
+        let has_relay = crate::relay::skill_url(&account.id).is_some();
+        let prompt = apptools::memory_bootstrap_prompt(has_relay);
+        let prompt_hash = apptools::fingerprint(&prompt);
+        let node_id = saved(&account.id).node_id;
+
+        let reply_result =
+            await_memory_sync_reply(&gateway, &node_id, &sid, &prompt, MEMORY_SYNC_TIMEOUT).await;
+
+        // Always delete the ephemeral setup session and clear all transient traces.
+        // If remote deletion fails, retain `sid` in `temp.json` so next startup retries cleanup.
+        let deleted = ops::delete_session(&gateway, &sid).await.is_ok();
+        let mut temp_after = account
+            .change(|t| {
+                let key = apptools::key(Some(&sid));
+                t.temp.remove(&sid);
+                t.statuses.remove(&key);
+                t.working_since.remove(&key);
+                t.drafts.retain(|d| d.session.as_deref() != Some(sid.as_str()));
+                t.log.retain(|a| a.session.as_deref() != Some(sid.as_str()));
+                t.temp.iter().cloned().collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if !deleted && !temp_after.contains(&sid) {
+            temp_after.push(sid.clone());
+        }
+        if !account.stopped.load(Ordering::Relaxed) {
+            keep(&account.id, "temp.json", &temp_after);
+        }
+
+        if account.stopped.load(Ordering::Relaxed) {
+            return Err("Account stopped during memory sync".into());
+        }
+
+        let now_ms = ops::now_ms();
+        match reply_result {
+            Ok(reply) if apptools::is_memory_confirmed(&reply) => {
+                account.change(|t| {
+                    t.memory.memory_sync = apptools::MemorySync {
+                        updated: true,
+                        spec_version: apptools::MEMORY_SPEC_VERSION,
+                        prompt_hash,
+                        vm,
+                        updated_at_ms: Some(now_ms),
+                        last_error: None,
+                        last_attempt_ms: None,
+                    };
+                });
+                Ok(())
+            }
+            Ok(reply) => {
+                let preview = progress::short_to(&reply, 120);
+                let reason = if preview.is_empty() {
+                    format!("Muse did not confirm with {}", apptools::MEMORY_CONFIRM_TOKEN)
+                } else {
+                    format!("Muse did not confirm with {} (replied: {preview})", apptools::MEMORY_CONFIRM_TOKEN)
+                };
+                account.change(|t| {
+                    if !t.memory.memory_sync.is_current(&vm) {
+                        t.memory.memory_sync.updated = false;
+                    }
+                    t.memory.memory_sync.last_error = Some(reason.clone());
+                    t.memory.memory_sync.last_attempt_ms = Some(now_ms);
+                });
+                Err(reason)
+            }
+            Err(reason) => {
+                account.change(|t| {
+                    if !t.memory.memory_sync.is_current(&vm) {
+                        t.memory.memory_sync.updated = false;
+                    }
+                    t.memory.memory_sync.last_error = Some(reason.clone());
+                    t.memory.memory_sync.last_attempt_ms = Some(now_ms);
+                });
+                Err(reason)
+            }
+        }
+    }
+    .await;
+
+    let stopped = account.stopped.load(Ordering::Relaxed);
+    if !stopped {
+        if let Err(ref reason) = outcome {
+            // Record gateway/session setup errors that happened before reply evaluation.
+            let now_ms = ops::now_ms();
+            account.change(|t| {
+                if t.memory.memory_sync.last_error.as_deref() != Some(reason.as_str()) {
+                    if !t.memory.memory_sync.is_current(&t.vm) {
+                        t.memory.memory_sync.updated = false;
+                    }
+                    t.memory.memory_sync.last_error = Some(reason.clone());
+                    t.memory.memory_sync.last_attempt_ms = Some(now_ms);
+                }
+            });
+        }
+    }
+
+    account.change(|t| {
+        t.syncing_memory = false;
+    });
+    if !stopped {
+        account.persist();
+        emit_memory_changed(app);
+        account.publish(app);
+    }
+
+    outcome.map(|()| account_memory_status(account))
+}
+
+/// Auto-trigger the one-time curated memory bootstrap before sending a user
+/// message when needed (respecting failure cooldown). Always fails open so
+/// the user is never blocked from chatting.
+async fn ensure_memory_synced_before_send(app: &AppHandle, account: &Account) {
+    let should_sync = account
+        .change(|t| auto_sync_due(&t.memory.memory_sync, &t.vm, ops::now_ms()))
+        .unwrap_or(false);
+    if !should_sync {
+        return;
+    }
+    if let Err(err) = sync_memory_now(app, account, false).await {
+        crate::debug::error(&format!("Muse memory auto-sync failed (continuing send): {err}"));
+    }
+}
+
 /// Keep "something changed" even when no message is new.
 fn fresh_or_marker(fresh: Vec<Message>) -> Vec<Message> {
     if fresh.is_empty() { vec![Message::default()] } else { fresh }
@@ -2222,6 +2700,7 @@ async fn send_with_opts(
     let account = account(app, id)?;
     let session = account.view().session;
     let gateway = account.gateway(app).await?;
+    ensure_memory_synced_before_send(app, &account).await;
     install_mentioned(app, &account, &gateway, mentions).await?;
     let add = |full: &mut String, block: &str| {
         if !block.is_empty() {
@@ -2232,7 +2711,8 @@ async fn send_with_opts(
         }
     };
     add(&mut full, &apptools::mentions(mentions));
-    // Keep the full tool catalogue in the skill and send current access per turn.
+    // Instructions live in Muse's persistent memory (bootstrapped once) and
+    // `.agents/skills/muse-client-app/SKILL.md`. Send ONLY `[W]` or `[C]` per turn.
     let key = apptools::key(session.as_deref());
     let work = if force_work {
         account.change(|t| {
@@ -2245,7 +2725,8 @@ async fn send_with_opts(
     } else {
         account.change(|t| apptools::work_mode(&t.memory, &key)).unwrap_or(false)
     };
-    add(&mut full, &apptools::mode_note(work, crate::agents::settings(app).app_tools));
+    let effective_work = work && crate::agents::settings(app).app_tools;
+    add(&mut full, apptools::marker(effective_work));
     let started_ms = ops::now_ms();
     let items = ops::items(&gateway, &full, uploads).await?;
     let baseline = ops::send(&gateway, &saved(id).node_id, session.as_deref(), items, in_reply_to).await?;
@@ -2949,18 +3430,27 @@ async fn clear_temp(app: AppHandle, account: Arc<Account>) {
     let Ok(gateway) = account.gateway(&app).await else { return };
     let mut failed = Vec::new();
     for session in left {
+        // Skip sessions actively owned by this run (e.g. a live temporary chat
+        // or an in-flight memory setup chat created before clear_temp ran).
+        if account.change(|t| t.temp.contains(&session)) == Some(true) {
+            continue;
+        }
         if ops::delete_session(&gateway, &session).await.is_err() {
             failed.push(session);
         } else {
             for page in crate::pages::all(&app).iter().filter(|p| p.belongs_to(&account.id, Some(&session))) {
-        let _ = crate::pages::close(&app, &page.id);
-    }
-    crate::widgets::forget_chat(&account.id, &session);
+                let _ = crate::pages::close(&app, &page.id);
+            }
+            crate::widgets::forget_chat(&account.id, &session);
         }
     }
-    // Chats made since this run began are still open: keep them listed too.
+    // Chats made since this run began are still open: keep them listed too (deduped).
     let open_now: Vec<String> = account.change(|t| t.temp.iter().cloned().collect()).unwrap_or_default();
-    failed.extend(open_now);
+    for session in open_now {
+        if !failed.contains(&session) {
+            failed.push(session);
+        }
+    }
     keep(&account.id, "temp.json", &failed);
 }
 
@@ -3303,7 +3793,7 @@ pub(crate) async fn chat_always_allow(app: AppHandle, webview: tauri::Webview, a
     Ok(target)
 }
 
-async fn fetch(app: &AppHandle, id: &str, path: &str) -> std::result::Result<Vec<u8>, String> {
+async fn fetch(app: &AppHandle, id: &str, path: &str) -> std::result::Result<Arc<[u8]>, String> {
     let trimmed = path.trim();
     if trimmed.starts_with("local://") || trimmed.starts_with("file://") {
         let app = app.clone();
@@ -3311,7 +3801,7 @@ async fn fetch(app: &AppHandle, id: &str, path: &str) -> std::result::Result<Vec
         return tauri::async_runtime::spawn_blocking(move || crate::computer::read_local_media(&app, &raw))
             .await
             .map_err(|e| e.to_string())?
-            .map(|(_, bytes)| bytes);
+            .map(|(_, bytes)| Arc::<[u8]>::from(bytes));
     }
     let media = chat::media_path(trimmed).ok_or("that is not a file on Muse's computer")?;
     if let Ok(mut cache) = media_cache().lock() {
@@ -3319,13 +3809,20 @@ async fn fetch(app: &AppHandle, id: &str, path: &str) -> std::result::Result<Vec
             return Ok(hit);
         }
     }
-    let bytes = connected(app, id).await.map_err(text)?.media(media.clone()).await.map_err(text)?;
+    let bytes: Arc<[u8]> = Arc::from(
+        connected(app, id)
+            .await
+            .map_err(text)?
+            .media(media.clone())
+            .await
+            .map_err(text)?,
+    );
     let in_temp = existing(app, id)
         .and_then(|a| a.change(|t| t.view.session.as_ref().is_some_and(|s| t.temp.contains(s))))
         .unwrap_or(false);
     if !in_temp {
         if let Ok(mut cache) = media_cache().lock() {
-            cache.put(id, media, &bytes);
+            cache.put(id, media, Arc::clone(&bytes));
         }
     }
     Ok(bytes)
@@ -3338,7 +3835,8 @@ pub(crate) async fn chat_file(
     webview: tauri::Webview,
     path: String,
 ) -> std::result::Result<tauri::ipc::Response, String> {
-    Ok(tauri::ipc::Response::new(fetch(&app, &own(&webview)?, &path).await?))
+    let bytes = fetch(&app, &own(&webview)?, &path).await?;
+    Ok(tauri::ipc::Response::new(bytes.to_vec()))
 }
 
 /// A file in pieces, as they arrive. Returns how many there were: the last
@@ -3764,6 +4262,65 @@ pub(crate) async fn muse_usage(account: String) -> std::result::Result<super::us
     Ok(usage)
 }
 
+/// Curated Muse memory bootstrap status for one or more accounts.
+#[tauri::command]
+pub(crate) fn muse_memory_status(
+    app: AppHandle,
+    webview: tauri::Webview,
+    accounts: Vec<String>,
+) -> std::result::Result<Vec<MemoryStatus>, String> {
+    if webview.label() == "main" {
+        return Ok(accounts.iter().map(|id| memory_status_of(&app, id)).collect());
+    }
+    let id = own(&webview)?;
+    Ok(vec![memory_status_of(&app, &id)])
+}
+
+/// Manually trigger (or re-run) the curated Muse memory bootstrap for an account.
+#[tauri::command]
+pub(crate) async fn muse_memory_sync(
+    app: AppHandle,
+    webview: tauri::Webview,
+    account: String,
+    force: Option<bool>,
+) -> std::result::Result<MemoryStatus, String> {
+    let id = if webview.label() == "main" {
+        crate::sanitize_id(&account)
+    } else {
+        let mine = own(&webview)?;
+        if !account.trim().is_empty() && crate::sanitize_id(&account) != mine {
+            return Err("only the account's own chat may sync its memory".into());
+        }
+        mine
+    };
+    let acct = self::account(&app, &id).map_err(text)?;
+    sync_memory_now(&app, &acct, force.unwrap_or(true)).await
+}
+
+/// Clear stored Muse memory sync status for an account so the next prompt auto-syncs again.
+#[tauri::command]
+pub(crate) fn muse_memory_reset(app: AppHandle, account: String) -> std::result::Result<MemoryStatus, String> {
+    let id = crate::sanitize_id(&account);
+    if let Some(acct) = existing(&app, &id) {
+        let _guard = acct
+            .memory_sync_lock
+            .try_lock()
+            .map_err(|_| "Memory sync is currently in progress for this account.".to_string())?;
+        acct.change(|t| {
+            t.memory.memory_sync = apptools::MemorySync::default();
+        });
+        acct.persist();
+        emit_memory_changed(&app);
+        acct.publish(&app);
+        return Ok(account_memory_status(&acct));
+    }
+    let mut mem: Memory = kept(&id, "app.json");
+    mem.memory_sync = apptools::MemorySync::default();
+    keep(&id, "app.json", &mem);
+    emit_memory_changed(&app);
+    Ok(memory_status_of(&app, &id))
+}
+
 /// Open the muse.ai sign-in window for an account.
 #[tauri::command]
 pub(crate) async fn sign_in_web(app: AppHandle, account: String) -> std::result::Result<(), String> {
@@ -3993,8 +4550,9 @@ pub(crate) fn pill_accounts(app: &AppHandle) -> (Option<String>, Vec<(String, St
 
 /// Send a pill prompt into its own dedicated Work-mode pill session (creating
 /// one on the first utterance of a new pill session, or reusing
-/// `existing_session` for follow-ups during the same awake session). Injects
-/// the crisp `<muse-app-mode>` pill directive alongside `[W]`.
+/// `existing_session` for follow-ups during the same awake session). Appends
+/// only the minimal `[W]\n[P]` (or `[C]\n[P]` when app tools are disabled)
+/// marker — zero instruction prose.
 /// Returns `(session_id, baseline_seq, started_ms, full_sent_text)`.
 pub(crate) async fn pill_send(
     app: &AppHandle,
@@ -4011,6 +4569,7 @@ pub(crate) async fn pill_send(
     }
     let account = account(app, id).map_err(self::text)?;
     let gateway = account.gateway(app).await.map_err(self::text)?;
+    ensure_memory_synced_before_send(app, &account).await;
 
     let (session_id, title) = match existing_session.map(str::trim).filter(|s| !s.is_empty()) {
         Some(sid) => (sid.to_string(), String::new()),
@@ -4024,13 +4583,8 @@ pub(crate) async fn pill_send(
 
     account.change(|t| register_pill_session(t, session_id.clone(), title));
 
-    let full = format!(
-        "{trimmed}\n\n{}\n{}\n{}\n\n{}",
-        chat::MODE_OPEN,
-        apptools::PILL_DIRECTIVE,
-        chat::MODE_CLOSE,
-        apptools::mode_note(true, crate::agents::settings(app).app_tools),
-    );
+    let effective_work = crate::agents::settings(app).app_tools;
+    let full = format!("{trimmed}\n\n{}", apptools::pill_marker(effective_work));
     let started_ms = ops::now_ms();
     let items = ops::items(&gateway, &full, &[]).await.map_err(self::text)?;
     let baseline = ops::send(&gateway, &saved(id).node_id, Some(&session_id), items, None)
@@ -4228,9 +4782,13 @@ pub(crate) async fn adopt(
         return Err(format!("That is the same Muse as {other}. Sign in as a different one."));
     }
     stop(app, id);
-    // A different Muse brings its own picture.
+    // A different Muse brings its own picture and needs a fresh memory bootstrap.
     if saved(id).vm != vm {
         let _ = std::fs::remove_file(avatar_file(id));
+        let mut memory: Memory = kept(id, "app.json");
+        memory.memory_sync = apptools::MemorySync::default();
+        memory.context.clear();
+        keep(id, "app.json", &memory);
     }
     login::save(&cookie_file(id), &jar).map_err(text)?;
     let mut next = saved(id);
@@ -4250,6 +4808,7 @@ pub(crate) async fn adopt(
 fn login_changed(app: &AppHandle, id: &str) {
     let _ = app.emit_to(EventTarget::webview(crate::webview_label(id)), "chat://signin", Value::Null);
     let _ = app.emit_to(EventTarget::webview("main"), "login://changed", Value::Null);
+    emit_memory_changed(app);
     crate::tabs::changed(app);
     crate::pill::sync_accounts(app);
 }
@@ -5115,22 +5674,82 @@ mod tests {
     #[test]
     fn media_cache_evicts_lru_and_clears_account() {
         let mut cache = MediaCache::default();
-        let chunk = vec![7u8; MEDIA_CACHE_MAX_BYTES / 4];
-        cache.put("a", "/media/raw/1".into(), &chunk);
-        cache.put("a", "/media/raw/2".into(), &chunk);
-        cache.put("b", "/media/raw/3".into(), &chunk);
-        cache.put("b", "/media/raw/4".into(), &chunk);
+        let chunk: Arc<[u8]> = Arc::from(vec![7u8; MEDIA_CACHE_MAX_BYTES / 4]);
+        cache.put("a", "/media/raw/1".into(), Arc::clone(&chunk));
+        cache.put("a", "/media/raw/2".into(), Arc::clone(&chunk));
+        cache.put("b", "/media/raw/3".into(), Arc::clone(&chunk));
+        cache.put("b", "/media/raw/4".into(), Arc::clone(&chunk));
         assert_eq!(cache.total_bytes, MEDIA_CACHE_MAX_BYTES);
         // Touch /media/raw/1 so /media/raw/2 becomes LRU.
         assert_eq!(cache.get("a", "/media/raw/1").unwrap().len(), chunk.len());
-        cache.put("a", "/media/raw/5".into(), &chunk);
+        cache.put("a", "/media/raw/5".into(), Arc::clone(&chunk));
         assert!(cache.get("a", "/media/raw/2").is_none());
         assert!(cache.get("a", "/media/raw/1").is_some());
         // Oversized items (> 6 MiB) are skipped without evicting existing items.
-        cache.put("a", "/media/raw/huge".into(), &vec![1u8; MEDIA_CACHE_MAX_ITEM + 1]);
+        cache.put("a", "/media/raw/huge".into(), Arc::from(vec![1u8; MEDIA_CACHE_MAX_ITEM + 1]));
         assert!(cache.get("a", "/media/raw/huge").is_none());
         cache.clear_account("a");
         assert!(cache.get("a", "/media/raw/1").is_none());
         assert!(cache.get("b", "/media/raw/3").is_some());
+    }
+
+    #[test]
+    fn memory_status_precedence_and_auto_sync_cooldown() {
+        let now = 1_000_000_000;
+        let mut sync = apptools::MemorySync::default();
+
+        // Not synced initially.
+        let s = memory_status_from("acc", true, "vm-1", &sync, false);
+        assert_eq!(s.state, "not_synced");
+        assert!(!s.updated && !s.outdated && !s.syncing);
+        assert!(auto_sync_due(&sync, "vm-1", now));
+
+        // Failed attempt sets "failed" and enforces cooldown.
+        sync.last_error = Some("timeout".into());
+        sync.last_attempt_ms = Some(now);
+        let s = memory_status_from("acc", true, "vm-1", &sync, false);
+        assert_eq!(s.state, "failed");
+        assert_eq!(s.last_error.as_deref(), Some("timeout"));
+        assert!(!auto_sync_due(&sync, "vm-1", now + MEMORY_AUTO_RETRY_COOLDOWN_MS - 1));
+        assert!(auto_sync_due(&sync, "vm-1", now + MEMORY_AUTO_RETRY_COOLDOWN_MS));
+
+        // Signed-out account with a prior error reports "not_synced" and no error.
+        let s_out = memory_status_from("acc", false, "vm-1", &sync, false);
+        assert_eq!(s_out.state, "not_synced");
+        assert!(!s_out.signed_in && !s_out.updated && !s_out.outdated && !s_out.syncing);
+        assert_eq!(s_out.last_error, None);
+
+        // Syncing overrides every other state.
+        let s = memory_status_from("acc", true, "vm-1", &sync, true);
+        assert_eq!(s.state, "syncing");
+        assert!(s.syncing);
+
+        // Current confirmed sync -> "synced" and auto_sync_due is false.
+        sync = apptools::MemorySync {
+            updated: true,
+            spec_version: apptools::MEMORY_SPEC_VERSION,
+            prompt_hash: "abc".into(),
+            vm: "vm-1".into(),
+            updated_at_ms: Some(now),
+            last_error: None,
+            last_attempt_ms: None,
+        };
+        let s = memory_status_from("acc", true, "vm-1", &sync, false);
+        assert_eq!(s.state, "synced");
+        assert!(s.updated && !s.outdated);
+        assert!(!auto_sync_due(&sync, "vm-1", now));
+        assert_eq!(view_memory_sync(&s).state, "synced");
+
+        // Different VM or older spec_version -> "outdated" and auto_sync_due is true.
+        let s_vm = memory_status_from("acc", true, "vm-2", &sync, false);
+        assert_eq!(s_vm.state, "outdated");
+        assert!(!s_vm.updated && s_vm.outdated);
+        assert!(auto_sync_due(&sync, "vm-2", now));
+
+        sync.spec_version = apptools::MEMORY_SPEC_VERSION.saturating_sub(1);
+        let s_old = memory_status_from("acc", true, "vm-1", &sync, false);
+        assert_eq!(s_old.state, "outdated");
+        assert!(!s_old.updated && s_old.outdated);
+        assert!(auto_sync_due(&sync, "vm-1", now));
     }
 }

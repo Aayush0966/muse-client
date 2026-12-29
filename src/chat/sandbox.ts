@@ -347,6 +347,30 @@ type Heard = {
 const live = new Set<Live>();
 const heights = new Map<string, number>();
 let root: Element | null = null;
+const frameWatchers = new WeakMap<Element, (near: boolean) => void>();
+const sharedObservers = new Map<Element | null, IntersectionObserver>();
+
+function observerFor(obsRoot: Element | null): IntersectionObserver {
+  let obs = sharedObservers.get(obsRoot);
+  if (!obs) {
+    obs = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const cb = frameWatchers.get(entry.target);
+          if (!cb) {
+            obs!.unobserve(entry.target);
+            continue;
+          }
+          cb(entry.isIntersecting);
+        }
+      },
+      { root: obsRoot, rootMargin: "480px 0px" },
+    );
+    sharedObservers.set(obsRoot, obs);
+  }
+  return obs;
+}
+
 /** The scrolling element frames are in, so they start before they show. */
 export function framesIn(scroller: Element) {
   root = scroller;
@@ -567,6 +591,10 @@ export function liveFrame(opts: FrameOptions): LiveFrameEl {
       live.delete(me);
       if (one === me) one = null;
       frame.remove();
+      if (!wrap.isConnected) {
+        frameWatchers.delete(wrap);
+        obs.unobserve(wrap);
+      }
     };
     const me: Live = { frame, heard, stop, park: stop, wrap, near: true, pinned: !!opts.fill, left: 0 };
     // A loader that never answers did not load: once more, then say so.
@@ -588,23 +616,21 @@ export function liveFrame(opts: FrameOptions): LiveFrameEl {
   wrap.reload = () => start();
 
   // Started a little before it comes into view, so it is there by then.
-  const watcher = new IntersectionObserver(
-    (entries) => {
-      if (!wrap.isConnected) {
-        watcher.disconnect();
-        one?.stop();
-        return;
-      }
-      const near = entries[entries.length - 1].isIntersecting;
-      if (one) {
-        one.near = near;
-        one.left = near ? 0 : Date.now();
-        if (!near) tidyFrames();
-      } else if (near && !box.querySelector(".widget-note")) start();
-    },
-    { root: opts.fill ? null : root, rootMargin: "480px 0px" },
-  );
-  watcher.observe(wrap);
+  const obs = observerFor(opts.fill ? null : root);
+  frameWatchers.set(wrap, (near) => {
+    if (!wrap.isConnected) {
+      frameWatchers.delete(wrap);
+      obs.unobserve(wrap);
+      one?.stop();
+      return;
+    }
+    if (one) {
+      one.near = near;
+      one.left = near ? 0 : Date.now();
+      if (!near) tidyFrames();
+    } else if (near && !box.querySelector(".widget-note")) start();
+  });
+  obs.observe(wrap);
   return wrap;
 }
 

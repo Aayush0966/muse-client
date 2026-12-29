@@ -144,9 +144,10 @@ export default function App() {
   // clicks and keys until they press "Take over" (src-tauri/src/tabs.rs).
   const veiled = useRef(new Set<string>());
   useEffect(() => {
+    const existing = new Set(tabs.map((t) => t.tab_id));
     const want = new Set(tabs.filter((t) => t.kind === "page" && t.working && !t.takeover && !t.asleep).map((t) => t.tab_id));
     for (const id of want) if (!veiled.current.has(id)) void invoke("veil_tab", { tabId: id, on: true }).catch(console.error);
-    for (const id of veiled.current) if (!want.has(id)) void invoke("veil_tab", { tabId: id, on: false }).catch(console.error);
+    for (const id of veiled.current) if (!want.has(id) && existing.has(id)) void invoke("veil_tab", { tabId: id, on: false }).catch(console.error);
     veiled.current = want;
   }, [tabs]);
   const tabFrame = useRef(0);
@@ -286,34 +287,36 @@ export default function App() {
   });
 
   // Ctrl+K and Ctrl+1..9 come from Rust on Linux; this covers other systems.
-  useEffect(() => {
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && view !== "now" && view !== "chat" && !palette) {
-        setView("chat");
-        return;
-      }
-      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
-      if (e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setPalette((open) => !open);
-      } else if (e.key.toLowerCase() === "m" && e.isTrusted && !e.repeat) {
-        e.preventDefault();
-        setPalette(false);
-        void invoke("toggle_chat_mic", { account: activeId }).catch(console.error);
-      } else if (e.key.toLowerCase() === "w" && view === "chat" && shown?.kind === "page") {
-        e.preventDefault();
-        void invoke("close_tab", { tabId: shown.tab_id }).catch(console.error);
-      } else if (/^[1-9]$/.test(e.key) && accounts[Number(e.key) - 1]) {
-        e.preventDefault();
-        switchTo(accounts[Number(e.key) - 1].id);
-      } else if (e.key === "Tab") {
-        e.preventDefault();
-        newTab(activeId);
-      }
+  const onKeyDownRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  onKeyDownRef.current = (e: KeyboardEvent) => {
+    if (e.key === "Escape" && view !== "now" && view !== "chat" && !palette) {
+      setView("chat");
+      return;
     }
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+    if (e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      setPalette((open) => !open);
+    } else if (e.key.toLowerCase() === "m" && e.isTrusted && !e.repeat) {
+      e.preventDefault();
+      setPalette(false);
+      void invoke("toggle_chat_mic", { account: activeId }).catch(console.error);
+    } else if (e.key.toLowerCase() === "w" && view === "chat" && shown?.kind === "page") {
+      e.preventDefault();
+      void invoke("close_tab", { tabId: shown.tab_id }).catch(console.error);
+    } else if (/^[1-9]$/.test(e.key) && accounts[Number(e.key) - 1]) {
+      e.preventDefault();
+      switchTo(accounts[Number(e.key) - 1].id);
+    } else if (e.key === "Tab") {
+      e.preventDefault();
+      newTab(activeId);
+    }
+  };
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => onKeyDownRef.current(e);
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  });
+  }, []);
 
   // The chat on screen shows its own requests; the rest wait on Now.
   const chatInView = shown?.kind === "chat" || window.innerWidth >= BESIDE_PX;

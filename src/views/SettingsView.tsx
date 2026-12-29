@@ -1,11 +1,12 @@
 import { UsageSection } from "./UsageView";
 import { invoke } from "@tauri-apps/api/core";
-import { memo, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Page, Segmented, Switch } from "../components/bits";
 import { useCommand, useTauriEvent } from "../hooks";
 import { Accounts } from "./Accounts";
 import { PillSettings } from "./PillSettings";
-import type { Account, RelayView, Settings, UpdateState } from "../types";
+import type { Account, AccountMemoryStatus, RelayView, Settings, UpdateState } from "../types";
+import { memoryAction, memoryBadge, memoryInlineError, memorySubtitle } from "../memoryStatus";
 import {
   applyCustomWallpaperFile,
   KEY_WALLPAPER,
@@ -98,6 +99,161 @@ function AlwaysAllowed({ accounts, museNameOf }: { accounts: Account[]; museName
       ))}
       {error && <em className="error">{error}</em>}
     </>
+  );
+}
+
+/** Per-account curated memory sync: saves app modes, tools and inline UI rules once. */
+function MuseMemory({
+  accounts,
+  museNameOf,
+}: {
+  accounts: Account[];
+  museNameOf: (id: string) => string | null | undefined;
+}) {
+  const accountKey = accounts.map((a) => a.id).join(",");
+  const args = useMemo(
+    () => ({ accounts: accountKey ? accountKey.split(",") : [] }),
+    [accountKey],
+  );
+  const [statuses, refresh] = useCommand<AccountMemoryStatus[]>(
+    "muse_memory_status",
+    args,
+    "memory://changed",
+  );
+  useTauriEvent("login://changed", () => void refresh());
+  const [busy, setBusy] = useState<Record<string, "sync" | "reset">>({});
+  const [errors, setErrors] = useState<Record<string, { kind: "sync" | "reset"; message: string }>>({});
+
+  useEffect(() => {
+    if (!statuses) return;
+    setErrors((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const s of statuses) {
+        const entry = next[s.account];
+        if (!entry) continue;
+        if (s.syncing || !s.signed_in || (entry.kind === "sync" && s.state === "synced" && !s.last_error)) {
+          delete next[s.account];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [statuses]);
+
+  const run = async (accountId: string, kind: "sync" | "reset") => {
+    if (busy[accountId]) return;
+    setBusy((prev) => ({ ...prev, [accountId]: kind }));
+    setErrors((prev) => {
+      if (!(accountId in prev)) return prev;
+      const next = { ...prev };
+      delete next[accountId];
+      return next;
+    });
+    try {
+      if (kind === "sync") {
+        await invoke<AccountMemoryStatus>("muse_memory_sync", { account: accountId, force: true });
+      } else {
+        await invoke<AccountMemoryStatus>("muse_memory_reset", { account: accountId });
+      }
+      await refresh();
+    } catch (e) {
+      setErrors((prev) => ({ ...prev, [accountId]: { kind, message: String(e) } }));
+      void refresh();
+    } finally {
+      setBusy((prev) => {
+        const next = { ...prev };
+        delete next[accountId];
+        return next;
+      });
+    }
+  };
+
+  return (
+    <section className="group">
+      <h2>Muse memory</h2>
+      <div className="list">
+        <article className="item">
+          <div className="item-text">
+            <strong>App instructions in Muse's memory</strong>
+            <span>
+              Teaches each Muse how this app's Work/Chat modes, tools, and live widgets work once, so chats stay short and fast.
+            </span>
+          </div>
+        </article>
+        {accounts.length === 0 ? (
+          <article className="item">
+            <div className="item-text">
+              <strong>No Muse accounts yet</strong>
+              <span>Add an account in Settings → Accounts to sync app memory.</span>
+            </div>
+          </article>
+        ) : (
+          accounts.map((account) => {
+            const raw = statuses?.find((s) => s.account === account.id);
+            const activeOp = busy[account.id];
+            const effectiveStatus: AccountMemoryStatus = raw
+              ? {
+                  ...raw,
+                  syncing: raw.syncing || activeOp === "sync",
+                  state: activeOp === "sync" ? "syncing" : raw.state,
+                }
+              : {
+                  account: account.id,
+                  signed_in: false,
+                  state: "not_synced",
+                  updated: false,
+                  outdated: false,
+                  syncing: false,
+                  spec_version: 0,
+                  current_spec_version: 1,
+                  updated_at_ms: null,
+                  last_error: null,
+                };
+            const loading = statuses === null;
+            const badge = loading ? { tone: "neutral" as const, label: "Checking…" } : memoryBadge(effectiveStatus.state);
+            const subtitle = loading ? "Checking memory status…" : memorySubtitle(effectiveStatus);
+            const action = memoryAction(effectiveStatus);
+            const inlineError = memoryInlineError(effectiveStatus, errors[account.id]?.message, loading);
+            const name = museNameOf(account.id) || account.label;
+
+            return (
+              <article key={account.id} className="item">
+                <div className="item-text">
+                  <strong>{name}</strong>
+                  <span>{subtitle}</span>
+                  {inlineError && <em className="error">{inlineError}</em>}
+                </div>
+                <div className="pill-actions">
+                  <span className={`pill-badge${badge.tone !== "neutral" ? ` ${badge.tone}` : ""}`}>
+                    {badge.label}
+                  </span>
+                  {!loading && action.showReset && (
+                    <button
+                      type="button"
+                      className="button quiet small"
+                      disabled={!!activeOp}
+                      title="Clear local synced state so Muse re-syncs on your next message"
+                      onClick={() => void run(account.id, "reset")}
+                    >
+                      {activeOp === "reset" ? "Resetting…" : "Reset"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={`button small${action.primary ? "" : " quiet"}`}
+                    disabled={loading || action.disabled || !!activeOp}
+                    onClick={() => void run(account.id, "sync")}
+                  >
+                    {action.label}
+                  </button>
+                </div>
+              </article>
+            );
+          })
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -621,6 +777,7 @@ export function SettingsView({
                 </div>
               </section>
             )}
+            <MuseMemory accounts={accounts} museNameOf={museNameOf} />
             {settings && <ComputerAccess settings={settings} save={save} />}
             </>
           ),

@@ -155,9 +155,16 @@ fn page(app: &AppHandle, id: &str, data: Value) -> Result<Value, Error> {
         let _ = tx.try_send(raw);
     })
     .map_err(|e| Error::Bad(format!("eval failed: {e}")))?;
-    let raw = rx
-        .recv_timeout(EVAL_TIMEOUT)
-        .map_err(|_| Error::Bad("webview did not respond (page still loading?)".into()))?;
+    let raw = match rx.recv_timeout(EVAL_TIMEOUT) {
+        Ok(raw) => {
+            super::pages::mark_healthy(app, id);
+            raw
+        }
+        Err(_) => {
+            super::pages::mark_unresponsive(app, id);
+            return Err(Error::Bad("webview did not respond (page still loading?)".into()));
+        }
+    };
     let mut v: Value =
         serde_json::from_str(&raw).map_err(|_| Error::Bad("invalid result from page".into()))?;
     // Some engines return the JSON result as a JSON-encoded string.
@@ -458,11 +465,13 @@ fn shrink(image: &cairo::ImageSurface, width: i32) -> Result<cairo::ImageSurface
 pub(crate) async fn chat_page_look(app: AppHandle, webview: tauri::Webview, tab_id: String) -> Result<tauri::ipc::Response, String> {
     let tab = super::pages::own_page(&app, &webview, &tab_id)?;
     let page = super::webview_for(&app, &tab)?;
-    tauri::async_runtime::spawn_blocking(move || snapshot(&page, Some(480)))
+    let res = tauri::async_runtime::spawn_blocking(move || snapshot(&page, Some(480)))
         .await
-        .map_err(|e| e.to_string())?
-        .map(tauri::ipc::Response::new)
-        .map_err(Error::message)
+        .map_err(|e| e.to_string())?;
+    if res.is_err() {
+        super::pages::mark_unresponsive(&app, &tab);
+    }
+    res.map(tauri::ipc::Response::new).map_err(Error::message)
 }
 
 /// The same for the app's own screens, of any Muse's page.
@@ -473,11 +482,13 @@ pub(crate) async fn page_look(app: AppHandle, tab_id: String) -> Result<tauri::i
         return Err("that page is closed".into());
     }
     let page = super::webview_for(&app, &tab)?;
-    tauri::async_runtime::spawn_blocking(move || snapshot(&page, Some(480)))
+    let res = tauri::async_runtime::spawn_blocking(move || snapshot(&page, Some(480)))
         .await
-        .map_err(|e| e.to_string())?
-        .map(tauri::ipc::Response::new)
-        .map_err(Error::message)
+        .map_err(|e| e.to_string())?;
+    if res.is_err() {
+        super::pages::mark_unresponsive(&app, &tab);
+    }
+    res.map(tauri::ipc::Response::new).map_err(Error::message)
 }
 
 #[cfg(not(target_os = "linux"))]

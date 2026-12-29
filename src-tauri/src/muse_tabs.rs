@@ -46,6 +46,9 @@ pub(crate) fn tick(app: &AppHandle, account: &str, active: bool) {
         map.iter().filter(|(_, a)| a.as_str() == account).map(|(t, _)| t.clone()).collect()
     };
     for tab in mine {
+        if crate::pages::is_on_screen(app, &tab) {
+            continue;
+        }
         let kept = crate::tabs::in_takeover(app, &tab) || crate::tabs::wants_attention(app, &tab);
         if let Ok(mut map) = OPENED.lock() {
             map.get_or_insert_with(HashMap::new).remove(&tab);

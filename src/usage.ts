@@ -24,7 +24,7 @@ export async function refreshUsage(account: string, maxAge = 0) {
     const usage = await invoke<Usage>("muse_usage", { account });
     if (samples.get(account) === request) publish(account, { usage, loading: false, at: Date.now() });
   } catch (error) {
-    if (samples.get(account) === request) publish(account, { error: String(error), loading: false, at: Date.now() });
+    if (samples.get(account) === request) publish(account, { usage: last?.usage, error: String(error), loading: false, at: Date.now() });
   }
 }
 

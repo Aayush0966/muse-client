@@ -118,6 +118,16 @@ export function drawActivity(root: HTMLElement, list: Task[]) {
   tick(root);
 }
 
+export function resetActivity() {
+  opened.clear();
+  chosen.clear();
+  cards.clear();
+}
+
 export function startClock(root: HTMLElement) {
-  setInterval(() => { if (!document.hidden && root.offsetParent) tick(root); }, 1000);
+  setInterval(() => {
+    if (document.hidden || !document.body.classList.contains("activity-open")) return;
+    if (!root.querySelector("[data-since]")) return;
+    tick(root);
+  }, 1000);
 }

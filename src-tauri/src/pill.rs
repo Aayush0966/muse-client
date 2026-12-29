@@ -1110,7 +1110,7 @@ pub(crate) fn speakable(raw: &str) -> String {
     let mut segments: Vec<String> = Vec::new();
     for raw_line in unfenced {
         let mut line = raw_line.trim().to_string();
-        if line.is_empty() || line == "[W]" || line == "[C]" {
+        if line.is_empty() || line == "[W]" || line == "[C]" || line == "[P]" {
             continue;
         }
         // Horizontal rule (---, ***, ___)

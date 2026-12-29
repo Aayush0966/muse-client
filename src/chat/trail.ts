@@ -7,6 +7,8 @@ import type { Part } from "./turns";
 /** Lines shown under the head while Muse works. */
 const LIVE_LINES = 3;
 
+const activeClocks = new Set<HTMLElement>();
+
 const time = (p: Part) => ("note" in p ? p.note.at_ms : p.step.at_ms);
 const note = (text: string) => el("p", "trail-note", text);
 
@@ -36,6 +38,7 @@ export function trailView(
     head.append(el("b", "", "Working"));
     const clock = el("span", "trail-count", span(Math.max(0, Date.now() - start)));
     clock.dataset.clock = String(start);
+    activeClocks.add(clock);
     head.append(clock);
   } else head.append(el("b", "", end - start >= 1000 ? `Worked for ${span(end - start)}` : "Worked"));
   const counts = [steps.length ? `${steps.length} step${steps.length === 1 ? "" : "s"}` : "", failed ? `${failed} failed` : ""].filter(Boolean).join(", ");
@@ -76,9 +79,16 @@ export function trailView(
 }
 
 /** Keep the clocks of running trails going without a redraw. */
-export function startTrailClock(root: HTMLElement) {
+export function startTrailClock(_root: HTMLElement) {
   setInterval(() => {
-    if (document.hidden) return;
-    for (const node of root.querySelectorAll<HTMLElement>("[data-clock]")) node.textContent = span(Date.now() - Number(node.dataset.clock));
+    if (document.hidden || !activeClocks.size) return;
+    const now = Date.now();
+    for (const node of activeClocks) {
+      if (!node.isConnected) {
+        activeClocks.delete(node);
+        continue;
+      }
+      node.textContent = span(Math.max(0, now - Number(node.dataset.clock)));
+    }
   }, 1000);
 }

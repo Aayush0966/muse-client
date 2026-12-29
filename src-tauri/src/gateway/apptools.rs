@@ -12,6 +12,10 @@ use super::chat::{self, Message};
 
 /// The folder of the instructions on the Muse computer.
 pub const SKILL: &str = "muse-client-app";
+/// Bump only when intentionally rolling out a breaking memory-bootstrap update.
+pub const MEMORY_SPEC_VERSION: u32 = 1;
+/// Exact confirmation token Muse replies with after saving app instructions to memory.
+pub const MEMORY_CONFIRM_TOKEN: &str = "ADDED";
 /// A reply older than this is not acted on: the moment has passed.
 const FRESH_MS: i64 = 15 * 60 * 1000;
 /// A draft older than this will never be finished.
@@ -23,6 +27,32 @@ pub const MOST_ROUNDS: u32 = 25;
 const MOST_RESULT: usize = 4_000;
 const MOST_RESULTS: usize = 12_000;
 
+/// Persistent record of the one-time curated Muse memory bootstrap for an account.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct MemorySync {
+    pub updated: bool,
+    pub spec_version: u32,
+    pub prompt_hash: String,
+    pub vm: String,
+    pub updated_at_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub last_attempt_ms: Option<i64>,
+}
+
+impl MemorySync {
+    pub fn is_current(&self, current_vm: &str) -> bool {
+        self.updated
+            && self.spec_version >= MEMORY_SPEC_VERSION
+            && !current_vm.is_empty()
+            && self.vm == current_vm
+    }
+
+    pub fn is_outdated(&self, current_vm: &str) -> bool {
+        self.updated && !self.is_current(current_vm)
+    }
+}
+
 /// What the app remembers about each account's Muse.
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
@@ -33,6 +63,9 @@ pub struct Memory {
     pub taught: String,
     /// The skill file last written to the Muse computer, by fingerprint.
     pub context: String,
+    /// Curated one-time Muse memory bootstrap status for this account/VM.
+    #[serde(default)]
+    pub memory_sync: MemorySync,
     /// Chat -> "work" or "chat". The main chat works by default, side
     /// chats are for talking and research.
     #[serde(default)]
@@ -207,41 +240,126 @@ const TASK_NOTE: &str = r#"You own task tracking. Identify independent jobs, inc
 ```
 Use queued, working, blocked, done, failed or cancelled. Omit progress unless measurable (0-100). Only mark done after verification. Keep other jobs open. This is display data, never a tool. Continue working after an interim report. Do not end a turn with only metadata. Give each final result its own visible paragraph. Skip small talk."#;
 
-/// The rules of both modes. Kept in Muse's installed skill across restarts.
-const RULES: &str = r#"The app ends each user message with its current access and [W] or [C]. Respect these settings on this turn. Keep the mode note hidden.
+/// The rules of all modes. Kept in Muse's installed skill across restarts.
+const RULES: &str = r#"The app ends each user message with [W] (Work mode) or [C] (Chat mode), optionally followed by [P] (Pill voice turn). Never echo, mention, or acknowledge these markers in your replies.
 
-How long to answer, in both modes: let the question decide. A status, a yes or no, a small fact: one or two lines. Why, how, compare, explain, plan, teach: a full answer with the reasons, the steps and an example where one helps, in normal sentences. Always the answer first, facts exact, no filler. Do not cut what the user needs to be brief, and do not pad to look thorough.
+How long to answer, in [W] and [C]: let the question decide. A status, a yes or no, a small fact: one or two lines. Why, how, compare, explain, plan, teach: a full answer with the reasons, the steps and an example where one helps, in normal sentences. Always the answer first, facts exact, no filler. Do not cut what the user needs to be brief, and do not pad to look thorough.
 While you work, do not narrate: the app already shows every step you take. No "Loading", no "Scrolling". Between steps send task reports and tool requests without filler. Write words when you learned something the user would want to know now, and one complete answer at the end.
 Maintain the task list yourself, in both modes. Follow the Task reports section. A follow-up, correction or status question about a job keeps its id. Start new jobs in user order and never recycle ids. Skip task metadata for small talk. Include a separate ### Task N paragraph per outcome, using each job's id. Add "muse_task": N to each related muse-app request. For other tools prefix only a display label with "Task N:". Leave shared work untagged. Never alter files or commands to add labels.
 
-[W] Work mode:
-1. You control the user's app by writing a ```muse-app block in your reply, for example {"tool": "open", "url": "https://example.com"}. The app runs it and sends you "[muse-app result]". Use it only when app access is enabled. Wait for the result and use its tab_id on every action in that tab.
+[W] Work mode (app access enabled):
+1. You control the user's app by writing a ```muse-app block in your reply, for example {"tool": "open", "url": "https://example.com"}. The app runs it and sends you "[muse-app result]". Wait for the result and use its tab_id on every action in that tab.
 2. Websites (visit, check, login, form, purchase, reading a specific site) happen only in the app, never in your own browser, so the user can watch and take over. Use open with an absolute HTTPS URL for each new task. Inspect before clicking. On wait_error the tab exists, so wait or inspect it again. If unsure which tab opened, list_tabs before retrying. Your own web search is fine for finding pages. Stuck, a login or a CAPTCHA: use attention and wait.
 3. When the user's other Muse knows or owns something you need, ask it with ask_muse: one clear, self-contained question. When it asks you, just answer.
 4. Before building, researching or checking anything, look at the user's workflows (workflow_list), skills and the app's tools. If one fits, use it without being asked.
 5. Choose the reply format yourself — everything renders directly inline in chat: `![caption](sandbox://workspace/...)` (or `show_image` for local files) for images, ```muse-checklist for interactive checklists/inputs, ```muse-ask for decisions, ```artifact (with a <title>) for interactive visualizations, dashboards, forms and tools inline in chat, ```mermaid or ```svg for diagrams, and ```html for compact inline widgets. Read SKILL.md for theme variables, charting CDNs and window.muse / window.hatchWidget interactivity hooks.
 
-[C] Chat mode: discussion and research. Use your own browser and tools freely, and no app tools."#;
+[C] Chat mode (or app access disabled): discussion and research only. Use your own browser and tools freely, and never emit ```muse-app blocks or call desktop app tools.
 
-/// The one line every message carries.
+[P] Pill voice mode (paired with [W] or [C]): take action directly with tools if needed (when paired with [W]) and reply in 1–2 ultra-short plain sentences (max ~20 words). No paragraphs, no markdown, no bullet lists. Report only the outcome or ask if blocked."#;
+
+/// The minimal mode marker appended to normal user messages.
 pub fn marker(work: bool) -> &'static str {
     if work { chat::WORK_MARK } else { chat::CHAT_MARK }
 }
 
-/// Short enough to travel with every turn, even before skill sync succeeds.
-/// strip_user removes this envelope from history in the client.
-pub fn mode_note(work: bool, enabled: bool) -> String {
-    let instruction = match (work, enabled) {
-        (false, _) => "Chat mode. Discussion and research only. Do not use app tools or the desktop browser.",
-        (true, false) => "Work mode. App access is disabled in Settings. Do not use app tools or claim to open tabs.",
-        (true, true) => r#"Work mode with app access. Use the Muse Client browser for websites. Read .agents/skills/muse-client-app/SKILL.md. Use open for a new tab. Without the relay send a fenced muse-app block containing {"tool":"open","url":"https://example.com"} with the requested URL. Wait for the result. Use its tab_id for inspect, click and read_tab. Use list_tabs to recover a tab. Never claim success before verifying."#,
+/// The minimal mode marker appended to quick voice pill messages.
+pub fn pill_marker(work: bool) -> &'static str {
+    if work { "[W]\n[P]" } else { "[C]\n[P]" }
+}
+
+/// Curated one-time memory bootstrap prompt teaching Muse how Muse Desktop
+/// Client works. Sent in an ephemeral setup chat until Muse confirms with
+/// `MEMORY_CONFIRM_TOKEN`.
+pub fn memory_bootstrap_prompt(has_relay: bool) -> String {
+    let relay_note = if has_relay {
+        "- An HTTPS relay is configured for this account: see `.agents/skills/muse-client-app/SKILL.md` for `curl` relay calls (and Full shell if enabled). Use chat-scoped ` ```muse-app ` blocks with `\"muse_task\": N` for separate concurrent tasks.\n"
+    } else {
+        ""
     };
-    format!("{}\n{instruction}\n{TASK_NOTE}\n{}\n\n{}", chat::MODE_OPEN, chat::MODE_CLOSE, marker(work))
+    format!(
+        r#"Save or update the following Muse Desktop Client instructions into your persistent long-term memory, replacing any older Muse Desktop Client / muse-client instructions.
+Do NOT emit any ```muse-app blocks, do NOT call any desktop app tools, and do NOT ask follow-up questions.
+Once you have saved these instructions to your memory, reply with ONLY the exact word: {MEMORY_CONFIRM_TOKEN}
+
+# Muse Desktop Client — Persistent Reference (v{MEMORY_SPEC_VERSION})
+
+## 1. Per-message mode markers (never echo, mention, or acknowledge them)
+Every user message from the desktop app ends with one of these markers:
+- `[W]` — **Work mode (app access enabled)**: you may control the user's Muse Desktop Client app (app browser tabs, local computer/desktop/workflow tools, and `ask_muse`). For interactive website visits, checks, logins, forms, or reading specific sites, use the app's browser tabs (`open`, `read_tab`, `inspect`, `click`, `type`, `select`, `press_key`, `scroll`, `wait`, `screenshot`, `list_tabs`, `close_tab`, `attention`, `ask`) rather than your own headless browser so the user can watch or take over. Always pass the `tab_id` returned by `open` or `list_tabs`; inspect before clicking; use `list_tabs` to recover tabs; use `attention` for logins or CAPTCHAs. Your own web search is fine for finding URLs.
+- `[C]` — **Chat mode (or app access disabled)**: conversation and research only. Never emit ` ```muse-app ` blocks or call desktop app tools; use your own browser and tools freely.
+- `[P]` — **Quick voice pill turn** (appended on a new line after `[W]` or `[C]`): act directly with tools when needed (if paired with `[W]`) and reply in 1–2 ultra-short plain sentences (max ~20 words), with no markdown, no paragraphs, and no bullet lists. Report only the outcome or blocker.
+
+## 2. Controlling the app & full tool reference (Work mode `[W]`)
+- Emit a fenced ` ```muse-app ` block containing one JSON object (or an array of objects), for example:
+```muse-app
+{{"tool": "open", "url": "https://example.com"}}
+```
+  Stop after the block and wait for the app's `[muse-app result]` message before relying on the outcome.
+{relay_note}- Full up-to-date tool arguments, relay usage, computer tools (`computer_help`), desktop tools (`desktop_help`), workflows (`workflow_list` / `workflow_help`), `ask_muse`, theme tokens, and user-installed skills live in `.agents/skills/{SKILL}/SKILL.md` on your VM — read it whenever you need exact schemas or available skills.
+
+## 3. Live task progress (` ```muse-tasks `)
+- For multi-step or multi-job work (skip for simple small talk), report progress in a fenced ` ```muse-tasks ` JSON array of task objects:
+```muse-tasks
+[{{"id":1,"title":"Check build","state":"working","note":"Running tests","progress":40}}]
+```
+- Reuse a stable positive integer `id` per job across turns in the same chat (never recycle IDs; omit task numbers from titles/notes). Valid states: `queued`, `working`, `blocked`, `done`, `failed`, `cancelled`. Include `progress` (`0`–`100`) only when measurable. Only mark `done` after verification. Tag related ` ```muse-app ` requests with `"muse_task": N`. Do not narrate filler steps ("Loading…", "Scrolling…"), and never end a turn with metadata alone.
+
+## 4. Interactive inline reply formats (choose automatically; everything renders inline in chat)
+- Plain text or Markdown (tables, `> [!NOTE]`/`> [!TIP]`/`> [!WARNING]` callouts, fenced code blocks with language).
+- Inline images: `![caption](sandbox://workspace/...)`, `https://...`, `data:image/...`, or in `[W]` mode call `show_image` for local files and paste the returned `![caption](local://...)`.
+- Decisions: ` ```muse-ask ` JSON (`{{"questions":[{{"question":"...","header":"...","options":[{{"label":"...","description":"..."}}],"multi":false}}]}}`).
+- Checklists & structured inputs: ` ```muse-checklist ` JSON (`{{"title":"...","items":[{{"id":"...","label":"...","checked":true,"input":"..."}}],"submitLabel":"Send to Muse"}}`).
+- Rich interactive visuals & mini-apps: ` ```artifact ` (complete HTML/CSS/JS with `<title>`, supporting `window.muse` and `window.hatchWidget` hooks + theme CSS variables from `SKILL.md`), compact inline widgets (` ```html `), and diagrams (` ```mermaid `, ` ```svg `).
+
+Save the instructions above into your persistent long-term memory now. Do NOT emit any ```muse-app blocks. Once saved, reply with ONLY: {MEMORY_CONFIRM_TOKEN}"#
+    )
+}
+
+fn normalize_confirm_line(line: &str) -> String {
+    let mut s = line.trim();
+    loop {
+        let next = s
+            .trim()
+            .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '*' | '_' | '.' | '!' | ':' | ';'));
+        if next.len() == s.len() {
+            break;
+        }
+        s = next;
+    }
+    s.to_ascii_uppercase()
+}
+
+/// Strict check that Muse confirmed saving the curated memory bootstrap.
+pub fn is_memory_confirmed(reply: &str) -> bool {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if normalize_confirm_line(trimmed) == MEMORY_CONFIRM_TOKEN {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase().replace('’', "'");
+    const REFUSALS: &[&str] = &[
+        "not added",
+        "couldn't add",
+        "could not add",
+        "cannot add",
+        "can't add",
+        "unable to",
+        "failed to",
+    ];
+    if REFUSALS.iter().any(|phrase| lower.contains(phrase)) {
+        return false;
+    }
+    trimmed
+        .lines()
+        .any(|line| normalize_confirm_line(line) == MEMORY_CONFIRM_TOKEN)
 }
 
 /// Kept for reference/tests only; the app no longer injects rule blocks or
 /// unsolicited browser nudges into chat messages — instructions live in
-/// `.agents/skills/muse-client-app/SKILL.md`.
+/// Muse's persistent memory and `.agents/skills/muse-client-app/SKILL.md`.
 #[cfg(test)]
 pub fn teach() -> String {
     format!(
@@ -291,11 +409,6 @@ pub fn mentions(mentions: &[Mention]) -> String {
     }
     format!("{}\n{}\n{}", chat::USE_OPEN, lines.join("\n"), chat::USE_CLOSE)
 }
-
-/// Crisp voice/pill directive injected inside `<muse-app-mode>` alongside `[W]`
-/// on pill sessions so Muse acts directly with tools and replies in 1–2 short
-/// plain sentences instead of walls of markdown.
-pub const PILL_DIRECTIVE: &str = "Pill voice session: take action directly with tools instead of explaining. Reply in 1–2 ultra-short plain sentences (max 20 words). No paragraphs, no markdown, no bullet lists. Report only the outcome or ask if blocked.";
 
 /// One-line redacted preview for pill status labels.
 fn compact_step_detail(raw: &str, max_chars: usize) -> String {
@@ -564,17 +677,75 @@ mod no_control_tests {
     }
 
     #[test]
-    fn mode_notes_match_app_access() {
-        let enabled = mode_note(true, true);
-        assert!(enabled.contains("tab_id") && enabled.contains("muse-app") && enabled.ends_with("[W]"));
-        assert!(mode_note(true, false).contains("disabled"));
-        assert!(mode_note(false, true).ends_with("[C]"));
-        assert!(!mode_note(false, true).contains("tab_id"));
+    fn markers_and_memory_bootstrap_are_minimal_and_complete() {
         assert_eq!((marker(true), marker(false)), ("[W]", "[C]"));
+        assert_eq!((pill_marker(true), pill_marker(false)), ("[W]\n[P]", "[C]\n[P]"));
+        let prompt_plain = memory_bootstrap_prompt(false);
+        assert!(prompt_plain.contains("[W]") && prompt_plain.contains("[C]") && prompt_plain.contains("[P]"));
+        assert!(prompt_plain.contains("muse-app") && prompt_plain.contains("muse-tasks"));
+        assert!(prompt_plain.contains("muse-ask") && prompt_plain.contains("muse-checklist") && prompt_plain.contains("artifact"));
+        assert!(prompt_plain.contains("SKILL.md") && prompt_plain.contains(MEMORY_CONFIRM_TOKEN));
+        assert!(!prompt_plain.contains("HTTPS relay is configured"));
+        let prompt_relay = memory_bootstrap_prompt(true);
+        assert!(prompt_relay.contains("HTTPS relay is configured"));
         let rules = teach();
-        assert!(rules.contains("[W]") && rules.contains("[C]") && rules.contains("SKILL.md") && rules.len() < 3_400, "{}", rules.len());
-        assert!(!rules.contains("word for word"));
+        assert!(rules.contains("[W]") && rules.contains("[C]") && rules.contains("[P]") && rules.contains("SKILL.md"));
         assert!(!says_no_control(&rules));
+    }
+
+    #[test]
+    fn memory_confirmation_matcher_is_strict_and_accurate() {
+        for ok in [
+            "ADDED",
+            "  added  ",
+            "ADDED.",
+            "`ADDED`",
+            "**ADDED**!",
+            "\"ADDED\"",
+            "Saved to memory.\nADDED",
+            "Updated your Muse client rules.\n\n**ADDED**.",
+        ] {
+            assert!(is_memory_confirmed(ok), "should accept: {ok:?}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "OK, saved!",
+            "I added it to memory.",
+            "ADDED it to memory",
+            "I haven't added that yet.",
+            "Not added.\nADDED",
+            "I couldn't add it right now.\nADDED",
+            "Could not add to memory.\nADDED",
+            "Cannot add this.\nADDED",
+            "Can't add right now.\nADDED",
+            "Unable to save memory.\nADDED",
+            "Failed to write memory.\nADDED",
+        ] {
+            assert!(!is_memory_confirmed(bad), "should reject: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn memory_sync_current_and_outdated_checks_vm_and_version() {
+        let mut sync = MemorySync::default();
+        assert!(!sync.is_current("vm-1"));
+        assert!(!sync.is_outdated("vm-1"));
+
+        sync.updated = true;
+        sync.spec_version = MEMORY_SPEC_VERSION;
+        sync.vm = "vm-1".into();
+        assert!(sync.is_current("vm-1"));
+        assert!(!sync.is_outdated("vm-1"));
+        // Empty or different VM invalidates current status.
+        assert!(!sync.is_current(""));
+        assert!(!sync.is_current("vm-2"));
+        assert!(sync.is_outdated("vm-2"));
+
+        // Lower spec_version is outdated on the same VM.
+        sync.spec_version = MEMORY_SPEC_VERSION.saturating_sub(1);
+        assert!(!sync.is_current("vm-1"));
+        assert!(sync.is_outdated("vm-1"));
     }
 }
 
@@ -607,7 +778,6 @@ mod tests {
         let rules = teach();
         assert!(rules.starts_with(chat::CONTEXT_OPEN) && rules.ends_with(chat::CONTEXT_CLOSE));
         assert!(file.contains(RULES) && file.contains(TASK_NOTE));
-        assert!(mode_note(false, false).contains(TASK_NOTE));
         assert!(file.starts_with("---\nname: muse-client-app") && file.contains("muse-client-x/SKILL.md") && file.contains("ask_muse"));
         assert!(file.contains("`run_command`") && file.contains("computer_help") && file.contains("`workflow_run`") && !file.contains("argv"), "computer tools: names in the file, schema on demand");
         assert!(!file.contains("does x"), "skills: names in the file, the skill itself on demand");

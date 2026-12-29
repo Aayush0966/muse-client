@@ -31,8 +31,8 @@
 //
 // Checked with `cargo check` on Linux. Locking note: no function below ever
 // holds two AppState locks at once, and no lock is held while calling a
-// function that locks again (the `creating` guard only serialises webview
-// creation and is never taken on the main thread).
+// function that locks again (the `webview_lifecycle` guard only serialises
+// webview creation/sleep/close and is never taken on the main thread).
 
 mod agents;
 mod approvals;
@@ -111,8 +111,8 @@ struct AppState {
     known_ids: Mutex<HashSet<String>>,
     /// Account id -> the name the user gave it in Settings.
     labels: Mutex<HashMap<String, String>>,
-    /// Held while a webview is created, so two callers can't race.
-    creating: Mutex<()>,
+    /// Held while a webview is created, put to sleep, or closed, so two callers can't race.
+    pub(crate) webview_lifecycle: Mutex<()>,
     syncing_accounts: tauri::async_runtime::Mutex<()>,
     /// Currently visible account id (the "active" one).
     active_id: Mutex<Option<String>>,
@@ -141,15 +141,24 @@ pub(crate) fn is_muse_url(url: &Url) -> bool {
             .is_some_and(|h| h == "muse.ai" || h.ends_with(".muse.ai"))
 }
 
-/// Enable media playback and WebRTC for page tabs on Linux WebKitGTK.
+/// Configure media/WebRTC, low-RAM WebKitGTK cache/compositing settings, and
+/// crash recovery for page tabs on Linux WebKitGTK.
 pub(crate) fn configure_webview(wv: &tauri::Webview) {
     #[cfg(target_os = "linux")]
     {
-        let _ = wv.with_webview(|platform_wv| {
+        let app = wv.app_handle().clone();
+        let tab_id = wv.label().strip_prefix("muse-").map(str::to_owned);
+        let _ = wv.with_webview(move |platform_wv| {
             use gtk::glib::object::ObjectExt;
-            use webkit2gtk::{SettingsExt, WebViewExt};
+            use webkit2gtk::{SettingsExt, WebContextExt, WebViewExt};
             let wk_wv = platform_wv.inner();
+            if let Some(ctx) = WebViewExt::context(&wk_wv) {
+                ctx.set_cache_model(webkit2gtk::CacheModel::DocumentViewer);
+            }
             if let Some(settings) = WebViewExt::settings(&wk_wv) {
+                settings.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::OnDemand);
+                settings.set_enable_smooth_scrolling(true);
+                settings.set_enable_page_cache(false);
                 settings.set_enable_media_stream(true);
                 settings.set_enable_webaudio(true);
                 settings.set_enable_mediasource(true);
@@ -160,6 +169,16 @@ pub(crate) fn configure_webview(wv: &tauri::Webview) {
                 if settings.find_property("enable-webrtc").is_some() {
                     settings.set_property("enable-webrtc", true);
                 }
+            }
+            if let Some(id) = tab_id.filter(|id| pages::is_page_id(id)) {
+                wk_wv.connect_web_process_terminated(move |_, reason| {
+                    let app = app.clone();
+                    let id = id.clone();
+                    let reason_text = format!("{reason:?}");
+                    tauri::async_runtime::spawn_blocking(move || {
+                        pages::handle_process_terminated(&app, &id, &reason_text);
+                    });
+                });
             }
         });
     }
@@ -675,6 +694,8 @@ pub(crate) fn tab_builder(
     let (nav_app, nav_id) = (app.clone(), id.to_string());
     let builder = builder.on_navigation(move |_url| {
         if pages::is_page_id(&nav_id) {
+            pages::touch(&nav_app, std::slice::from_ref(&nav_id));
+            pages::mark_healthy(&nav_app, &nav_id);
             pages::save_debounced(&nav_app);
         }
         true
@@ -753,7 +774,7 @@ pub(crate) fn ensure_chat(app: &tauri::AppHandle, id: &str) -> Result<(), String
         return Err(format!("account {id} does not exist"));
     }
     let state = app.state::<AppState>();
-    let _guard = state.creating.lock().map_err(|e| e.to_string())?;
+    let _guard = state.webview_lifecycle.lock().map_err(|e| e.to_string())?;
     if app.get_webview(&webview_label(&id)).is_some() {
         return Ok(());
     }
@@ -803,7 +824,7 @@ fn open_chat(window: &Window, id: &str) -> Result<(), String> {
         use webkit2gtk::{SettingsExt, WebContextExt, WebViewExt};
         let wk_wv = platform.inner();
         if let Some(ctx) = WebViewExt::context(&wk_wv) {
-            ctx.set_cache_model(webkit2gtk::CacheModel::DocumentBrowser);
+            ctx.set_cache_model(webkit2gtk::CacheModel::DocumentViewer);
         }
         if let Some(settings) = WebViewExt::settings(&wk_wv) {
             settings.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::OnDemand);
@@ -1003,6 +1024,10 @@ async fn set_account_skills(app: tauri::AppHandle, id: String) -> Result<(), Str
 /// Navigate an account's webview to a URL. Bare domains get https:// added.
 #[tauri::command]
 async fn browser_navigate(app: tauri::AppHandle, id: String, url: String) -> Result<(), String> {
+    let clean = sanitize_id(&id);
+    if pages::is_page_id(&clean) {
+        pages::touch(&app, &[clean]);
+    }
     let wv = webview_for(&app, &id)?;
     wv.navigate(pages::web_url(&url)?).map_err(|e| e.to_string())
 }
@@ -1010,6 +1035,10 @@ async fn browser_navigate(app: tauri::AppHandle, id: String, url: String) -> Res
 /// Reload an account's webview.
 #[tauri::command]
 async fn browser_reload(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    let clean = sanitize_id(&id);
+    if pages::is_page_id(&clean) {
+        pages::touch(&app, &[clean]);
+    }
     webview_for(&app, &id)?
         .reload()
         .map_err(|e| e.to_string())
@@ -1019,6 +1048,10 @@ async fn browser_reload(app: tauri::AppHandle, id: String) -> Result<(), String>
 /// the Webview type exposes no native back/forward).
 #[tauri::command]
 async fn browser_back(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    let clean = sanitize_id(&id);
+    if pages::is_page_id(&clean) {
+        pages::touch(&app, &[clean]);
+    }
     webview_for(&app, &id)?
         .eval("history.back()")
         .map_err(|e| e.to_string())
@@ -1027,6 +1060,10 @@ async fn browser_back(app: tauri::AppHandle, id: String) -> Result<(), String> {
 /// Go forward in an account's webview history.
 #[tauri::command]
 async fn browser_forward(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    let clean = sanitize_id(&id);
+    if pages::is_page_id(&clean) {
+        pages::touch(&app, &[clean]);
+    }
     webview_for(&app, &id)?
         .eval("history.forward()")
         .map_err(|e| e.to_string())
@@ -1287,7 +1324,7 @@ pub fn run() {
                     use webkit2gtk::{SettingsExt, WebContextExt, WebViewExt};
                     let wk_wv = platform.inner();
                     if let Some(ctx) = WebViewExt::context(&wk_wv) {
-                        ctx.set_cache_model(webkit2gtk::CacheModel::DocumentBrowser);
+                        ctx.set_cache_model(webkit2gtk::CacheModel::DocumentViewer);
                     }
                     if let Some(settings) = WebViewExt::settings(&wk_wv) {
                         settings.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::OnDemand);
@@ -1327,16 +1364,14 @@ pub fn run() {
                     _ => {}
                 });
             }
-            // Put idle hidden page tabs to sleep, once a minute.
+            // Put idle/broken hidden page tabs to sleep or close them every 15s.
             let sleeper = app.handle().clone();
             std::thread::Builder::new()
                 .name("muse-tab-sleep".into())
                 .spawn(move || loop {
-                    std::thread::sleep(Duration::from_secs(60));
+                    std::thread::sleep(Duration::from_secs(15));
                     pages::sleep_idle(&sleeper);
-                    // Belt and braces for SPA navigations that fired
-                    // neither a load nor a title change.
-                    pages::save(&sleeper);
+                    pages::save_if_dirty(&sleeper);
                 })
                 .map_err(|e| e.to_string())?;
             // System tray and the global hotkey: best effort, never fatal.
@@ -1462,6 +1497,9 @@ pub fn run() {
             gateway::service::chat_open_file,
             gateway::service::muse_avatar,
             gateway::service::muse_usage,
+            gateway::service::muse_memory_status,
+            gateway::service::muse_memory_sync,
+            gateway::service::muse_memory_reset,
             gateway::service::dictate_warm,
             gateway::service::dictate_start,
             gateway::service::dictate_stop,

@@ -50,13 +50,37 @@ pub struct Gateway {
 }
 
 /// Pieces of a reply that was too big for one Noise message.
+struct PartialChunk {
+    parts: HashMap<u32, Vec<u8>>,
+    bytes: usize,
+    updated_at: Instant,
+}
+
 #[derive(Default)]
 struct Reassembly {
-    parts: HashMap<i64, HashMap<u32, Vec<u8>>>,
+    entries: HashMap<i64, PartialChunk>,
     held: usize,
 }
 
 impl Reassembly {
+    /// Drop incomplete chunks that have been idle longer than `max_age`.
+    fn prune_stale(&mut self, now: Instant, max_age: Duration) {
+        self.entries.retain(|_, entry| {
+            if now.saturating_duration_since(entry.updated_at) >= max_age {
+                self.held = self.held.saturating_sub(entry.bytes);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Clear all partial chunks (e.g. when no active streams remain).
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.held = 0;
+    }
+
     /// The whole payload once every piece of its chunk id has arrived.
     fn push(&mut self, frame: proto::NoiseTransportFrame) -> Result<Option<Vec<u8>>> {
         let total = frame.total_chunks.unwrap_or(1).max(1);
@@ -66,18 +90,56 @@ impl Reassembly {
         }
         let id = frame.chunk_id.unwrap_or(0);
         let index = frame.chunk_index.unwrap_or(0);
-        self.held += payload.len();
-        if self.held > MAX_REPLY || total > 4096 || index >= total {
+        if total > 4096 || index >= total {
             return Err(Error::failed("receive", "reply is too large or badly chunked"));
         }
-        let parts = self.parts.entry(id).or_default();
-        parts.insert(index, payload);
-        if parts.len() < total as usize {
+        let now = Instant::now();
+        self.prune_stale(now, DEFAULT_TIMEOUT);
+        // Cap concurrent partial assemblies so cancelled streams can't pile up.
+        if !self.entries.contains_key(&id) && self.entries.len() >= MAX_STREAMS {
+            if let Some(oldest_id) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.updated_at)
+                .map(|(k, _)| *k)
+            {
+                if let Some(removed) = self.entries.remove(&oldest_id) {
+                    self.held = self.held.saturating_sub(removed.bytes);
+                }
+            }
+        }
+        let existing_len = self
+            .entries
+            .get(&id)
+            .and_then(|e| e.parts.get(&index))
+            .map_or(0, Vec::len);
+        let next_held = self.held.saturating_sub(existing_len).saturating_add(payload.len());
+        if next_held > MAX_REPLY {
+            return Err(Error::failed("receive", "reply is too large or badly chunked"));
+        }
+        let entry = self.entries.entry(id).or_insert_with(|| PartialChunk {
+            parts: HashMap::new(),
+            bytes: 0,
+            updated_at: now,
+        });
+        let added = payload.len();
+        if let Some(old) = entry.parts.insert(index, payload) {
+            entry.bytes = entry.bytes.saturating_sub(old.len());
+            self.held = self.held.saturating_sub(old.len());
+        }
+        entry.bytes += added;
+        self.held += added;
+        entry.updated_at = now;
+        if entry.parts.len() < total as usize {
             return Ok(None);
         }
-        let mut parts = self.parts.remove(&id).unwrap_or_default();
-        let whole: Vec<u8> = (0..total).flat_map(|i| parts.remove(&i).unwrap_or_default()).collect();
-        self.held -= whole.len().min(self.held);
+        let mut entry = self.entries.remove(&id).unwrap_or(PartialChunk {
+            parts: HashMap::new(),
+            bytes: 0,
+            updated_at: now,
+        });
+        self.held = self.held.saturating_sub(entry.bytes);
+        let whole: Vec<u8> = (0..total).flat_map(|i| entry.parts.remove(&i).unwrap_or_default()).collect();
         Ok(Some(whole))
     }
 }
@@ -244,6 +306,9 @@ async fn run(
                         if streams.remove(&stream).is_none() {
                             continue;
                         }
+                        if streams.is_empty() {
+                            reassembly.clear();
+                        }
                         (service, vec![proto::ServiceFrame {
                             stream_id: stream,
                             kind: Some(proto::Kind::Reset(proto::Reset { code: 1, reason: String::new() })),
@@ -296,9 +361,13 @@ async fn run(
                 let gone = streams.get(&frame.stream_id).is_some_and(|tx| tx.send(kind).is_err());
                 if ends || gone {
                     streams.remove(&frame.stream_id);
+                    if streams.is_empty() {
+                        reassembly.clear();
+                    }
                 }
             }
             _ = ping.tick() => {
+                reassembly.prune_stale(Instant::now(), DEFAULT_TIMEOUT);
                 if heard.elapsed() > DEAD_AFTER || sink.send(Message::Ping(Vec::new().into())).await.is_err() {
                     break;
                 }
@@ -546,6 +615,22 @@ mod tests {
         assert_eq!(joiner.push(other.remove(0)).unwrap().unwrap(), big[..70_000]);
         assert_eq!(joiner.push(frames[1].clone()).unwrap().unwrap(), big);
         assert_eq!(joiner.held, 0);
+    }
+
+    #[test]
+    fn reassembly_handles_duplicate_chunks_and_prunes_stale_entries() {
+        let big: Vec<u8> = (0..150_000u32).map(|i| i as u8).collect();
+        let frames = split(&big, 42);
+        let mut joiner = Reassembly::default();
+        assert!(joiner.push(frames[0].clone()).unwrap().is_none());
+        let first_held = joiner.held;
+        // Duplicate chunk_index must not double-count `held`.
+        assert!(joiner.push(frames[0].clone()).unwrap().is_none());
+        assert_eq!(joiner.held, first_held);
+        // Stale incomplete chunks are evicted and their bytes released.
+        joiner.prune_stale(Instant::now() + DEFAULT_TIMEOUT, DEFAULT_TIMEOUT);
+        assert_eq!(joiner.held, 0);
+        assert!(joiner.entries.is_empty());
     }
 
     #[test]

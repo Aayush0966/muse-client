@@ -71,6 +71,30 @@ export type Approval = {
 };
 /** `in_pill`: the ones the pill is asking right now. */
 export type Approvals = { pending: Approval[]; in_pill?: number[] };
+export type MemorySyncState = "not_synced" | "syncing" | "synced" | "outdated" | "failed";
+
+// Mirrors MemoryStatus in src-tauri/src/gateway/service.rs.
+export interface AccountMemoryStatus {
+  account: string;
+  signed_in: boolean;
+  state: MemorySyncState;
+  updated: boolean;
+  outdated: boolean;
+  syncing: boolean;
+  spec_version: number;
+  current_spec_version: number;
+  updated_at_ms: number | null;
+  last_error: string | null;
+}
+
+// Mirrors ViewMemorySync in src-tauri/src/gateway/service.rs.
+export interface ViewMemorySync {
+  state: MemorySyncState;
+  updated: boolean;
+  updated_at_ms: number | null;
+  error: string | null;
+}
+
 export type Settings = {
   notify_approvals: boolean;
   notify_finished: boolean;

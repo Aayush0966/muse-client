@@ -187,22 +187,38 @@ export function copyButton(text: string, label = "Copy"): HTMLButtonElement {
   return copy;
 }
 
+const HIGHLIGHT_CACHE_MAX = 80;
+const highlightCache = new Map<string, { value: string; language: string } | null>();
+
 /** Highlighted code and the language used, or null when none fits. A block
     with no language is guessed, when it is short enough to guess quickly and
     not actively streaming (avoiding 35-grammar auto-detect on every frame). */
 export function highlight(code: string, language: string, streaming = false): { node: HTMLElement; language: string } | null {
   try {
-    if (streaming && code.length > 12_000) return null;
-    let result: { value: string; language?: string } | null = null;
-    if (language && hljs.getLanguage(language)) result = hljs.highlight(code, { language });
-    else if (!language && !streaming && code.length < 20_000) {
-      const guess = hljs.highlightAuto(code);
-      if (guess.language && guess.relevance >= 5) result = guess;
+    if (streaming) return null;
+    const cacheKey = `${language}\0${code}`;
+    let cached = highlightCache.get(cacheKey);
+    if (cached !== undefined) {
+      // Refresh LRU position.
+      highlightCache.delete(cacheKey);
+      highlightCache.set(cacheKey, cached);
+    } else {
+      let result: { value: string; language?: string } | null = null;
+      if (language && hljs.getLanguage(language)) result = hljs.highlight(code, { language });
+      else if (!language && code.length < 20_000) {
+        const guess = hljs.highlightAuto(code);
+        if (guess.language && guess.relevance >= 5) result = guess;
+      }
+      cached = result ? { value: result.value, language: language || result.language || "" } : null;
+      highlightCache.set(cacheKey, cached);
+      if (highlightCache.size > HIGHLIGHT_CACHE_MAX) {
+        highlightCache.delete(highlightCache.keys().next().value!);
+      }
     }
-    if (!result) return null;
+    if (!cached) return null;
     const node = el("code");
-    node.append(document.createRange().createContextualFragment(result.value));
-    return { node, language: language || result.language || "" };
+    node.append(document.createRange().createContextualFragment(cached.value));
+    return { node, language: cached.language };
   } catch {
     return null;
   }
@@ -389,7 +405,9 @@ function build(tokens: Token[], parent: Node, open: Open, opts?: MarkdownOptions
         parent.appendChild(el("code", "", token.text));
         break;
       case "code":
-        parent.appendChild(codeBlock(token.text, ((token as Tokens.Code).lang ?? "").split(/\s/)[0], opts?.streaming));
+        parent.appendChild(
+          codeBlock(token.text, ((token as Tokens.Code).lang ?? "").split(/\s/)[0], Boolean(opts?.streaming && !fenceClosed(token.raw))),
+        );
         break;
       case "br":
         parent.appendChild(el("br"));

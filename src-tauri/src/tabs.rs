@@ -592,7 +592,9 @@ pub(crate) fn title_changed(app: &AppHandle, label: &str, title: String) {
 pub(crate) fn page_loaded(app: &AppHandle, label: &str) {
     if let Some(id) = label.strip_prefix("muse-") {
         if super::pages::is_page_id(id) {
-            super::pages::save(app);
+            super::pages::touch(app, &[id.to_string()]);
+            super::pages::mark_healthy(app, id);
+            super::pages::save_debounced(app);
             // A new document starts without the veil: put it back.
             if with(app, |inner| inner.tabs.get(id).is_some_and(|t| t.veiled)).unwrap_or(false) {
                 run_veil(app, id, true);

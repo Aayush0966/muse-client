@@ -84,7 +84,7 @@ function MuseCard({ account, accounts, tabs, approvals, now, first, last, onShow
   const sample = useUsage(account.id);
   const usage = chat?.signed_in && sample?.usage;
   const working = !request && !waiting && !signedOut && status.tone === "work";
-  const picture = useLook(working && acting ? "page_look" : null, { tabId: acting?.tab_id });
+  const picture = useLook(working && acting && !acting.asleep ? "page_look" : null, { tabId: acting?.tab_id });
 
   let line: string;
   let title: string;

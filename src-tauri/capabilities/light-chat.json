@@ -24,6 +24,8 @@
     "allow-chat-sign-in",
     "allow-chat-sign-in-web",
     "allow-muse-avatar",
+    "allow-muse-memory-status",
+    "allow-muse-memory-sync",
     "allow-dictate-warm",
     "allow-dictate-start",
     "allow-dictate-stop",

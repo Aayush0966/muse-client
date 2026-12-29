@@ -292,6 +292,7 @@ select.field option { background: var(--raised); }
 .toolbars { display: flex; flex: none; }
 .page-tabs { flex: 0 3 auto; display: flex; gap: 2px; min-width: 38px; max-width: 30%; overflow-x: auto; scrollbar-width: none; padding: 3px; border-radius: var(--r); background: var(--glass); box-shadow: var(--glass-edge); }
 .page-tabs button { position: relative; flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: calc(var(--r) - 3px); opacity: 0.7; transition: background var(--move), opacity var(--move); }
+.page-tabs button.asleep { opacity: 0.45; }
 .page-tabs button:hover { opacity: 1; }
 .page-tabs button[aria-selected="true"] { opacity: 1; background: var(--soft-fill); }
 .page-tabs :is(.live-dot, .dot) { position: absolute; top: 3px; right: 3px; width: 7px; height: 7px; }
@@ -403,8 +404,18 @@ select.field option { background: var(--raised); }
 .usage-note { margin: 0; color: var(--soft); font-size: 13.5px; }
 .usage-periods { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin-top: 6px; font-size: 13px; color: var(--soft); }
 .usage-periods strong { display: block; color: var(--text); font-size: 22px; font-variant-numeric: tabular-nums; }
+.usage-sub { display: block; margin-top: 2px; font-size: 12.5px; color: var(--soft); font-variant-numeric: tabular-nums; }
+.usage-head-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.usage-head-row h2 { margin: 0; }
+.usage-chart { display: flex; align-items: flex-end; gap: 4px; height: 42px; padding: 6px 0 2px; }
+.usage-bar-col { flex: 1; min-width: 0; height: 100%; display: flex; align-items: flex-end; }
+.usage-bar { width: 100%; border-radius: 3px 3px 1px 1px; background: var(--blend); opacity: 0.72; min-height: 2px; }
+.usage-bar.today { opacity: 1; }
+.usage-bar.empty { background: var(--high); opacity: 0.7; height: 2px; }
 .usage-days summary { cursor: pointer; color: var(--hue); padding: 6px 0; }
 .usage-days .meter-line { border-top: 1px solid var(--line); padding: 6px 0; }
+.usage-day-values { display: flex; gap: 12px; align-items: baseline; color: var(--soft); font-variant-numeric: tabular-nums; }
+.usage-day-values small { font-size: 12.5px; opacity: 0.85; }
 .account-warn { padding: 10px 16px; background: color-mix(in srgb, var(--wait) 11%, transparent); color: var(--wait); border-top: 1px solid color-mix(in srgb, var(--wait) 30%, transparent); }
 .account > .error { padding: 10px 16px; border-top: 1px solid var(--line); }
 

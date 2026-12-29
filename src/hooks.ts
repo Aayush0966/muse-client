@@ -2,11 +2,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-/** Listen to a Tauri event for the component's lifetime. */
-export function useTauriEvent<T>(name: string, handler: (payload: T) => void) {
+/** Listen to a Tauri event for the component's lifetime. Pass null to skip. */
+export function useTauriEvent<T>(name: string | null, handler: (payload: T) => void) {
   const latest = useRef(handler);
   latest.current = handler;
   useEffect(() => {
+    if (!name) return;
     let unlisten: (() => void) | undefined;
     let disposed = false;
     listen<T>(name, (event) => latest.current(event.payload)).then((u) => {
@@ -32,7 +33,7 @@ export function useCommand<T>(command: string, args?: Record<string, unknown>, e
     }
   }, [command, key]);
   useEffect(() => void refresh(), [refresh]);
-  useTauriEvent(event ?? "app://never", () => void refresh());
+  useTauriEvent(event ?? null, () => void refresh());
   return [data, refresh] as const;
 }
 
@@ -45,6 +46,8 @@ export function useLook(command: string | null, args: Record<string, unknown>) {
     if (!command) return;
     let [gone, timer, held] = [false, 0, ""];
     let reading = false;
+    let failures = 0;
+    let unlisten: (() => void) | undefined;
     const look = async () => {
       timer = 0;
       if (document.hidden || reading) return;
@@ -52,24 +55,40 @@ export function useLook(command: string | null, args: Record<string, unknown>) {
       try {
         const url = URL.createObjectURL(new Blob([await invoke<ArrayBuffer>(command, JSON.parse(key) as Record<string, unknown>)], { type: "image/png" }));
         if (gone) return URL.revokeObjectURL(url);
+        failures = 0;
         setPicture(url);
         const old = held;
         held = url;
         if (old) window.setTimeout(() => URL.revokeObjectURL(old), 500);
       } catch {
-        // Not loaded yet, or closed: keep the last one.
+        // Not loaded yet, sleeping, or closed: back off and stop after consecutive failures.
+        failures++;
       }
       reading = false;
-      if (!gone) timer = window.setTimeout(() => void look(), 1200);
+      if (!gone && failures < 4) {
+        const delay = failures === 0 ? 1200 : Math.min(10_000, 1200 * (1 << failures));
+        timer = window.setTimeout(() => void look(), delay);
+      }
     };
     const resume = () => {
-      if (!document.hidden && !timer) void look();
+      if (!document.hidden && !timer && failures < 4) void look();
     };
+    void listen("tabs://changed", () => {
+      if (gone || document.hidden || failures === 0) return;
+      failures = 0;
+      window.clearTimeout(timer);
+      timer = 0;
+      void look();
+    }).then((u) => {
+      if (gone) u();
+      else unlisten = u;
+    });
     document.addEventListener("visibilitychange", resume);
     void look();
     return () => {
       document.removeEventListener("visibilitychange", resume);
       gone = true;
+      unlisten?.();
       window.clearTimeout(timer);
       if (held) URL.revokeObjectURL(held);
       setPicture("");

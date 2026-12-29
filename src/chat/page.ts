@@ -397,6 +397,22 @@ function extractArtifacts(text: string, includeOpen: boolean): { info: string; l
   return out;
 }
 
+type ExtractedBlock = { info: string; lang: string; source: string; complete: boolean };
+const EXTRACT_CACHE_MAX = 200;
+const extractCache = new Map<string, ExtractedBlock[]>();
+
+function cachedExtractArtifacts(text: string, includeOpen: boolean): ExtractedBlock[] {
+  if (includeOpen) return extractArtifacts(text, true);
+  let cached = extractCache.get(text);
+  if (cached) return cached;
+  cached = extractArtifacts(text, false);
+  extractCache.set(text, cached);
+  if (extractCache.size > EXTRACT_CACHE_MAX) {
+    extractCache.delete(extractCache.keys().next().value!);
+  }
+  return cached;
+}
+
 /** Every artifact in the conversation, by title, versions in order. Includes
     an actively streaming artifact from an unfinished assistant reply so the
     split side pane can render it live as Muse writes. */
@@ -404,7 +420,7 @@ export function collectArtifacts(messages: { role: string; done: boolean; text: 
   const artifacts = new Map<string, Artifact>();
   for (const msg of messages) {
     if (msg.role !== "assistant" || !msg.text.includes("```")) continue;
-    const blocks = extractArtifacts(msg.text, !msg.done);
+    const blocks = cachedExtractArtifacts(msg.text, !msg.done);
     for (const block of blocks) {
       const kind = artifactKind(block.lang, block.source);
       if (!kind) continue;

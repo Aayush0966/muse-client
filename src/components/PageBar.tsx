@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent } from "react";
-import { BESIDE_PX, GUTTER_PX, loadSplit, saveSplit, shortUrl, TOOLBAR_HEIGHT_PX } from "../storage";
+import { BESIDE_PX, DEFAULT_SPLIT, GUTTER_PX, loadSplit, saveSplit, shortUrl, TOOLBAR_HEIGHT_PX } from "../storage";
 import type { Account, TabStatus } from "../types";
 import { actionOf, locationOf, tabLabel } from "../chat/browserActivity";
 import { Favicon, TabActivity } from "./bits";
@@ -22,11 +22,23 @@ export function PageBar(props: Parameters<typeof Toolbar>[0]) {
   const beside = useBeside();
   const [split, setSplit] = useState(loadSplit);
   const dragging = useRef(false);
+  const mounted = useRef(false);
   const queued = useRef(0);
   // The native panes follow the interface, one step per frame.
   useEffect(() => {
+    if (!mounted.current) {
+      mounted.current = true;
+      if (split === DEFAULT_SPLIT) return;
+    }
     cancelAnimationFrame(queued.current);
-    queued.current = requestAnimationFrame(() => void invoke("set_split", { chat: split }).catch(console.error));
+    queued.current = requestAnimationFrame(() => {
+      queued.current = 0;
+      void invoke("set_split", { chat: split }).catch(console.error);
+    });
+    return () => {
+      cancelAnimationFrame(queued.current);
+      queued.current = 0;
+    };
   }, [split]);
   const move = (e: PointerEvent) => {
     if (dragging.current) setSplit(Math.min(0.72, Math.max(0.28, (e.clientX - GUTTER_PX / 2) / window.innerWidth)));
@@ -78,6 +90,9 @@ function Toolbar({
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const tabId = tab.tab_id;
+  useEffect(() => {
+    setDraft(null);
+  }, [tabId]);
   const act = (command: string) => void invoke(command, { id: tabId }).catch(console.error);
 
   async function go() {
@@ -101,7 +116,15 @@ function Toolbar({
             const name = tabLabel(p) + " · " + (p.title || locationOf(p));
             const action = actionOf(p);
             return (
-              <button key={p.tab_id} role="tab" aria-selected={p.tab_id === tabId} aria-label={name} title={[name, action].filter(Boolean).join(" · ")} onClick={() => onShow(p.tab_id, p.account_id)}>
+              <button
+                key={p.tab_id}
+                role="tab"
+                className={p.asleep ? "asleep" : undefined}
+                aria-selected={p.tab_id === tabId}
+                aria-label={name}
+                title={[name, p.asleep ? "Sleeping — click to wake" : action].filter(Boolean).join(" · ")}
+                onClick={() => onShow(p.tab_id, p.account_id)}
+              >
                 <Favicon url={p.url} />
                 {p.working && <span className="acting-page">{name}</span>}
                 {p.working ? <span className="live-dot" /> : p.attention && <span className="dot wait" />}

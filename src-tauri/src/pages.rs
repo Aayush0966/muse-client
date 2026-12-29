@@ -40,11 +40,21 @@ pub(crate) struct Page {
     pub(crate) last_url: Option<String>,
     /// When the tab was last on screen or used by Muse.
     pub(crate) last_active: Instant,
+    /// Consecutive eval/snapshot failures indicating a wedged/unresponsive tab.
+    pub(crate) unresponsive_count: u8,
+    /// True when the tab was put to sleep due to a crash or unresponsiveness.
+    pub(crate) broken: bool,
+    /// When the tab entered the sleeping state.
+    pub(crate) asleep_since: Option<Instant>,
 }
 
-/// A hidden, idle page tab is put to sleep after this long.
-const SLEEP_AFTER: Duration = Duration::from_secs(10 * 60);
+/// A hidden, idle page tab is put to sleep (or closed if blank/broken) after this long.
+const SLEEP_AFTER: Duration = Duration::from_secs(60);
+/// A broken/crashed tab that stays asleep and untouched for this long is closed cleanly.
+const BROKEN_CLOSE_AFTER: Duration = Duration::from_secs(60);
 const SAVE_FILE: &str = "pages.json";
+/// Whether `pages.json` needs to be written on the next periodic flush.
+static DIRTY: AtomicBool = AtomicBool::new(false);
 /// The saved file has been read (or was absent): saving may overwrite it.
 /// Before that, save() is a no-op so a partial first account sync can
 /// never clobber last session's tabs.
@@ -70,7 +80,19 @@ impl Page {
 
     fn new(id: String, account: String, session: Option<String>, asleep: Option<String>) -> Self {
         let last_url = asleep.clone();
-        Page { id, account, session, asleep, last_url, last_active: Instant::now() }
+        let now = Instant::now();
+        let asleep_since = asleep.as_ref().map(|_| now);
+        Page {
+            id,
+            account,
+            session,
+            asleep,
+            last_url,
+            last_active: now,
+            unresponsive_count: 0,
+            broken: false,
+            asleep_since,
+        }
     }
 }
 
@@ -251,71 +273,321 @@ pub(crate) fn touch(app: &AppHandle, ids: &[String]) {
     }
 }
 
-/// Give a sleeping tab its webview back, at the URL it had. No-op when
-/// awake. Blocks on the main thread: never call it from the main thread.
-pub(crate) fn wake(app: &AppHandle, tab: &str) -> Result<(), String> {
-    let Some(page) = all(app).into_iter().find(|p| p.id == tab) else {
-        return Err(format!("no tab {tab}"));
-    };
-    let Some(raw) = page.asleep else { return Ok(()) };
-    let state = app.state::<AppState>();
-    let _guard = state.creating.lock().map_err(|e| e.to_string())?;
-    if app.get_webview(&super::webview_label(tab)).is_none() {
-        let url = web_url(&raw)?;
-        let window = app.get_window("main").ok_or("main window is gone")?;
-        let bounds = super::content_bounds(&window, tab)?;
-        let wv = window
-            .add_child(super::tab_builder(app, tab, &page.account, WebviewUrl::External(url))?, bounds.position, bounds.size)
-            .map_err(|e| e.to_string())?;
-        super::configure_webview(&wv);
-        let _ = wv.hide();
+/// Record a timeout/failure on a page tab so idle cleanup treats it as broken.
+pub(crate) fn mark_unresponsive(app: &AppHandle, id: &str) {
+    if !is_page_id(id) {
+        return;
     }
     if let Ok(mut pages) = app.state::<AppState>().pages.lock() {
-        if let Some(p) = pages.iter_mut().find(|p| p.id == tab) {
-            p.last_url = Some(raw.clone());
-            p.asleep = None;
-            p.last_active = Instant::now();
+        if let Some(p) = pages.iter_mut().find(|p| p.id == id) {
+            p.unresponsive_count = p.unresponsive_count.saturating_add(1);
         }
     }
-    super::tabs::changed(app);
-    Ok(())
 }
 
-/// Put hidden page tabs that nobody used for SLEEP_AFTER to sleep.
-pub(crate) fn sleep_idle(app: &AppHandle) {
-    let visible: Vec<String> = app
-        .state::<AppState>()
+/// Clear responsiveness failure counters once a page loads, navigates, or answers eval.
+pub(crate) fn mark_healthy(app: &AppHandle, id: &str) {
+    if !is_page_id(id) {
+        return;
+    }
+    if let Ok(mut pages) = app.state::<AppState>().pages.lock() {
+        if let Some(p) = pages.iter_mut().find(|p| p.id == id) {
+            p.unresponsive_count = 0;
+            p.broken = false;
+        }
+    }
+}
+
+/// Whether `tab` is currently visible on screen (window not covered, account visible, tab shown).
+pub(crate) fn is_on_screen(app: &AppHandle, tab: &str) -> bool {
+    let state = app.state::<AppState>();
+    if state.covered.load(Ordering::Relaxed) {
+        return false;
+    }
+    let visible: Vec<String> = state
         .visible_ids
         .lock()
         .map(|v| v.clone())
         .unwrap_or_default();
-    let on_screen: Vec<String> = visible.iter().map(|a| shown_tab(app, a)).collect();
-    let idle: Vec<String> = all(app)
+    visible.iter().any(|a| shown_tab(app, a) == tab)
+}
+
+fn on_screen_tabs(app: &AppHandle) -> Vec<String> {
+    let state = app.state::<AppState>();
+    if state.covered.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let visible: Vec<String> = state
+        .visible_ids
+        .lock()
+        .map(|v| v.clone())
+        .unwrap_or_default();
+    visible.iter().map(|a| shown_tab(app, a)).collect()
+}
+
+fn is_protected(app: &AppHandle, id: &str, on_screen: &[String]) -> bool {
+    on_screen.iter().any(|s| s == id)
+        || super::tabs::in_takeover(app, id)
+        || super::tabs::wants_attention(app, id)
+        || super::workflows::uses(app, id)
+        || super::tabs::working_actor(app, id).is_some()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IdleAction {
+    Keep,
+    Sleep { url: String, broken: bool },
+    Close,
+}
+
+/// Pure decision helper for idle/broken page tab lifecycle.
+fn classify_idle_tab(
+    page: &Page,
+    protected: bool,
+    live_url: Option<&str>,
+    now: Instant,
+) -> IdleAction {
+    if protected {
+        return IdleAction::Keep;
+    }
+    if page.asleep.is_some() {
+        if page.broken
+            && page
+                .asleep_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= BROKEN_CLOSE_AFTER)
+        {
+            return IdleAction::Close;
+        }
+        return IdleAction::Keep;
+    }
+    if now.saturating_duration_since(page.last_active) < SLEEP_AFTER {
+        return IdleAction::Keep;
+    }
+    let recoverable = live_url
+        .filter(|u| web_url(u).is_ok())
+        .map(str::to_owned)
+        .or_else(|| page.last_url.as_deref().filter(|u| web_url(u).is_ok()).map(str::to_owned));
+    match recoverable {
+        Some(url) => IdleAction::Sleep {
+            url,
+            broken: page.broken || page.unresponsive_count > 0,
+        },
+        None => IdleAction::Close,
+    }
+}
+
+/// Handle a WebKitGTK web-process crash on a page tab: sleep it (if it has a
+/// recoverable URL so clicking it reloads cleanly) or close it if blank/broken.
+#[cfg(target_os = "linux")]
+pub(crate) fn handle_process_terminated(app: &AppHandle, tab: &str, reason: &str) {
+    if !is_page_id(tab) {
+        return;
+    }
+    crate::debug::error(&format!("Muse page tab {tab} web process terminated ({reason})"));
+    let state = app.state::<AppState>();
+    let Ok(_life) = state.webview_lifecycle.lock() else { return };
+    let Some(page) = all(app).into_iter().find(|p| p.id == tab) else { return };
+    if page.asleep.is_some() {
+        return;
+    }
+    let live_url = app
+        .get_webview(&super::webview_label(tab))
+        .and_then(|wv| wv.url().ok())
+        .map(|u| u.to_string());
+    let recoverable = live_url
+        .as_deref()
+        .filter(|u| web_url(u).is_ok())
+        .map(str::to_owned)
+        .or_else(|| page.last_url.as_deref().filter(|u| web_url(u).is_ok()).map(str::to_owned));
+
+    if let Some(wv) = app.get_webview(&super::webview_label(tab)) {
+        let _ = wv.close();
+    }
+    match recoverable {
+        Some(url) => {
+            let now = Instant::now();
+            let account = page.account.clone();
+            if let Ok(mut pages) = state.pages.lock() {
+                if let Some(p) = pages.iter_mut().find(|p| p.id == tab) {
+                    p.last_url = Some(url.clone());
+                    p.asleep = Some(url);
+                    p.asleep_since = Some(now);
+                    p.broken = true;
+                    p.unresponsive_count = p.unresponsive_count.saturating_add(1);
+                }
+            }
+            let was_shown = state.shown.lock().is_ok_and(|mut shown| {
+                if shown.get(&account).map(String::as_str) == Some(tab) {
+                    shown.remove(&account);
+                    true
+                } else {
+                    false
+                }
+            });
+            drop(_life);
+            if was_shown {
+                let _ = super::layout_visible(app);
+            }
+            DIRTY.store(true, Ordering::Relaxed);
+            super::tabs::changed(app);
+        }
+        None => {
+            let account = page.account.clone();
+            if let Ok(mut pages) = state.pages.lock() {
+                pages.retain(|p| p.id != tab);
+            }
+            if let Ok(mut shown) = state.shown.lock() {
+                if shown.get(&account).map(String::as_str) == Some(tab) {
+                    shown.remove(&account);
+                }
+            }
+            drop(_life);
+            let _ = super::layout_visible(app);
+            super::tabs::forget(app, tab);
+            DIRTY.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Give a sleeping tab its webview back, at the URL it had. No-op when
+/// awake. Blocks on the main thread: never call it from the main thread.
+pub(crate) fn wake(app: &AppHandle, tab: &str) -> Result<(), String> {
+    let label = super::webview_label(tab);
+    // Fast path when already awake with a live webview.
+    if all(app).iter().any(|p| p.id == tab && p.asleep.is_none()) && app.get_webview(&label).is_some() {
+        return Ok(());
+    }
+    let state = app.state::<AppState>();
+    let _guard = state.webview_lifecycle.lock().map_err(|e| e.to_string())?;
+    let Some(page) = all(app).into_iter().find(|p| p.id == tab) else {
+        return Err(format!("no tab {tab}"));
+    };
+    if page.asleep.is_none() && app.get_webview(&label).is_some() {
+        return Ok(());
+    }
+    let raw = page.asleep.clone().or_else(|| page.last_url.clone());
+    if app.get_webview(&label).is_none() {
+        let webview_url = match raw.as_deref().and_then(|u| web_url(u).ok()) {
+            Some(url) => WebviewUrl::External(url),
+            None => blank_url(app),
+        };
+        let window = app.get_window("main").ok_or("main window is gone")?;
+        let bounds = super::content_bounds(&window, tab)?;
+        let wv = window
+            .add_child(super::tab_builder(app, tab, &page.account, webview_url)?, bounds.position, bounds.size)
+            .map_err(|e| e.to_string())?;
+        super::configure_webview(&wv);
+        let _ = wv.hide();
+    }
+    if let Ok(mut pages) = state.pages.lock() {
+        if let Some(p) = pages.iter_mut().find(|p| p.id == tab) {
+            if let Some(raw) = raw {
+                p.last_url = Some(raw);
+            }
+            p.asleep = None;
+            p.asleep_since = None;
+            p.broken = false;
+            p.unresponsive_count = 0;
+            p.last_active = Instant::now();
+        }
+    }
+    drop(_guard);
+    super::tabs::changed(app);
+    Ok(())
+}
+
+/// Put hidden page tabs that nobody used for SLEEP_AFTER to sleep, and cleanly
+/// close blank/broken idle tabs (or broken sleeping tabs left untouched).
+pub(crate) fn sleep_idle(app: &AppHandle) {
+    let on_screen = on_screen_tabs(app);
+    // Refresh last_active for tabs currently visible on screen so the 60s
+    // countdown only starts after the user leaves the tab.
+    if !on_screen.is_empty() {
+        touch(app, &on_screen);
+    }
+    let now = Instant::now();
+    let candidates: Vec<String> = all(app)
         .into_iter()
         .filter(|p| {
-            p.asleep.is_none()
-                && p.last_active.elapsed() >= SLEEP_AFTER
-                && !on_screen.contains(&p.id)
-                && !super::tabs::in_takeover(app, &p.id)
-                && !super::workflows::uses(app, &p.id)
-                && super::tabs::working_actor(app, &p.id).is_none()
+            let protected = is_protected(app, &p.id, &on_screen);
+            if protected {
+                return false;
+            }
+            if p.asleep.is_some() {
+                p.broken
+                    && p.asleep_since
+                        .is_some_and(|since| now.saturating_duration_since(since) >= BROKEN_CLOSE_AFTER)
+            } else {
+                now.saturating_duration_since(p.last_active) >= SLEEP_AFTER
+            }
         })
         .map(|p| p.id)
         .collect();
-    for id in idle {
-        let Some(wv) = app.get_webview(&super::webview_label(&id)) else { continue };
-        let url = wv.url().map(|u| u.to_string()).unwrap_or_default();
-        if url.is_empty() || web_url(&url).is_err() {
+
+    let state = app.state::<AppState>();
+    for id in candidates {
+        let Ok(_life) = state.webview_lifecycle.lock() else { break };
+        // Re-verify under the lifecycle lock so a concurrent wake/show/action
+        // can never race with closing the webview.
+        let Some(page) = all(app).into_iter().find(|p| p.id == id) else {
             continue;
-        }
-        if let Ok(mut pages) = app.state::<AppState>().pages.lock() {
-            if let Some(p) = pages.iter_mut().find(|p| p.id == id) {
-                p.last_url = Some(url.clone());
-                p.asleep = Some(url);
+        };
+        let on_screen = on_screen_tabs(app);
+        let protected = is_protected(app, &id, &on_screen);
+        let label = super::webview_label(&id);
+        let live_url = if page.asleep.is_none() {
+            app.get_webview(&label)
+                .and_then(|wv| wv.url().ok())
+                .map(|u| u.to_string())
+        } else {
+            None
+        };
+        let now = Instant::now();
+        match classify_idle_tab(&page, protected, live_url.as_deref(), now) {
+            IdleAction::Keep => {}
+            IdleAction::Sleep { url, broken } => {
+                // Close the webview BEFORE marking asleep and releasing `_life`
+                // so a racing `wake()` can never observe a dying webview.
+                if let Some(wv) = app.get_webview(&label) {
+                    let _ = wv.close();
+                }
+                if let Ok(mut pages) = state.pages.lock() {
+                    if let Some(p) = pages.iter_mut().find(|p| p.id == id) {
+                        p.last_url = Some(url.clone());
+                        p.asleep = Some(url);
+                        p.asleep_since = Some(now);
+                        p.broken = broken;
+                        p.unresponsive_count = 0;
+                    }
+                }
+                drop(_life);
+                DIRTY.store(true, Ordering::Relaxed);
+                super::tabs::changed(app);
+            }
+            IdleAction::Close => {
+                if let Some(wv) = app.get_webview(&label) {
+                    let _ = wv.close();
+                }
+                let account = page.account.clone();
+                if let Ok(mut pages) = state.pages.lock() {
+                    pages.retain(|p| p.id != id);
+                }
+                if let Ok(mut shown) = state.shown.lock() {
+                    if shown.get(&account).map(String::as_str) == Some(id.as_str()) {
+                        shown.remove(&account);
+                    }
+                }
+                drop(_life);
+                super::tabs::forget(app, &id);
+                DIRTY.store(true, Ordering::Relaxed);
             }
         }
-        let _ = wv.close();
-        super::tabs::changed(app);
+    }
+}
+
+pub(crate) fn save_if_dirty(app: &AppHandle) {
+    if DIRTY.swap(false, Ordering::AcqRel) {
+        save(app);
     }
 }
 
@@ -378,17 +650,37 @@ pub(crate) fn save(app: &AppHandle) {
 }
 
 static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+static SAVE_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
 /// Save soon, coalescing bursts (navigation, title changes, SPA route
-/// changes that never fire a page load). The delay also lets the
-/// webview's reported URL catch up with the navigation that asked.
+/// changes that never fire a page load) on a single tokio task instead of
+/// spawning an OS thread per event.
 pub(crate) fn save_debounced(app: &AppHandle) {
-    let generation = SAVE_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    SAVE_GEN.fetch_add(1, Ordering::AcqRel);
+    DIRTY.store(true, Ordering::Relaxed);
+    if SAVE_SCHEDULED.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(2));
-        if SAVE_GEN.load(Ordering::Relaxed) == generation {
-            save(&app);
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let generation = SAVE_GEN.load(Ordering::Acquire);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if SAVE_GEN.load(Ordering::Acquire) != generation {
+                continue;
+            }
+            SAVE_SCHEDULED.store(false, Ordering::Release);
+            // Re-check in case another event arrived right before we cleared SAVE_SCHEDULED.
+            if SAVE_GEN.load(Ordering::Acquire) != generation && !SAVE_SCHEDULED.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let handle = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                DIRTY.store(false, Ordering::Relaxed);
+                save(&handle);
+            })
+            .await;
+            break;
         }
     });
 }
@@ -500,32 +792,35 @@ pub(crate) fn close(app: &AppHandle, tab: &str) -> Result<(), String> {
     if !is_page_id(tab) {
         return Err("only page tabs can be closed; the chat tab stays".into());
     }
-    let (account, next) = {
-        let state = app.state::<AppState>();
-        let mut pages = state.pages.lock().map_err(|e| e.to_string())?;
-        let Some((account, next)) = neighbor_after_close(&pages, tab) else {
-            return Err(format!("no tab {tab}"));
+    let state = app.state::<AppState>();
+    let (was_shown, next) = {
+        let _life = state.webview_lifecycle.lock().map_err(|e| e.to_string())?;
+        let (account, next) = {
+            let mut pages = state.pages.lock().map_err(|e| e.to_string())?;
+            let Some((account, next)) = neighbor_after_close(&pages, tab) else {
+                return Err(format!("no tab {tab}"));
+            };
+            pages.retain(|p| p.id != tab);
+            (account, next)
         };
-        pages.retain(|p| p.id != tab);
-        (account, next)
-    };
-    let was_shown = {
-        let state = app.state::<AppState>();
-        let mut shown = state.shown.lock().map_err(|e| e.to_string())?;
-        if shown.get(&account).map(String::as_str) == Some(tab) {
-            if let Some(ref next_id) = next {
-                shown.insert(account.clone(), next_id.clone());
+        let was_shown = {
+            let mut shown = state.shown.lock().map_err(|e| e.to_string())?;
+            if shown.get(&account).map(String::as_str) == Some(tab) {
+                if let Some(ref next_id) = next {
+                    shown.insert(account.clone(), next_id.clone());
+                } else {
+                    shown.remove(&account);
+                }
+                true
             } else {
-                shown.remove(&account);
+                false
             }
-            true
-        } else {
-            false
+        };
+        if let Some(wv) = app.get_webview(&super::webview_label(tab)) {
+            wv.close().map_err(|e| e.to_string())?;
         }
+        (was_shown, next)
     };
-    if let Some(wv) = app.get_webview(&super::webview_label(tab)) {
-        wv.close().map_err(|e| e.to_string())?;
-    }
     if was_shown {
         if let Some(ref next_id) = next {
             let _ = wake(app, next_id);
@@ -567,6 +862,8 @@ pub(crate) fn show(app: &AppHandle, tab: &str) -> Result<(), String> {
         if !in_current_chat(app, &account, tab) {
             return Err("that page belongs to another chat".into());
         }
+        // Touch before wake so any concurrent sleep_idle immediately backs off.
+        touch(app, &[tab.to_string()]);
         wake(app, tab)?;
     } else {
         super::ensure_chat(app, tab)?;
@@ -746,5 +1043,55 @@ mod tests {
         // Closing the only tab of an account returns None (falls back to chat).
         assert_eq!(neighbor_after_close(&p, "page-2"), Some(("b".into(), None)));
         assert_eq!(neighbor_after_close(&p, "page-99"), None);
+    }
+
+    #[test]
+    fn idle_tab_sleep_and_close_policy() {
+        let now = Instant::now();
+        let old = now - SLEEP_AFTER;
+        let fresh = now - Duration::from_secs(30);
+
+        // Fresh idle tab stays awake.
+        let mut p = Page::new("page-1".into(), "a".into(), None, None);
+        p.last_active = fresh;
+        assert_eq!(classify_idle_tab(&p, false, Some("https://example.com"), now), IdleAction::Keep);
+
+        // Protected tab (on-screen, working, takeover, attention, workflow) never sleeps.
+        p.last_active = old;
+        assert_eq!(classify_idle_tab(&p, true, Some("https://example.com"), now), IdleAction::Keep);
+
+        // Healthy unprotected tab idle >= 60s sleeps at its live URL.
+        assert_eq!(
+            classify_idle_tab(&p, false, Some("https://example.com"), now),
+            IdleAction::Sleep { url: "https://example.com".into(), broken: false }
+        );
+
+        // Blank / newtab / failed-load tab with no valid last_url closes cleanly after 60s.
+        assert_eq!(classify_idle_tab(&p, false, Some("tauri://localhost/newtab.html"), now), IdleAction::Close);
+        assert_eq!(classify_idle_tab(&p, false, Some("about:blank"), now), IdleAction::Close);
+        assert_eq!(classify_idle_tab(&p, false, None, now), IdleAction::Close);
+
+        // Unresponsive tab with a valid last_url sleeps as broken after 60s.
+        p.last_url = Some("https://stuck.example/".into());
+        p.unresponsive_count = 1;
+        assert_eq!(
+            classify_idle_tab(&p, false, None, now),
+            IdleAction::Sleep { url: "https://stuck.example/".into(), broken: true }
+        );
+
+        // Healthy sleeping tab stays asleep indefinitely (0 RAM, wakeable).
+        let mut healthy_asleep = Page::new("page-2".into(), "a".into(), None, Some("https://ok.example/".into()));
+        healthy_asleep.asleep_since = Some(now - Duration::from_secs(300));
+        assert_eq!(classify_idle_tab(&healthy_asleep, false, None, now), IdleAction::Keep);
+
+        // Broken sleeping tab closes cleanly if left untouched for BROKEN_CLOSE_AFTER (60s).
+        let mut broken_asleep = Page::new("page-3".into(), "a".into(), None, Some("https://stuck.example/".into()));
+        broken_asleep.broken = true;
+        broken_asleep.asleep_since = Some(now - Duration::from_secs(30));
+        assert_eq!(classify_idle_tab(&broken_asleep, false, None, now), IdleAction::Keep);
+        broken_asleep.asleep_since = Some(now - BROKEN_CLOSE_AFTER);
+        assert_eq!(classify_idle_tab(&broken_asleep, false, None, now), IdleAction::Close);
+        // Protected broken sleeping tab is not closed while protected.
+        assert_eq!(classify_idle_tab(&broken_asleep, true, None, now), IdleAction::Keep);
     }
 }

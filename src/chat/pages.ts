@@ -43,7 +43,11 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
     const node = el("div", `page-card${featured ? " featured" : ""}${p.shown ? " shown" : ""}${p.asleep ? " asleep" : ""}`);
     const main = el("button", "page-main");
     main.type = "button";
-    main.title = p.shown ? "Hide this page" : `Open beside the chat\n${locationOf(p)}`;
+    main.title = p.shown
+      ? "Hide this page"
+      : p.asleep
+        ? `Wake and open beside the chat\n${locationOf(p)}`
+        : `Open beside the chat\n${locationOf(p)}`;
     main.setAttribute("aria-pressed", String(p.shown));
     main.addEventListener("click", () => show(p.shown ? null : p.tab_id));
     if (featured) {
@@ -52,7 +56,17 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
       img.alt = "";
       img.hidden = look?.tab !== p.tab_id;
       if (!img.hidden) img.src = look!.url;
-      const state = p.attention ? "Needs you" : p.takeover ? "You have control" : p.shown ? "Beside chat" : p.acting ? "Muse is browsing" : "Last action";
+      const state = p.attention
+        ? "Needs you"
+        : p.takeover
+          ? "You have control"
+          : p.shown
+            ? "Beside chat"
+            : p.asleep
+              ? "Sleeping"
+              : p.acting
+                ? "Muse is browsing"
+                : "Last action";
       const caption = el("span", "browser-state", state);
       if (img.hidden) window.append(el("span", "browser-host", hostOf(p) || nameOf(p)));
       window.append(img, caption);
@@ -162,32 +176,45 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
     if (mine !== reads || !next) return;
     pages = orderedPages(next);
     const first = main();
-    if (look && look.tab !== first?.tab_id) {
+    if (look && (look.tab !== first?.tab_id || first?.asleep)) {
       URL.revokeObjectURL(look.url);
       look = null;
     }
     draw();
     window.clearTimeout(timer);
     const left = pages.filter((p) => p.working_ms_left > 0).map((p) => p.working_ms_left);
-    if (left.length) timer = window.setTimeout(() => void read(), Math.min(...left) + 50);
+    if (left.length) timer = window.setTimeout(() => void read(), Math.max(250, Math.min(...left) + 50));
     const actingNow = !!first?.acting;
-    if (first && (look?.tab !== first.tab_id || actingNow || wasActing)) {
+    if (first && !first.asleep && (look?.tab !== first.tab_id || actingNow || wasActing)) {
       void peek();
     }
     wasActing = actingNow;
   }
   let frame = 0;
+  let dirty = false;
   void listen("tabs://changed", () => {
+    if (document.hidden) {
+      dirty = true;
+      return;
+    }
     if (frame) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
       void read();
     });
   });
-  // Only snapshot on the periodic timer while Muse is actively browsing a tab;
-  // idle tabs never burn main-thread/GPU work in the background.
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && dirty) {
+      dirty = false;
+      void read();
+    }
+  });
+  // Only snapshot on the periodic timer while visible and Muse is actively browsing a live tab;
+  // idle, hidden, or sleeping tabs never burn main-thread/GPU work in the background.
   setInterval(() => {
-    if (main()?.acting) void peek();
+    if (document.hidden || !visible()) return;
+    const first = main();
+    if (first?.acting && !first.asleep) void peek();
   }, LOOK_EVERY_MS);
   void read();
   function reset() {

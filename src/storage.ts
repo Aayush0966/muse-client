@@ -10,13 +10,13 @@ export const TOOLBAR_HEIGHT_PX = 48;
 // in src-tauri/src/lib.rs.
 export const GUTTER_PX = 10;
 export const BESIDE_PX = 900;
-const SPLIT = 0.44;
+export const DEFAULT_SPLIT = 0.44;
 const STORAGE_SPLIT = "muse-client.split";
 
 /** The chat's part of the window while a page is open beside it. */
 export function loadSplit(): number {
   const saved = Number(localStorage.getItem(STORAGE_SPLIT));
-  return saved >= 0.28 && saved <= 0.72 ? saved : SPLIT;
+  return saved >= 0.28 && saved <= 0.72 ? saved : DEFAULT_SPLIT;
 }
 export function saveSplit(split: number) {
   localStorage.setItem(STORAGE_SPLIT, String(split));

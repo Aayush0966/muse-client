@@ -62,6 +62,11 @@
       <span>Temporary chat: nothing is saved here, and it is deleted from Muse when you close it.</span>
       <button id="temp-close" type="button">Close and delete</button>
     </div>
+    <div id="memory-banner" role="status" hidden>
+      <span id="memory-banner-text"></span>
+      <button id="memory-retry" type="button">Retry sync</button>
+      <button id="memory-dismiss" type="button" aria-label="Dismiss">Dismiss</button>
+    </div>
     <section id="search" hidden aria-label="Search messages">
       <div class="search-head">
         <input id="search-box" type="search" placeholder="Search every chat with this Muse" aria-label="Search" />
@@ -141,7 +146,7 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.200 6.300L20.500 12l-6.300 2.700L12 21l-2.200-6.300L3.500 12l6.300-2.700z" /></svg>
             </button>
             <button id="add-task" type="button" title="Add a separate task to this message" aria-label="Add task">＋<span> Task</span></button>
-            <button id="work-mode" class="picker-button" type="button" aria-pressed="true" title="Work mode: app browser, your other Muse, skills and interactive replies. Chat mode: discussion and research in Muse's own browser.">
+            <button id="work-mode" class="picker-button" type="button" aria-pressed="true" title="Work mode · Muse can use app tabs and tools. Switch to Chat mode.">
               <span id="work-dot" class="mode-dot" aria-hidden="true"></span>
               <span id="work-label">Work</span>
             </button>

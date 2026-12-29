@@ -300,18 +300,40 @@ pub fn apply_delta(record: &Value, now: i64, drafts: &mut Vec<LiveDraft>) -> Opt
 /// Overlay live streaming drafts onto `messages` for `session`, updating any
 /// unfinished history row with the same normalized ID or appending a live draft
 /// bubble when history hasn't returned the message yet.
+#[cfg(test)]
 pub fn merge_drafts(
     messages: &mut Vec<super::chat::Message>,
     drafts: &[LiveDraft],
     session: &Option<String>,
     stopped_before: impl Fn(i64) -> bool,
 ) {
+    merge_drafts_with_prefix(&[], messages, drafts, session, stopped_before);
+}
+
+/// Like `merge_drafts`, when `messages` is only the mutable tail after an
+/// immutable `done` `prefix` slice: deduplicates against `prefix` and computes
+/// `next_seq` across `prefix` + `messages` without cloning `prefix`.
+pub fn merge_drafts_with_prefix(
+    prefix: &[super::chat::Message],
+    messages: &mut Vec<super::chat::Message>,
+    drafts: &[LiveDraft],
+    session: &Option<String>,
+    stopped_before: impl Fn(i64) -> bool,
+) {
+    let prefix_max_seq = prefix.iter().map(|m| m.seq).max().unwrap_or(0);
     for draft in drafts {
         if &draft.session != session || stopped_before(draft.at_ms) {
             continue;
         }
         let (clean, _, task_updates) = super::chat::split_requests(&draft.text);
         if clean.is_empty() && task_updates.is_empty() {
+            continue;
+        }
+        if prefix.iter().any(|m| {
+            m.role == "assistant"
+                && !m.id.is_empty()
+                && super::chat::normalize_assistant_id(&m.id) == draft.norm_id
+        }) {
             continue;
         }
         if let Some(existing) = messages.iter_mut().find(|m| {
@@ -329,7 +351,8 @@ pub fn merge_drafts(
             }
             continue;
         }
-        let next_seq = messages.iter().map(|m| m.seq).max().unwrap_or(0) + 1;
+        let tail_max_seq = messages.iter().map(|m| m.seq).max().unwrap_or(0);
+        let next_seq = prefix_max_seq.max(tail_max_seq) + 1;
         messages.push(super::chat::Message {
             seq: next_seq,
             id: draft.id.clone(),
@@ -795,6 +818,28 @@ mod phase_tests {
         assert!(seqs.accept(&main, &json!({"event": "agent.status", "seq": 1})));
         assert!(seqs.accept(&main, &json!({"event": "task.status", "seq": 1})));
         assert!(seqs.accept(&main, &json!({"event": "agent.status"})));
+    }
+
+    #[test]
+    fn merge_drafts_with_prefix_matches_full_merge() {
+        let prefix = vec![
+            super::super::chat::Message { seq: 10, id: "u1".into(), role: "user", done: true, ..Default::default() },
+            super::super::chat::Message { seq: 11, id: "msg-done".into(), role: "assistant", text: "done".into(), done: true, ..Default::default() },
+        ];
+        let drafts = vec![
+            // Already landed in prefix: must be skipped, not duplicated.
+            LiveDraft { id: "msg-done".into(), norm_id: "msg-done".into(), session: None, text: "done".into(), at_ms: 100, done: false },
+            // New streaming draft: must get seq = 12 (prefix_max_seq + 1), not 1.
+            LiveDraft { id: "msg-live".into(), norm_id: "msg-live".into(), session: None, text: "hello".into(), at_ms: 200, done: false },
+        ];
+        let mut full = prefix.clone();
+        merge_drafts(&mut full, &drafts, &None, |_| false);
+        let mut tail = Vec::new();
+        merge_drafts_with_prefix(&prefix, &mut tail, &drafts, &None, |_| false);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].seq, 12);
+        assert_eq!(tail[0].id, "msg-live");
+        assert_eq!(&full[prefix.len()..], tail.as_slice());
     }
 
     #[test]

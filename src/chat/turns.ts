@@ -54,9 +54,10 @@ export function plan<M extends Said>(messages: M[], steps: Step[], busy: boolean
   type Event = { at: number; end: number; message?: M; step?: Step };
   const queue = [...steps].sort((a, b) => a.at_ms - b.at_ms);
   const events: Event[] = [];
+  let qi = 0;
   const upTo = (ms: number) => {
-    while (queue.length && queue[0].at_ms <= ms) {
-      const step = queue.shift()!;
+    while (qi < queue.length && queue[qi].at_ms <= ms) {
+      const step = queue[qi++];
       events.push({ at: step.at_ms, end: step.done_ms ?? step.at_ms, step });
     }
   };

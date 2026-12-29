@@ -68,12 +68,14 @@ export function statusLine(input: {
   status: string | null;
   tool: string | null;
   reconnecting: boolean;
+  syncingMemory?: boolean;
 }): StatusLine {
-  const { connection, busy, asking, status, tool, reconnecting } = input;
+  const { connection, busy, asking, status, tool, reconnecting, syncingMemory } = input;
   if (connection === "signed_out" || connection === "expired") return null;
   if (connection === "offline") return { tone: "quiet", text: busy ? "Reconnecting…" : "Offline", detail: "Trying again on its own" };
   if (connection === "connecting") return { tone: "quiet", text: "Connecting…" };
   if (asking) return { tone: "wait", text: "Needs your OK" };
+  if (syncingMemory) return { tone: "work", text: "Updating Muse memory…", detail: "One-time app setup before sending" };
   if (!busy) return null;
   if (reconnecting) return { tone: "work", text: "Catching up…", detail: "No news from Muse for a while; checking in" };
   if (tool) return { tone: "work", text: tool, detail: `Using ${tool}` };

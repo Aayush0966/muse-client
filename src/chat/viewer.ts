@@ -87,7 +87,20 @@ let showing: string | null = null;
 let url: string | null = null;
 let before: Element | null = null;
 let pdf: Pdf | null = null;
+let textObserver: IntersectionObserver | null = null;
 let onChange: ((shownTitle: string | null, dismissedTitle?: string | null) => void) | null = null;
+
+function releaseViewerUrl() {
+  if (url) {
+    URL.revokeObjectURL(url);
+    url = null;
+  }
+}
+
+function clearTextObserver() {
+  textObserver?.disconnect();
+  textObserver = null;
+}
 
 /** Subscribe to viewer open / switch / close events (for active card state). */
 export function onViewerChange(fn: (shownTitle: string | null, dismissedTitle?: string | null) => void) {
@@ -107,10 +120,10 @@ export function closeViewer(byUser = false) {
   document.body.classList.remove("viewer-open", "viewer-full");
   pageTools(false);
   shownArtifact = null;
+  clearTextObserver();
   $("view-body").replaceChildren();
   tidyFrames();
-  if (url) URL.revokeObjectURL(url);
-  url = null;
+  releaseViewerUrl();
   showing = null;
   pdf?.close();
   pdf = null;
@@ -120,6 +133,7 @@ export function closeViewer(byUser = false) {
 
 /** Text of any length: more of it is added as the end comes near. */
 function longText(text: string): HTMLElement {
+  clearTextObserver();
   const node = el("pre");
   let at = 0;
   const more = () => {
@@ -133,13 +147,20 @@ function longText(text: string): HTMLElement {
     node.append(mark);
     const seen = new IntersectionObserver(
       (entries) => {
+        if (!mark.isConnected) {
+          seen.disconnect();
+          if (textObserver === seen) textObserver = null;
+          return;
+        }
         if (!entries.some((e) => e.isIntersecting)) return;
         seen.disconnect();
+        if (textObserver === seen) textObserver = null;
         mark.remove();
         more();
       },
       { root: $("view-body"), rootMargin: "1200px" },
     );
+    textObserver = seen;
     seen.observe(mark);
   };
   more();
@@ -163,6 +184,7 @@ async function draw(file: MuseFile, as: Exclude<How, "outside" | null>, actions?
     return img;
   }
   const bytes = await invoke<ArrayBuffer>("chat_file", { path: file.path });
+  if (showing !== file.path) return document.createDocumentFragment();
   if (as === "pdf") {
     const { openPdf } = await import("./pdf");
     let total = 0;
@@ -180,6 +202,7 @@ async function draw(file: MuseFile, as: Exclude<How, "outside" | null>, actions?
   }
   if (as === "image" || as === "audio" || as === "video") {
     const type = extension(file.name) === "svg" ? "image/svg+xml" : "";
+    releaseViewerUrl();
     url = URL.createObjectURL(new Blob([bytes], { type }));
     if (as === "image") {
       const img = el("img");
@@ -220,6 +243,7 @@ const PREVIEW_LINES = 14;
 
 async function drawPreview(file: MuseFile, as: How, box: HTMLElement) {
   const bytes = await invoke<ArrayBuffer>("chat_file", { path: file.path });
+  if (!box.isConnected) return;
   if (as === "pdf") {
     const { firstPage } = await import("./pdf");
     const { canvas, pages } = await firstPage(bytes, 300);
@@ -247,6 +271,10 @@ async function drawPreview(file: MuseFile, as: How, box: HTMLElement) {
 const previews = new IntersectionObserver(
   (entries) => {
     for (const entry of entries) {
+      if (!entry.target.isConnected) {
+        previews.unobserve(entry.target);
+        continue;
+      }
       if (!entry.isIntersecting) continue;
       previews.unobserve(entry.target);
       const box = entry.target as HTMLElement & { draw?: () => Promise<void> };
@@ -255,6 +283,10 @@ const previews = new IntersectionObserver(
   },
   { rootMargin: "300px" },
 );
+
+export function clearPreviews() {
+  previews.disconnect();
+}
 
 /** A small look at a document Muse sent, drawn when it scrolls near, or null
     when there is nothing to show (pictures and media show themselves). */
@@ -346,6 +378,8 @@ export async function viewPage(
   actions?: FrameActions,
 ) {
   before = $("viewer").hidden ? document.activeElement : before;
+  clearTextObserver();
+  releaseViewerUrl();
   pdf?.close();
   pdf = null;
   pdfTools(false);
@@ -493,6 +527,8 @@ export async function view(file: MuseFile, problem: (e: unknown) => void, action
   if (as === null) return problem("This kind of file can only be saved.");
   if (as === "outside") return invoke("chat_open_file", { path: file.path }).catch(problem);
   before = $("viewer").hidden ? document.activeElement : before;
+  clearTextObserver();
+  releaseViewerUrl();
   pageTools(false);
   shownArtifact = null;
   onChange?.(null);
@@ -580,6 +616,7 @@ $("view-drag").addEventListener("pointerdown", (event) => {
   const up = () => {
     handle.removeEventListener("pointermove", move);
     handle.removeEventListener("pointerup", up);
+    handle.removeEventListener("pointercancel", up);
     document.body.classList.remove("viewer-dragging");
     const width = $("viewer").getBoundingClientRect().width;
     localStorage.setItem(WIDTH_KEY, String(Math.round(width)));
@@ -588,6 +625,7 @@ $("view-drag").addEventListener("pointerdown", (event) => {
   };
   handle.addEventListener("pointermove", move);
   handle.addEventListener("pointerup", up);
+  handle.addEventListener("pointercancel", up);
 });
 $("view-drag").addEventListener("dblclick", () => {
   document.body.style.removeProperty("--viewer-width");

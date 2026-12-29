@@ -809,6 +809,13 @@ figure.file.openable figcaption:hover { background: var(--raised); }
 #temp-banner button { padding: 3px 10px; border-radius: var(--r-s); background: var(--high); color: var(--text); }
 .chat-tab.temporary .chat-tab-name::before { content: "🔒 "; }
 
+/* Memory sync failure banner */
+#memory-banner { display: flex; align-items: center; gap: 8px; padding: 7px 16px; background: color-mix(in srgb, var(--bad) 14%, var(--panel)); color: var(--text); font-size: 12.5px; }
+#memory-banner[hidden] { display: none; }
+#memory-banner span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#memory-banner button { flex: none; padding: 3px 10px; border-radius: var(--r-s); background: var(--high); color: var(--text); }
+#memory-banner button:disabled { opacity: 0.6; }
+
 /* Floating voice call card (bottom-right, draggable, collapsible) */
 #call-toggle[aria-pressed="true"] { color: var(--good); }
 #call-card {

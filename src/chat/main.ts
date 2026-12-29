@@ -4,7 +4,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "../fonts";
 import { gemFor, hueFor, STORAGE_ACCOUNTS } from "../storage";
-import type { Account, Approval as LocalQuestion } from "../types";
+import type { Account, Approval as LocalQuestion, ViewMemorySync } from "../types";
+import { memoryBannerText, memoryFailureKey, shouldShowMemoryBanner } from "../memoryStatus";
 import { initTheme } from "../theme";
 import { ALLOW, ALWAYS, answerKey, DENY, expiry, inView, KEYS, READ_MS, SESSION } from "../approval";
 import { createAttachments, size, type Attachment } from "./attach";
@@ -14,7 +15,7 @@ import { streamMessages } from "./stream";
 import { checklistView, classifyImageSource, imageCaption, parseChecklist } from "./checklist";
 import { createMentions, type Mention } from "./mention";
 import { createPicker } from "./picker";
-import { drawActivity, startClock } from "./activity";
+import { drawActivity, resetActivity, startClock } from "./activity";
 import { addTask, separateAnswers, tasks, type TaskUpdate } from "./taskTimeline";
 import { idleWork, onEvent, onTick, statusLine, type WorkState } from "./working";
 import { canRun, run } from "./run";
@@ -38,7 +39,7 @@ import {
   type ArtifactKind,
   writing,
 } from "./page";
-import { closeViewer } from "./viewer";
+import { clearPreviews, closeViewer } from "./viewer";
 import { extension, how, preview, view as viewFile, type MuseFile } from "./viewer";
 import "./chat.css";
 
@@ -65,8 +66,6 @@ type Message = {
   widget_version: number | null;
   /** Skills and tools asked for with this message. */
   uses: string[];
-  /** The app's instructions went with it. */
-  intro: boolean;
   /** The app's answer to a tool request. */
   tool_result: string | null;
 };
@@ -98,6 +97,8 @@ type View = {
   tabs?: ChatTab[];
   /** This chat is temporary: nothing kept, deleted when closed. */
   temporary?: boolean;
+  /** Curated one-time Muse memory sync state for this account. */
+  memory_sync?: ViewMemorySync;
 };
 type CallView = {
   account: string;
@@ -138,7 +139,7 @@ setInterval(() => {
   const prevReconnecting = work.reconnecting;
   const tick = onTick(work, Date.now());
   work = tick.state;
-  if (work.reconnecting !== prevReconnecting) render();
+  if (work.reconnecting !== prevReconnecting && !document.hidden) render();
   // Silent stream while working: resync on our own instead of hanging
   // until the user asks "done?". join() re-subscribes and re-reads state.
   if (tick.resync) void join().catch(() => {});
@@ -229,7 +230,7 @@ let replyTo: Message | null = null;
 /** Words selected in a reply, quoted into the next message. */
 let quoted = "";
 /** Sent but not yet in the history. */
-type Pending = { text: string; after: number; files: Attachment[]; uses: string[]; stopped?: boolean };
+type Pending = { text: string; after: number; files: Attachment[]; uses: string[]; stopped?: boolean; sent?: boolean };
 let pending: Pending[] = [];
 const drawn = new Map<string, { message: Message; answer: string | null; node: HTMLElement }>();
 const files = new Map<string, Promise<string>>();
@@ -325,6 +326,7 @@ async function send(
       files: attached.map(({ name, mime, data }) => ({ name, mime, data })),
       mentions,
     });
+    entry.sent = true;
     const status = pendingNodes.get(entry)?.querySelector('[role="status"]');
     if (status) status.textContent = "Sent · waiting for chat sync";
     return true;
@@ -1273,16 +1275,63 @@ function msgHead(): HTMLElement {
 const dayFormat = new Intl.DateTimeFormat([], { weekday: "long", month: "long", day: "numeric" });
 
 // Stream frames reuse completed rows by reference. For full snapshots compare
-// large strings directly, never hash the entire transcript in JavaScript.
+// fields structurally instead of stringifying the entire transcript.
+function sameFiles(a: MuseFile[], b: MuseFile[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].path !== b[i].path || a[i].kind !== b[i].kind || a[i].name !== b[i].name || a[i].bytes !== b[i].bytes) return false;
+  }
+  return true;
+}
+function sameChoices(a: Message["choices"], b: Message["choices"]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].selected !== b[i].selected || a[i].options.length !== b[i].options.length) return false;
+    for (let j = 0; j < a[i].options.length; j++) if (a[i].options[j] !== b[i].options[j]) return false;
+  }
+  return true;
+}
+function sameCard(a: Card | null, b: Card | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.id === b.id && a.kind === b.kind && a.title === b.title && a.subtitle === b.subtitle && a.url === b.url && a.status === b.status;
+}
+function sameStrings(a: string[], b: string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 function sameMessage(a: Message, b: Message): boolean {
   return a === b || (
     a.seq === b.seq && a.id === b.id && a.role === b.role && a.done === b.done &&
     a.push === b.push && a.at_ms === b.at_ms && a.reply_to === b.reply_to &&
-    a.intro === b.intro && a.text === b.text && a.tool_result === b.tool_result &&
+    a.text === b.text && a.tool_result === b.tool_result &&
     a.html === b.html && a.widget_id === b.widget_id &&
-    JSON.stringify([a.files, a.choices, a.card, a.voices, a.uses]) ===
-      JSON.stringify([b.files, b.choices, b.card, b.voices, b.uses])
+    sameFiles(a.files, b.files) &&
+    sameChoices(a.choices, b.choices) &&
+    sameCard(a.card, b.card) &&
+    sameStrings(a.voices, b.voices) &&
+    sameStrings(a.uses, b.uses)
   );
+}
+function trailKey(
+  item: { id: string; parts: ({ note: { seq: number; text: string } } | { step: Step })[]; running: boolean },
+  says: string,
+  sinceMs: number | null,
+): string {
+  let key = `${item.id}|${item.running ? 1 : 0}|${says}|${item.running ? (sinceMs ?? "") : ""}|${item.parts.length}`;
+  for (const part of item.parts) {
+    if ("note" in part) {
+      key += `\0n:${part.note.seq}:${part.note.text.length}`;
+    } else {
+      const s = part.step;
+      key += `\0s:${s.id}:${s.state}:${s.done_ms ?? ""}:${s.title}:${s.detail?.length ?? 0}:${s.output?.length ?? 0}`;
+    }
+  }
+  return key;
 }
 /** Trails, asks and turn heads, kept so what is unfolded stays so. */
 const stepNodes = new Map<string, { key: string; node: HTMLElement }>();
@@ -1381,7 +1430,7 @@ function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolea
     else if (item.kind === "message") sayMessage(item.message, item.first);
     else {
       const says = item.running ? doing : "";
-      keep(`trail-${item.id}`, JSON.stringify([item, says, item.running ? sinceMs : null]), () =>
+      keep(`trail-${item.id}`, trailKey(item, says, sinceMs), () =>
         trailView(item.id, item.parts, item.running, says, unfolded, unfolded, sinceMs),
       );
     }
@@ -1389,6 +1438,11 @@ function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolea
   for (const entry of pending) {
     let node = pendingNodes.get(entry);
     if (!node) pendingNodes.set(entry, (node = sendingView(entry)));
+    else if (!entry.sent) {
+      const status = node.querySelector('[role="status"]');
+      const nextStatus = pendingStatusText(entry);
+      if (status && status.textContent !== nextStatus) status.textContent = nextStatus;
+    }
     nodes.push(node);
   }
   place(nodes);
@@ -1410,6 +1464,11 @@ function resultView(result: string): HTMLElement {
 
 const pendingNodes = new WeakMap<Pending, HTMLElement>();
 
+function pendingStatusText(entry: Pending): string {
+  if (view?.memory_sync?.state === "syncing") return "Updating Muse memory…";
+  return entry.files.length ? "Uploading…" : "Sending…";
+}
+
 function sendingView(entry: Pending): HTMLElement {
   const node = el("article", "user sending");
   if (entry.uses.length) node.append(usesView(entry.uses));
@@ -1422,7 +1481,7 @@ function sendingView(entry: Pending): HTMLElement {
       node.append(img);
     } else node.append(el("span", "note", `${file.name} · ${size(file.size)}`));
   }
-  const status = el("span", "note", entry.files.length ? "Uploading…" : "Sending…");
+  const status = el("span", "note", pendingStatusText(entry));
   status.setAttribute("role", "status");
   node.append(status);
   return node;
@@ -1626,11 +1685,13 @@ function render(toEnd = false) {
   const muse = museName();
   if ($("muse").textContent !== muse) name();
   const busy = busyNow(view);
+  const syncingMemory = view.memory_sync?.state === "syncing";
   if (busy && work.since === null) work = { ...work, since: view.working_since_ms ?? Date.now() };
   if (!busy) work = { ...work, since: null, reconnecting: false };
-  $("thread").classList.toggle("busy", busy);
+  $("thread").classList.toggle("busy", busy || syncingMemory);
   $("temp-banner").hidden = !view.temporary;
   document.body.classList.toggle("temporary", !!view.temporary);
+  paintMemoryBanner(view.memory_sync);
   const running = [...(view.activity ?? [])].reverse().find((s) => s.state === "running");
   const toolLabel =
     running?.detail && running.detail.length < 70 && !running.detail.includes("\n")
@@ -1643,6 +1704,7 @@ function render(toEnd = false) {
     status: view.status ? [view.status.emoji, view.status.text].filter(Boolean).join(" ") : null,
     tool: toolLabel,
     reconnecting: work.reconnecting,
+    syncingMemory,
   });
   paintState(line);
   paintComposer();
@@ -1832,12 +1894,18 @@ function show(next: View) {
     replyTo = null;
     quoted = "";
     quote.hidden = true;
+    for (const entry of pending) {
+      for (const file of entry.files) if (file.preview) URL.revokeObjectURL(file.preview);
+    }
     pending = [];
     fenced = null;
     lastActivitySig = "";
     lastSteps = [];
     closeViewer(false);
+    clearPreviews();
     nearby.disconnect();
+    for (const timer of stateTimers.values()) clearTimeout(timer);
+    stateTimers.clear();
     widgetStates.clear();
     widgetSent.clear();
     unfolded.clear();
@@ -1847,6 +1915,7 @@ function show(next: View) {
     tidyFrames();
     liveFrames.clear();
     stepNodes.clear();
+    resetActivity();
     clearMedia();
   }
   const first = !view?.messages.length;
@@ -1874,7 +1943,7 @@ async function join() {
   const reply = await invoke<{ view: View; draft: string | null; sources: Source[] }>("subscribe");
   const { view: current, draft } = reply;
   sources = reply.sources;
-  queued = null;
+  cancelQueuedPaint();
   show(current);
   if (draft !== null) {
     box.value = draft;
@@ -2244,6 +2313,51 @@ $("temp-close").addEventListener("click", (event) => {
   invoke("chat_delete", { session }).catch(problem);
 });
 
+let dismissedMemoryError: string | null = null;
+let retryingMemory = false;
+
+function paintMemoryBanner(sync: ViewMemorySync | undefined) {
+  if (sync?.state === "synced") dismissedMemoryError = null;
+  const banner = $("memory-banner");
+  const showBanner = shouldShowMemoryBanner(sync, dismissedMemoryError);
+  banner.hidden = !showBanner;
+  if (!showBanner) return;
+  const { message, detail } = memoryBannerText(sync);
+  const textNode = $("memory-banner-text");
+  textNode.textContent = detail ? `${message} ${detail}` : message;
+  textNode.title = detail || message;
+  const retry = $<HTMLButtonElement>("memory-retry");
+  retry.disabled = retryingMemory;
+  retry.textContent = retryingMemory ? "Syncing…" : "Retry sync";
+}
+
+$("memory-retry").addEventListener("click", (event) => {
+  if (!event.isTrusted || retryingMemory) return;
+  retryingMemory = true;
+  paintMemoryBanner(view?.memory_sync);
+  invoke("muse_memory_sync", { account: label.replace(/^muse-/, ""), force: true })
+    .then(
+      () => {
+        dismissedMemoryError = null;
+        notice("Muse memory updated.");
+      },
+      (e) => {
+        dismissedMemoryError = null;
+        problem(e);
+      },
+    )
+    .finally(() => {
+      retryingMemory = false;
+      paintMemoryBanner(view?.memory_sync);
+    });
+});
+
+$("memory-dismiss").addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  dismissedMemoryError = memoryFailureKey(view?.memory_sync);
+  $("memory-banner").hidden = true;
+});
+
 // Select words in a Muse reply to answer or ask about just that part.
 const askSel = $("ask-sel");
 let selectTimer = 0;
@@ -2431,6 +2545,7 @@ window.addEventListener("resize", () => {
 });
 
 setInterval(() => {
+  if (document.hidden) return;
   if (activeCall?.phase === "active" && activeCall.since_ms) {
     callTimer.textContent = formatCallTime(Date.now() - activeCall.since_ms);
   }
@@ -2456,26 +2571,72 @@ callEnd.addEventListener("click", (event) => {
 
 void listen<CallView | null>("call://state", (event) => renderCall(event.payload), { target });
 void invoke<CallView | null>("call_state").then(renderCall).catch(() => {});
-// Coalesce streaming frames with queued snapshots, but apply a session
-// switch immediately so the composer always targets the visible session.
+// Coalesce streaming frames with queued snapshots (throttled to ~65ms while
+// actively streaming so WebKitGTK doesn't rebuild the reply DOM 60 times/sec),
+// but apply session switches and non-streaming updates immediately.
+const STREAM_THROTTLE_MS = 65;
 let queued: View | null = null;
 let paintFrame = 0;
+let paintTimer = 0;
+let lastStreamPaint = 0;
+
+function cancelQueuedPaint() {
+  queued = null;
+  if (paintFrame) {
+    cancelAnimationFrame(paintFrame);
+    paintFrame = 0;
+  }
+  if (paintTimer) {
+    window.clearTimeout(paintTimer);
+    paintTimer = 0;
+  }
+}
+
+function flushQueuedPaint() {
+  if (paintFrame) return;
+  paintFrame = requestAnimationFrame(() => {
+    paintFrame = 0;
+    const next = queued;
+    queued = null;
+    if (next) {
+      lastStreamPaint = Date.now();
+      show(next);
+    }
+  });
+}
+
 void listen<View>("chat://state", ({ payload }) => {
+  const isStreaming = Boolean(payload.prefix) || payload.messages.some((m) => !m.done);
   const messages = streamMessages(queued ?? view, payload);
   if (!messages) return; // Stale frame during a switch. Full snapshots own navigation.
   payload.messages = messages;
   if (!view || payload.session !== view.session) {
-    queued = null;
+    cancelQueuedPaint();
     show(payload);
     return;
   }
   queued = payload;
-  if (!paintFrame) paintFrame = requestAnimationFrame(() => {
-    paintFrame = 0;
-    const next = queued;
-    queued = null;
-    if (next) show(next);
-  });
+  if (!isStreaming) {
+    if (paintTimer) {
+      window.clearTimeout(paintTimer);
+      paintTimer = 0;
+    }
+    flushQueuedPaint();
+    return;
+  }
+  const wait = STREAM_THROTTLE_MS - (Date.now() - lastStreamPaint);
+  if (wait <= 0) {
+    if (paintTimer) {
+      window.clearTimeout(paintTimer);
+      paintTimer = 0;
+    }
+    flushQueuedPaint();
+  } else if (!paintTimer && !paintFrame) {
+    paintTimer = window.setTimeout(() => {
+      paintTimer = 0;
+      flushQueuedPaint();
+    }, wait);
+  }
 }, { target });
 void listen("chat://compose", () => void join().catch(problem), { target });
 void listen("chat://toggle-mic", () => toggleDictation(), { target });
@@ -2488,6 +2649,8 @@ void listen<string | null>(
   (event) => {
     if (event.payload) return signInStatus(event.payload, true);
     signInStatus("");
+    dismissedMemoryError = null;
+    cancelQueuedPaint();
     view = null;
     replyTo = null;
     quoted = "";
@@ -2497,7 +2660,10 @@ void listen<string | null>(
     lastActivitySig = "";
     lastSteps = [];
     closeViewer(false);
+    clearPreviews();
     nearby.disconnect();
+    for (const timer of stateTimers.values()) clearTimeout(timer);
+    stateTimers.clear();
     widgetStates.clear();
     widgetSent.clear();
     unfolded.clear();
@@ -2507,6 +2673,7 @@ void listen<string | null>(
     tidyFrames();
     liveFrames.clear();
     stepNodes.clear();
+    resetActivity();
     void join().then(chats.load).catch(problem);
   },
   { target },
