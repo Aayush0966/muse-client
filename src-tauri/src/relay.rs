@@ -20,14 +20,14 @@ use wreq::ws::message::Message;
 /// The only tools the relay runs. Anything else is `unknown_method`.
 pub const METHODS: &[&str] = &[
     "ping", "open", "read_tab", "list_tabs", "close_tab", "click", "type", "inspect", "screenshot", "attention", "ask_muse",
-    "read_file", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff",
+    "read_file", "show_image", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff",
     "desktop_help", "desktop_screenshot", "desktop_windows", "desktop_controls", "desktop_focus", "desktop_click", "desktop_type", "desktop_key",
     "shell_run", "shell_poll", "shell_kill", "shell_list", "ask_cosmo",
     "workflow_list", "workflow_run", "workflow_status", "workflow_stop", "workflow_get", "workflow_save", "workflow_help",
 ];
 /// Tools that touch files or programs, inside the folders the user allowed.
 #[cfg(test)]
-const COMPUTER: &[&str] = &["read_file", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff"];
+const COMPUTER: &[&str] = &["read_file", "show_image", "list_dir", "write_file", "edit_file", "run_command", "git_status", "git_diff"];
 /// Tools that drive the real desktop: they need Desktop access on.
 const DESKTOP: &[&str] = &["desktop_help", "desktop_screenshot", "desktop_windows", "desktop_controls", "desktop_focus", "desktop_click", "desktop_type", "desktop_key"];
 /// The full shell (shell.rs): needs the Full shell switch. They run in

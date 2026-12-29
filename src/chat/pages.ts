@@ -155,12 +155,14 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
   }
 
   let reads = 0;
+  let wasActing = false;
   async function read() {
     const mine = ++reads;
     const next = await invoke<TabStatus[] | null>("chat_pages").catch(() => null);
     if (mine !== reads || !next) return;
     pages = orderedPages(next);
-    if (look && look.tab !== main()?.tab_id) {
+    const first = main();
+    if (look && look.tab !== first?.tab_id) {
       URL.revokeObjectURL(look.url);
       look = null;
     }
@@ -168,7 +170,11 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
     window.clearTimeout(timer);
     const left = pages.filter((p) => p.working_ms_left > 0).map((p) => p.working_ms_left);
     if (left.length) timer = window.setTimeout(() => void read(), Math.min(...left) + 50);
-    if (main() && look?.tab !== main()!.tab_id) void peek();
+    const actingNow = !!first?.acting;
+    if (first && (look?.tab !== first.tab_id || actingNow || wasActing)) {
+      void peek();
+    }
+    wasActing = actingNow;
   }
   let frame = 0;
   void listen("tabs://changed", () => {
@@ -178,7 +184,11 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
       void read();
     });
   });
-  setInterval(() => void peek(), LOOK_EVERY_MS);
+  // Only snapshot on the periodic timer while Muse is actively browsing a tab;
+  // idle tabs never burn main-thread/GPU work in the background.
+  setInterval(() => {
+    if (main()?.acting) void peek();
+  }, LOOK_EVERY_MS);
   void read();
   return peek;
 }

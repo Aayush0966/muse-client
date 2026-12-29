@@ -785,12 +785,20 @@ fn open_chat(window: &Window, id: &str) -> Result<(), String> {
     let wv = window
         .add_child(builder, bounds.position, bounds.size)
         .map_err(|e| e.to_string())?;
-    // A text page needs no GPU buffers, which cost real memory.
+    // Use on-demand hardware compositing + smooth scrolling so scrolling over
+    // fixed backgrounds stays smooth, while disabling back/forward page cache
+    // on static chat.html to keep RAM low.
     #[cfg(target_os = "linux")]
     let _ = wv.with_webview(|platform| {
-        use webkit2gtk::{SettingsExt, WebViewExt};
-        if let Some(settings) = WebViewExt::settings(&platform.inner()) {
-            settings.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::Never);
+        use webkit2gtk::{SettingsExt, WebContextExt, WebViewExt};
+        let wk_wv = platform.inner();
+        if let Some(ctx) = WebViewExt::context(&wk_wv) {
+            ctx.set_cache_model(webkit2gtk::CacheModel::DocumentBrowser);
+        }
+        if let Some(settings) = WebViewExt::settings(&wk_wv) {
+            settings.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::OnDemand);
+            settings.set_enable_smooth_scrolling(true);
+            settings.set_enable_page_cache(false);
         }
     });
     let _ = wv.set_zoom(agents::settings(window.app_handle()).zoom());
@@ -1257,6 +1265,21 @@ pub fn run() {
                 }
             });
             let handle = app.handle().clone();
+            if let Some(main_wv) = app.get_webview("main") {
+                #[cfg(target_os = "linux")]
+                let _ = main_wv.with_webview(|platform| {
+                    use webkit2gtk::{SettingsExt, WebContextExt, WebViewExt};
+                    let wk_wv = platform.inner();
+                    if let Some(ctx) = WebViewExt::context(&wk_wv) {
+                        ctx.set_cache_model(webkit2gtk::CacheModel::DocumentBrowser);
+                    }
+                    if let Some(settings) = WebViewExt::settings(&wk_wv) {
+                        settings.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::OnDemand);
+                        settings.set_enable_smooth_scrolling(true);
+                        settings.set_enable_page_cache(false);
+                    }
+                });
+            }
             if let Some(window) = app.get_window("main") {
                 #[cfg(target_os = "linux")]
                 track_content_size(&window);

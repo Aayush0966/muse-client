@@ -99,29 +99,40 @@ The app does it and sends you a message starting "[muse-app result]". Stop after
 /// What a reply can be, beyond markdown. Told to Muse in the introduction
 /// and the skill file, so it picks the format that fits instead of always
 /// answering in markdown.
-const FORMATS: &str = r#"Pick the format yourself, every reply, by what the answer is. Never ask the user which format they want.
+const FORMATS: &str = r#"Pick the format yourself, every reply, by what the answer is. Never ask the user which format they want. Everything renders directly inline inside the chat — there is no separate right sidebar.
 
 - Plain text: quick answers, casual talk, one-line facts. Most replies.
 - Markdown: steps, comparisons, short reports. Headings only when the reply is long. Tables for anything with columns. Callouts (`> [!NOTE]`, `> [!TIP]`, `> [!WARNING]`) only for what must not be missed.
+- Inline images: render images directly inside your reply with markdown:
+  - Files on your own VM/workspace: `![caption](sandbox://workspace/path/to/image.png)` (supports PNG, JPG, GIF, WebP, SVG, AVIF, BMP).
+  - Web or data URLs: `![caption](https://...)` or `![caption](data:image/png;base64,...)`.
+  - Local files on the user's computer (Work mode): call `{"tool": "show_image", "path": "..."}` and paste the returned `![caption](local://...)` markdown line in your reply.
 - Code blocks with a language: highlighted, with Copy, Wrap and Run. Run plays HTML/CSS/JS in a sandbox and runs Python, Node, shell and similar in an isolated sandbox on the user's computer (no network, no files). Never shorten code to fit.
-- Questions: when you need the user to decide something, ask with a ```muse-ask block (below), never a question buried in text. One to four questions, two to four options each.
-- Artifact (preferred for anything rich or visual): a ```artifact block (or ```page) holding a complete, interactive HTML/CSS/JS document with a clear `<title>` (or ` ```artifact title="Title" `). It appears as a clean card in chat and opens live beside the chat in a split panel with Preview, syntax-highlighted Code, Version history, Reset, Copy and Save. Sending another ```artifact with the exact same title updates it as a new version (v2, v3…). Use Artifacts for dashboards, interactive data visualizations, simulators, calculators, trackers, study tools, comparisons, reports, and mini-apps.
-- Diagrams & vector graphics: use ```mermaid for flowcharts, sequence, ER, state, timeline and architecture diagrams (rendered live with pan, zoom and SVG export in the Artifact panel), and ```svg for bespoke vector illustrations or custom graphics (rendered in an interactive zoom/grid/export canvas).
-- Inline Widget: a small, focused ```html block drawn right inside the reply — ONLY for a single compact control or quick visual (< ~420px tall, no nested scrolling walls). If it has multiple cards, charts, or controls, make it an Artifact instead.
-- Files: long documents as an attached markdown or PDF file. Images, audio and video show in the chat.
+- Interactive checklists & structured inputs (` ```muse-checklist `): whenever the user needs to tick items, approve steps, review a to-do list, or fill in short per-item text inputs/notes right in chat, write a ` ```muse-checklist ` JSON block (below). It renders natively inline in chat with checkboxes, optional per-item text inputs, optional notes, and a **Send to Muse** button.
+- Questions (` ```muse-ask `): when you need the user to pick between options, ask with a ```muse-ask block (below), never a question buried in text. One to four questions, two to four options each.
+- Artifact (preferred for anything rich or visual): a ```artifact block (or ```page) holding a complete, interactive HTML/CSS/JS document with a clear `<title>` (or ` ```artifact title="Title" `). It renders live and interactive **directly inline in chat** with an inline Preview/Code bar, Expand, Reset, Copy and Save. Use Artifacts for dashboards, interactive data visualizations, simulators, calculators, trackers, forms, comparisons, reports, and mini-apps.
+- Diagrams & vector graphics: use ```mermaid for flowcharts, sequence, ER, state, timeline and architecture diagrams (rendered live inline in chat with pan, zoom and SVG export), and ```svg for bespoke vector illustrations or custom graphics (rendered inline with zoom/grid/export).
+- Inline Widget: a compact, focused ```html block drawn right inside the reply for a custom control or quick interactive card.
+- Files: long documents as an attached markdown or PDF file. Images, audio and video show inline in the chat.
 
 ### Visualization & Artifact Craft
 Make every Artifact and visualization look thoughtfully designed, crisp, and genuinely interactive — never a bare static demo:
 - **Real charts & interactivity**: Artifacts may load trusted HTTPS libraries via CDN (`https://cdn.jsdelivr.net/npm/chart.js`, `echarts`, `d3`, `three`, etc.) or use bespoke interactive SVG/Canvas. Always include hover tooltips, active states, clear axis labels/units, legends, and interactive controls (filters, scenario toggles, sliders, tabs, or click-to-inspect drilldowns).
-- **Theme harmony**: The app injects its gemstone dark theme into every widget and artifact as CSS variables (`--canvas`, `--panel`, `--raised`, `--high`, `--text`, `--soft`, `--faint`, `--line`, `--edge`, `--hue`, `--good`, `--wait`, `--bad`, `--ink-on-hue`, `--sans`, `--mono`, `--r-s`, `--r`, `--r-l`) AND in JavaScript as `window.muse.theme`. Build on these tokens so your visual looks native to the app — never put a harsh white background or mismatched box inside dark mode.
+- **Theme harmony**: The app injects its active theme into every widget and artifact as CSS variables (`--canvas`, `--panel`, `--raised`, `--high`, `--text`, `--soft`, `--faint`, `--line`, `--edge`, `--hue`, `--good`, `--wait`, `--bad`, `--ink-on-hue`, `--sans`, `--mono`, `--r-s`, `--r`, `--r-l`) AND in JavaScript as `window.muse.theme`. Build on these tokens so your visual looks native to the app — never put a harsh white background or mismatched box inside dark mode.
 - **Layout discipline**: Use clean CSS Grid/Flexbox, generous padding (`18–24px`), clear visual hierarchy (eyebrow -> KPI hero metrics with `font-variant-numeric: tabular-nums` -> primary visualization -> controls), and responsive columns. Never set `width: 100%` on bare `input` (it breaks checkboxes and radios); style checkbox/radio rows with `display: flex; align-items: center; gap: 10px` and target sliders with `input[type="range"]`.
 - **Two-way interactivity (`window.muse` & `window.hatchWidget`)**:
   - `window.hatchWidget.getState(defaults)` / `setState(s)` — persist state locally across sessions.
-  - `window.hatchWidget.submit(state)` — submit structured choices/inputs back to you.
-  - `window.muse.sendPrompt("...")` (alias `window.muse.ask(...)`) — wire action buttons, scenario cards, or chart drilldowns to ask you a follow-up directly on click.
+  - `window.hatchWidget.submit(state)` — submit structured choices/inputs back to you as the user's reply.
+  - `window.muse.sendPrompt("...")` (alias `window.muse.ask(...)`) — wire action buttons, scenario cards, or chart drilldowns to send a follow-up directly on click.
   - `window.muse.copy(text)` — copy generated text, SQL, JSON, or summaries to the user's clipboard.
   - `window.muse.download(filename, content)` — export `.csv`, `.json`, `.svg`, `.html`, or `.md` to Downloads.
   - `window.muse.toast("...")` — show a subtle status toast in the chat.
+
+Interactive checklist with inputs inline in chat:
+
+```muse-checklist
+{"title": "Release checklist", "subtitle": "Tick what to include and fill any notes", "items": [{"id": "tests", "label": "Run test suite", "detail": "Rust + TypeScript tests", "checked": true}, {"id": "version", "label": "Tag version", "input": "v1.2.0"}], "notesPlaceholder": "Extra instructions…", "submitLabel": "Send to Muse"}
+```
 
 Asking with buttons:
 
@@ -129,9 +140,9 @@ Asking with buttons:
 {"questions": [{"question": "Which plan should I book?", "header": "Plan", "options": [{"label": "Cheapest", "description": "Rs 4,200, no refund"}, {"label": "Flexible", "description": "Rs 5,100, free cancel"}], "multi": false}]}
 ```
 
-The user taps an option (or types their own) and the answer comes back to you as their next message. Do not also ask the same thing in text.
+The user interacts right inside the chat and their submission comes back to you as their next message. Do not repeat the same checklist or question in prose.
 
-Mix formats in one reply when that helps: one plain sentence, then an Artifact or compact widget, then a question."#;
+Mix formats in one reply when that helps: one plain sentence, an inline image or Artifact, then a checklist or question."#;
 
 const PAGE_TOOLS: &str = r#"| tool | arguments |
 |---|---|
@@ -208,7 +219,7 @@ Maintain the task list yourself, in both modes. Follow the Task reports section.
 2. Websites (visit, check, login, form, purchase, reading a specific site) happen only in the app, never in your own browser, so the user can watch and take over. Use open with an absolute HTTPS URL for each new task. Inspect before clicking. On wait_error the tab exists, so wait or inspect it again. If unsure which tab opened, list_tabs before retrying. Your own web search is fine for finding pages. Stuck, a login or a CAPTCHA: use attention and wait.
 3. When the user's other Muse knows or owns something you need, ask it with ask_muse: one clear, self-contained question. When it asks you, just answer.
 4. Before building, researching or checking anything, look at the user's workflows (workflow_list), skills and the app's tools. If one fits, use it without being asked.
-5. Choose the reply format yourself: ```muse-ask for decisions, ```artifact (with a <title>) for interactive visualizations, dashboards, tools and reports that open beside the chat (same title creates a new version), ```mermaid or ```svg for diagrams, and compact ```html only for small inline widgets. Read SKILL.md for theme variables, charting CDNs and window.muse interactivity hooks.
+5. Choose the reply format yourself — everything renders directly inline in chat: `![caption](sandbox://workspace/...)` (or `show_image` for local files) for images, ```muse-checklist for interactive checklists/inputs, ```muse-ask for decisions, ```artifact (with a <title>) for interactive visualizations, dashboards, forms and tools inline in chat, ```mermaid or ```svg for diagrams, and ```html for compact inline widgets. Read SKILL.md for theme variables, charting CDNs and window.muse / window.hatchWidget interactivity hooks.
 
 [C] Chat mode: discussion and research. Use your own browser and tools freely, and no app tools."#;
 
@@ -327,6 +338,7 @@ pub fn pill_step(request: &Value) -> String {
         "write_file" => with_detail("Writing", arg("path"), "Write file"),
         "edit_file" => with_detail("Editing", arg("path"), "Edit file"),
         "read_file" => with_detail("Reading", arg("path"), "Read file"),
+        "show_image" => with_detail("Showing image", arg("path"), "Show image"),
         "list_dir" => with_detail("Listing", arg("path"), "List folder"),
         "git_status" => with_detail("Git status", arg("repo"), "Git status"),
         "git_diff" => with_detail("Git diff", arg("repo").or_else(|| arg("path")), "Git diff"),
@@ -391,6 +403,7 @@ pub fn describe(app: Option<&AppHandle>, request: &Value) -> (String, String) {
         "ask_muse" => "Ask the other Muse",
         "computer_help" => "Computer tools help",
         "read_file" => "Read file",
+        "show_image" => "Show image",
         "list_dir" => "List folder",
         "write_file" => "Write file",
         "edit_file" => "Edit file",

@@ -369,10 +369,21 @@ fn dispatch(app: &AppHandle, own: &str, action: &str, args: &Value, mode: Approv
     }
 }
 
+/// Raw ARGB32/RGB24 pixels copied off the GTK main thread so PNG zlib encoding
+/// runs on a worker thread instead of stalling UI scrolling and input.
+#[cfg(target_os = "linux")]
+struct RawSnapshot {
+    format: cairo::Format,
+    width: i32,
+    height: i32,
+    stride: i32,
+    pixels: Vec<u8>,
+}
+
 /// The visible part of a tab as PNG, from WebKitGTK's snapshot API.
 #[cfg(target_os = "linux")]
 fn snapshot(wv: &tauri::Webview, width: Option<i32>) -> Result<Vec<u8>, Error> {
-    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
+    let (tx, rx) = mpsc::sync_channel::<Result<RawSnapshot, String>>(1);
     wv.with_webview(move |platform| {
         use webkit2gtk::{SnapshotOptions, SnapshotRegion, WebViewExt};
         let tx2 = tx.clone();
@@ -381,25 +392,43 @@ fn snapshot(wv: &tauri::Webview, width: Option<i32>) -> Result<Vec<u8>, Error> {
             SnapshotOptions::NONE,
             None::<&webkit2gtk::gio::Cancellable>,
             move |result| {
-                let png = result.map_err(|e| e.to_string()).and_then(|surface| {
+                let raw = result.map_err(|e| e.to_string()).and_then(|surface| {
                     let image = cairo::ImageSurface::try_from(surface)
                         .map_err(|_| "snapshot is not an image".to_string())?;
-                    let image = match width.filter(|w| *w < image.width()) {
+                    let mut image = match width.filter(|w| *w < image.width()) {
                         Some(width) => shrink(&image, width).map_err(|e| e.to_string())?,
                         None => image,
                     };
-                    let mut out = Vec::new();
-                    image.write_to_png(&mut out).map_err(|e| e.to_string())?;
-                    Ok(out)
+                    image.flush();
+                    let format = image.format();
+                    let w = image.width();
+                    let h = image.height();
+                    let stride = image.stride();
+                    let pixels = image.data().map_err(|e| e.to_string())?.to_vec();
+                    Ok(RawSnapshot { format, width: w, height: h, stride, pixels })
                 });
-                let _ = tx2.try_send(png);
+                let _ = tx2.try_send(raw);
             },
         );
     })
     .map_err(|e| Error::Bad(format!("screenshot failed: {e}")))?;
-    rx.recv_timeout(Duration::from_secs(10))
+    let raw = rx
+        .recv_timeout(Duration::from_secs(10))
         .map_err(|_| Error::Bad("screenshot timed out (is the tab still loading?)".into()))?
-        .map_err(|e| Error::Bad(format!("screenshot failed: {e}")))
+        .map_err(|e| Error::Bad(format!("screenshot failed: {e}")))?;
+    let surface = cairo::ImageSurface::create_for_data(
+        raw.pixels,
+        raw.format,
+        raw.width,
+        raw.height,
+        raw.stride,
+    )
+    .map_err(|e| Error::Bad(format!("screenshot buffer failed: {e}")))?;
+    let mut out = Vec::new();
+    surface
+        .write_to_png(&mut out)
+        .map_err(|e| Error::Bad(format!("screenshot encode failed: {e}")))?;
+    Ok(out)
 }
 
 /// The top of a picture, `width` wide and in the shape of the Activity
@@ -412,7 +441,7 @@ fn shrink(image: &cairo::ImageSurface, width: i32) -> Result<cairo::ImageSurface
     let draw = cairo::Context::new(&small)?;
     draw.scale(scale, scale);
     draw.set_source_surface(image, 0.0, 0.0)?;
-    draw.source().set_filter(cairo::Filter::Good);
+    draw.source().set_filter(cairo::Filter::Bilinear);
     draw.paint()?;
     Ok(small)
 }
@@ -422,7 +451,7 @@ fn shrink(image: &cairo::ImageSurface, width: i32) -> Result<cairo::ImageSurface
 pub(crate) async fn chat_page_look(app: AppHandle, webview: tauri::Webview, tab_id: String) -> Result<tauri::ipc::Response, String> {
     let tab = super::pages::own_page(&app, &webview, &tab_id)?;
     let page = super::webview_for(&app, &tab)?;
-    tauri::async_runtime::spawn_blocking(move || snapshot(&page, Some(640)))
+    tauri::async_runtime::spawn_blocking(move || snapshot(&page, Some(480)))
         .await
         .map_err(|e| e.to_string())?
         .map(tauri::ipc::Response::new)
@@ -437,7 +466,7 @@ pub(crate) async fn page_look(app: AppHandle, tab_id: String) -> Result<tauri::i
         return Err("that page is closed".into());
     }
     let page = super::webview_for(&app, &tab)?;
-    tauri::async_runtime::spawn_blocking(move || snapshot(&page, Some(640)))
+    tauri::async_runtime::spawn_blocking(move || snapshot(&page, Some(480)))
         .await
         .map_err(|e| e.to_string())?
         .map(tauri::ipc::Response::new)

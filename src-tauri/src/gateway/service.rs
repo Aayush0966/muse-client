@@ -7,10 +7,10 @@
 // `Track::chats` and are refreshed and answered in the background, so a chat
 // the user left keeps working — and its app-tool requests are still run —
 // while another chat is on screen.
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,71 @@ const RESPONDING_MS: i64 = 20_000;
 const STOP_GRACE_MS: i64 = 20_000;
 /// Tool entries the page is given.
 const SHOWN_ACTIVITY: usize = 120;
+/// Bounded in-memory LRU cache for media files so scrolling never re-fetches
+/// images over the tunnel while keeping RAM strictly capped.
+const MEDIA_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+const MEDIA_CACHE_MAX_ITEM: usize = 6 * 1024 * 1024;
+/// Minimum interval between streaming `delta.text_append` UI snapshots (~35 fps).
+const STREAM_PUBLISH_MS: u64 = 28;
+
+#[derive(Default)]
+struct MediaCache {
+    entries: VecDeque<(String, String, Arc<[u8]>)>,
+    total_bytes: usize,
+}
+
+impl MediaCache {
+    fn get(&mut self, account: &str, route: &str) -> Option<Vec<u8>> {
+        let pos = self.entries.iter().position(|(a, r, _)| a == account && r == route)?;
+        let entry = self.entries.remove(pos)?;
+        let bytes = entry.2.to_vec();
+        self.entries.push_back(entry);
+        Some(bytes)
+    }
+
+    fn put(&mut self, account: &str, route: String, bytes: &[u8]) {
+        if bytes.is_empty() || bytes.len() > MEDIA_CACHE_MAX_ITEM {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(a, r, _)| a == account && r == &route) {
+            if let Some((_, _, old)) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+        while self.total_bytes + bytes.len() > MEDIA_CACHE_MAX_BYTES {
+            let Some((_, _, evicted)) = self.entries.pop_front() else {
+                self.total_bytes = 0;
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+        }
+        let shared: Arc<[u8]> = Arc::from(bytes);
+        self.total_bytes += shared.len();
+        self.entries.push_back((account.to_string(), route, shared));
+    }
+
+    fn clear_account(&mut self, account: &str) {
+        self.entries.retain(|(a, _, bytes)| {
+            if a == account {
+                self.total_bytes = self.total_bytes.saturating_sub(bytes.len());
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+fn media_cache() -> &'static Mutex<MediaCache> {
+    static CACHE: OnceLock<Mutex<MediaCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(MediaCache::default()))
+}
+
+#[derive(PartialEq, Clone, Copy)]
+struct Observed {
+    effect: Effect,
+    stream_dirty: bool,
+}
 
 /// What the account remembers besides the login itself.
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -349,6 +414,9 @@ fn stop(app: &AppHandle, id: &str) {
         account.stopped.store(true, Ordering::Relaxed);
         account.wake.notify_one();
     }
+    if let Ok(mut cache) = media_cache().lock() {
+        cache.clear_account(id);
+    }
     crate::approvals::sync_muse(app, id, &[]);
 }
 
@@ -509,10 +577,22 @@ impl Account {
         });
         // Only invalidate. Reply text stays inside the main window's on-demand snapshot.
         let _ = app.emit_to(EventTarget::webview("main"), "desk://changed", ());
-        let target = EventTarget::webview(crate::webview_label(&self.id));
-        let _ = app.emit_to(target, "chat://state", self.snapshot(app));
+        let label = crate::webview_label(&self.id);
+        if app.get_webview(&label).is_some() {
+            let _ = app.emit_to(EventTarget::webview(label), "chat://state", self.snapshot(app));
+        }
         if let Some((phase, since, activity, name)) = self.change(|t| account_status(t, Instant::now())) {
             crate::tabs::sync_account_status(app, &self.id, phase, since, activity, name);
+        }
+    }
+
+    /// Lightweight coalesced frame push for `delta.text_append` streaming chunks:
+    /// updates the open chat webview without spamming `desk://changed`, disk
+    /// writes, or Wayland pill account syncs on every token.
+    fn publish_stream(&self, app: &AppHandle) {
+        let label = crate::webview_label(&self.id);
+        if app.get_webview(&label).is_some() {
+            let _ = app.emit_to(EventTarget::webview(label), "chat://state", self.snapshot(app));
         }
     }
 
@@ -552,7 +632,8 @@ impl Account {
     }
 
     /// A record from the live subscription.
-    fn observe(&self, app: &AppHandle, record: &Value) -> Effect {
+    fn observe(&self, app: &AppHandle, record: &Value) -> Observed {
+        let is_text_append = record["event"].as_str() == Some("delta.text_append");
         let (effect, show, pill_status) = self
             .change(|t| {
                 if t.main_session_id.is_none() {
@@ -663,11 +744,14 @@ impl Account {
         if let Some((session, label)) = pill_status {
             crate::pill::on_live_status(app, &self.id, session.as_deref(), &label);
         }
+        if is_text_append && (effect == Effect::Show || show) {
+            return Observed { effect, stream_dirty: true };
+        }
         if effect == Effect::Show || show {
             self.publish(app);
             crate::pill::sync_accounts(app);
         }
-        effect
+        Observed { effect, stream_dirty: false }
     }
 }
 
@@ -1841,16 +1925,35 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
             }
         };
         let until = tokio::time::Instant::now() + delay;
-        // Status, tools and text deltas are shown at once; the rest ends the wait.
+        // Status and tools are shown at once; streaming text deltas coalesce at
+        // ~35 fps; history-changing events end the wait after a short batch drain.
         let mut read = false;
+        let mut stream_flush_at: Option<tokio::time::Instant> = None;
         while !read {
             tokio::select! {
                 _ = tokio::time::sleep_until(until) => break,
                 _ = account.wake.notified() => break,
+                _ = async {
+                    match stream_flush_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    stream_flush_at = None;
+                    account.publish_stream(&app);
+                },
                 record = next_live(&mut live) => match record {
                     Ok(Some(record)) => {
                         last_live = Instant::now();
-                        read = account.observe(&app, &record) == Effect::Read;
+                        let obs = account.observe(&app, &record);
+                        if obs.stream_dirty {
+                            if stream_flush_at.is_none() {
+                                stream_flush_at = Some(tokio::time::Instant::now() + Duration::from_millis(STREAM_PUBLISH_MS));
+                            }
+                        } else if obs.effect == Effect::Show {
+                            stream_flush_at = None;
+                        }
+                        read = obs.effect == Effect::Read;
                     }
                     _ => {
                         live = None;
@@ -1868,12 +1971,20 @@ async fn watch(app: AppHandle, account: Arc<Account>) {
                     record = next_live(&mut live) => match record {
                         Ok(Some(record)) => {
                             last_live = Instant::now();
-                            account.observe(&app, &record);
+                            let obs = account.observe(&app, &record);
+                            if obs.stream_dirty && stream_flush_at.is_none() {
+                                stream_flush_at = Some(tokio::time::Instant::now() + Duration::from_millis(STREAM_PUBLISH_MS));
+                            } else if !obs.stream_dirty && obs.effect == Effect::Show {
+                                stream_flush_at = None;
+                            }
                         }
                         _ => live = None,
                     },
                 }
             }
+        }
+        if stream_flush_at.take().is_some() {
+            account.publish_stream(&app);
         }
     }
 }
@@ -3087,8 +3198,31 @@ pub(crate) async fn chat_always_allow(app: AppHandle, webview: tauri::Webview, a
 }
 
 async fn fetch(app: &AppHandle, id: &str, path: &str) -> std::result::Result<Vec<u8>, String> {
-    let media = chat::media_path(path).ok_or("that is not a file on Muse's computer")?;
-    connected(app, id).await.map_err(text)?.media(media).await.map_err(text)
+    let trimmed = path.trim();
+    if trimmed.starts_with("local://") || trimmed.starts_with("file://") {
+        let app = app.clone();
+        let raw = trimmed.to_string();
+        return tauri::async_runtime::spawn_blocking(move || crate::computer::read_local_media(&app, &raw))
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|(_, bytes)| bytes);
+    }
+    let media = chat::media_path(trimmed).ok_or("that is not a file on Muse's computer")?;
+    if let Ok(mut cache) = media_cache().lock() {
+        if let Some(hit) = cache.get(id, &media) {
+            return Ok(hit);
+        }
+    }
+    let bytes = connected(app, id).await.map_err(text)?.media(media.clone()).await.map_err(text)?;
+    let in_temp = existing(app, id)
+        .and_then(|a| a.change(|t| t.view.session.as_ref().is_some_and(|s| t.temp.contains(s))))
+        .unwrap_or(false);
+    if !in_temp {
+        if let Ok(mut cache) = media_cache().lock() {
+            cache.put(id, media, &bytes);
+        }
+    }
+    Ok(bytes)
 }
 
 /// A file's bytes, for showing an image or playing audio in the page.
@@ -4873,5 +5007,27 @@ mod tests {
         assert_eq!(safe_artifact_ext(Some("mermaid")), "mmd");
         assert_eq!(safe_artifact_ext(Some("exe")), "html");
         assert_eq!(safe_artifact_ext(Some("sh")), "html");
+    }
+
+    #[test]
+    fn media_cache_evicts_lru_and_clears_account() {
+        let mut cache = MediaCache::default();
+        let chunk = vec![7u8; 6 * 1024 * 1024]; // 6 MiB (max item size)
+        cache.put("a", "/media/raw/1".into(), &chunk);
+        cache.put("a", "/media/raw/2".into(), &chunk);
+        cache.put("b", "/media/raw/3".into(), &chunk);
+        cache.put("b", "/media/raw/4".into(), &chunk);
+        assert_eq!(cache.total_bytes, 24 * 1024 * 1024);
+        // Touch /media/raw/1 so /media/raw/2 becomes LRU.
+        assert_eq!(cache.get("a", "/media/raw/1").unwrap().len(), chunk.len());
+        cache.put("a", "/media/raw/5".into(), &chunk);
+        assert!(cache.get("a", "/media/raw/2").is_none());
+        assert!(cache.get("a", "/media/raw/1").is_some());
+        // Oversized items (> 6 MiB) are skipped without evicting existing items.
+        cache.put("a", "/media/raw/huge".into(), &vec![1u8; MEDIA_CACHE_MAX_ITEM + 1]);
+        assert!(cache.get("a", "/media/raw/huge").is_none());
+        cache.clear_account("a");
+        assert!(cache.get("a", "/media/raw/1").is_none());
+        assert!(cache.get("b", "/media/raw/3").is_some());
     }
 }

@@ -10,7 +10,8 @@ import { initTheme } from "../theme";
 import { ALLOW, ALWAYS, answerKey, DENY, expiry, inView, KEYS, READ_MS, SESSION } from "../approval";
 import { createAttachments, size, type Attachment } from "./attach";
 import { createChats, type ChatTab } from "./chats";
-import { copyButton, copyText, el, linksIn, markdown, setRunner } from "./markdown";
+import { copyButton, copyText, el, highlight, linksIn, markdown, setRunner } from "./markdown";
+import { checklistView, classifyImageSource, parseChecklist } from "./checklist";
 import { createMentions, type Mention } from "./mention";
 import { createPicker } from "./picker";
 import { drawActivity, startClock } from "./activity";
@@ -25,8 +26,19 @@ import { createPages } from "./pages";
 import { createVoiceUI, type VoicePhase } from "./voice";
 import { askCard } from "./askcard";
 import { askView, parseAsk } from "./ask";
-import { artifactKind, artifactLabel, artifactTitle, collectArtifacts, type Artifact, type ArtifactKind, writing } from "./page";
-import { closeViewer, onViewerChange, pageShown, pageUpdated, viewPage } from "./viewer";
+import {
+  artifactCodeLang,
+  artifactDocument,
+  artifactExt,
+  artifactKind,
+  artifactLabel,
+  artifactTitle,
+  collectArtifacts,
+  type Artifact,
+  type ArtifactKind,
+  writing,
+} from "./page";
+import { closeViewer } from "./viewer";
 import { extension, how, preview, view as viewFile, type MuseFile } from "./viewer";
 import "./chat.css";
 
@@ -420,8 +432,12 @@ const keepScrolled = (by = 0, where?: HTMLElement) => {
 framesIn(scroller);
 setRunner({ can: canRun, run: (code, language) => run(code, language, keepScrolled) });
 
-/** A file's bytes as an object URL, fetched once. */
+const isDirectMedia = (path: string) =>
+  path.startsWith("https://") || path.startsWith("http://") || path.startsWith("data:image/");
+
+/** A file's bytes as an object URL (or direct URL), fetched once. */
 function load(path: string): Promise<string> {
+  if (isDirectMedia(path)) return Promise.resolve(path);
   let url = files.get(path);
   if (!url) {
     url = invoke<ArrayBuffer>("chat_file", { path }).then((bytes) => {
@@ -434,32 +450,34 @@ function load(path: string): Promise<string> {
   return url;
 }
 
-// Pictures load when they scroll near.
+// Pictures load well ahead of the scroll viewport so scrolling never flashes;
+// only multi-megapixel (>4MP) images release decoded bitmaps when far away.
 const nearby = new IntersectionObserver(
   (entries) => {
     for (const entry of entries) {
       const img = entry.target as HTMLImageElement;
+      const path = img.dataset.path;
+      if (!path) continue;
       if (!entry.isIntersecting) {
-        // Keep the layout box, release decoded pixels and the file blob once
-        // a large image is well outside the reading window.
-        if (img.naturalWidth && img.naturalWidth * img.naturalHeight > 500_000) {
+        if (!isDirectMedia(path) && img.naturalWidth && img.naturalWidth * img.naturalHeight > 4_000_000) {
           img.style.width = img.width + "px";
           img.style.aspectRatio = img.naturalWidth + " / " + img.naturalHeight;
           img.removeAttribute("src");
-          const path = img.dataset.path!;
           const url = files.get(path);
           files.delete(path);
-          url?.then(URL.revokeObjectURL, () => {});
+          url?.then((u) => u.startsWith("blob:") && URL.revokeObjectURL(u), () => {});
         }
         continue;
       }
-      load(img.dataset.path!).then(
-        (url) => { if (img.isConnected && img.src !== url) img.src = url; },
-        (e) => img.replaceWith(el("span", "missing", `Could not show ${img.alt}: ${e}`)),
+      load(path).then(
+        (url) => {
+          if (img.isConnected && img.src !== url) img.src = url;
+        },
+        (e) => img.replaceWith(el("span", "missing", `Could not show ${img.alt || "image"}: ${e}`)),
       );
     }
   },
-  { root: scroller, rootMargin: "300px" },
+  { root: scroller, rootMargin: "1200px 0px" },
 );
 
 /** File kinds whose contents copy to the clipboard as text or an image. */
@@ -472,6 +490,7 @@ const COPY_IMAGE: Record<string, string> = {
 };
 
 function copyable(file: MuseFile): boolean {
+  if (isDirectMedia(file.path)) return false;
   const kind = how(file);
   if (kind === "markdown" || kind === "table" || kind === "text" || kind === "page") return true;
   return kind === "image" && extension(file.name) in COPY_IMAGE;
@@ -490,9 +509,21 @@ async function copyFile(file: MuseFile): Promise<void> {
 
 function fileView(file: MuseFile): HTMLElement {
   const wrap = el("figure", file.kind);
-  const save = el("button", "", "Save");
+  const save = el("button", "", isDirectMedia(file.path) && !file.path.startsWith("data:") ? "Open" : "Save");
   save.type = "button";
   save.addEventListener("click", () => {
+    if (file.path.startsWith("data:")) {
+      const a = document.createElement("a");
+      a.href = file.path;
+      a.download = file.name || "image.png";
+      a.click();
+      save.textContent = "Saved";
+      return;
+    }
+    if (isDirectMedia(file.path)) {
+      open(file.path);
+      return;
+    }
     save.textContent = "Saving…";
     invoke("chat_save", { path: file.path }).then(
       () => (save.textContent = "Saved to Downloads"),
@@ -509,10 +540,9 @@ function fileView(file: MuseFile): HTMLElement {
   const label = el("span", "name", file.name);
   caption.append(label, el("span", "faint", size(file.bytes)));
   if (how(file) !== null) {
-    // The whole card opens the file in the side panel. Buttons and media
-    // keep their own actions, so a click from inside one does not open it.
+    // Clicking opens a zoom/document overlay inside the chat (never a right sidebar).
     wrap.classList.add("openable");
-    wrap.title = how(file) === "outside" ? `Open ${file.name} in its program` : `Open ${file.name} beside the chat`;
+    wrap.title = how(file) === "outside" ? `Open ${file.name} in its program` : `Inspect ${file.name}`;
     wrap.addEventListener("click", (event) => {
       if (!event.isTrusted || (event.target as HTMLElement).closest("button, audio, video")) return;
       void viewFile(file, problem, frameActions(null));
@@ -622,52 +652,145 @@ function artifactSvg(kind: ArtifactKind): SVGSVGElement {
   return svg;
 }
 
-/** A Claude-style tactile card in the chat stream for an interactive Artifact.
-    Clicking opens it live in the split panel beside the chat. */
-function artifactCard(title: string, kind: ArtifactKind, source: string, complete: boolean, message: Message): HTMLElement {
-  const art = pages.get(title);
-  const verIdx = art ? art.versions.findIndex((v) => v.source === source) : -1;
-  const verNum = verIdx >= 0 ? verIdx + 1 : (art?.versions.length || 1);
-  const active = pageShown() === title;
-  const card = el("button", `artifact-card${active ? " active" : ""}${complete ? "" : " building"}`);
-  card.type = "button";
-  card.dataset.artifactTitle = title;
-  card.title = `Open "${title}" in the Artifact panel`;
-  const icon = el("span", "artifact-icon");
-  icon.append(artifactSvg(kind));
-  const info = el("span", "artifact-info");
-  info.append(el("b", "", title));
-  const sub = complete
-    ? `${artifactLabel(kind)}${verNum > 1 || (art?.versions.length ?? 0) > 1 ? ` · v${verNum}` : ""} · Click to open`
-    : `Building ${artifactLabel(kind).toLowerCase()}…`;
-  info.append(el("small", "", sub));
-  if (!complete) {
-    const bar = el("span", "artifact-progress");
-    bar.append(el("span", "writing-bar"));
-    info.append(bar);
-  }
-  const cta = el("span", "artifact-cta", active ? "Viewing" : complete ? "Open" : "Live");
-  card.append(icon, info, cta);
-  card.addEventListener("click", (event) => {
-    if (!event.isTrusted) return;
-    openArtifact(title, source, kind, complete, message);
+/** Render a markdown `![alt](src)` image inline right where Muse placed it,
+    tracking its normalized path so `message.files` does not duplicate it below. */
+function inlineImageNode(src: string, alt: string, seen: Set<string>, message: Message): HTMLElement | null {
+  const classified = classifyImageSource(src);
+  if (!classified) return null;
+  const resolved = classified.kind === "tunnel" ? classified.path : classified.url;
+  seen.add(resolved);
+  seen.add(src.trim());
+  const rawName = decodeURIComponent(resolved.split(/[?#]/)[0].split("/").pop() || "image.png");
+  const fileName = /\.[a-z0-9]{2,5}$/i.test(rawName) ? rawName : `${alt.trim().replace(/[^a-z0-9_-]+/gi, "-") || "image"}.png`;
+  const file: MuseFile = { path: resolved, kind: "image", name: fileName, bytes: null };
+
+  const wrap = el("span", "md-media");
+  const img = el("img", "md-img");
+  img.decoding = "async";
+  img.alt = alt || fileName;
+  img.title = `${alt || fileName} · Click to zoom`;
+  img.addEventListener("load", () => {
+    if (stuck) scroller.scrollTop = scroller.scrollHeight;
   });
-  return card;
+  img.addEventListener("click", (event) => {
+    if (!event.isTrusted) return;
+    void viewFile(file, problem, frameActions(message));
+  });
+  if (classified.kind === "direct") {
+    img.loading = "lazy";
+    img.src = resolved;
+    img.addEventListener("error", () => {
+      const fallback = el("button", "md-img-fallback", `Open image: ${alt || resolved}`);
+      fallback.type = "button";
+      fallback.addEventListener("click", (ev) => ev.isTrusted && open(resolved));
+      wrap.replaceWith(fallback);
+    });
+  } else {
+    img.dataset.path = resolved;
+    nearby.observe(img);
+  }
+
+  const bar = el("span", "md-media-bar");
+  const labelText = alt && alt !== src && alt !== rawName ? alt : fileName;
+  bar.append(el("span", "md-media-caption", labelText));
+
+  const zoom = el("button", "", "Zoom");
+  zoom.type = "button";
+  zoom.addEventListener("click", (event) => {
+    if (!event.isTrusted) return;
+    event.stopPropagation();
+    void viewFile(file, problem, frameActions(message));
+  });
+  bar.append(zoom);
+
+  if (copyable(file)) {
+    const copy = el("button", "", "Copy");
+    copy.type = "button";
+    copy.addEventListener("click", async (event) => {
+      if (!event.isTrusted) return;
+      event.stopPropagation();
+      copy.disabled = true;
+      try {
+        await copyFile(file);
+        copy.textContent = "Copied";
+        setTimeout(() => {
+          copy.textContent = "Copy";
+          copy.disabled = false;
+        }, 1500);
+      } catch (e) {
+        copy.disabled = false;
+        problem(e);
+      }
+    });
+    bar.append(copy);
+  }
+
+  const save = el("button", "", classified.kind === "direct" && !resolved.startsWith("data:") ? "Open" : "Save");
+  save.type = "button";
+  save.addEventListener("click", (event) => {
+    if (!event.isTrusted) return;
+    event.stopPropagation();
+    if (resolved.startsWith("data:")) {
+      const a = document.createElement("a");
+      a.href = resolved;
+      a.download = fileName;
+      a.click();
+      save.textContent = "Saved";
+      return;
+    }
+    if (classified.kind === "direct") {
+      open(resolved);
+      return;
+    }
+    save.textContent = "Saving…";
+    invoke("chat_save", { path: resolved }).then(
+      () => (save.textContent = "Saved"),
+      (e) => {
+        save.textContent = "Save";
+        problem(e);
+      },
+    );
+  });
+  bar.append(save);
+
+  wrap.append(img, bar);
+  return wrap;
 }
 
-/** A block Muse chose to show instead of code: a question with buttons, an
-    interactive Artifact card (opening in the split panel), or a compact
-    inline widget. */
-function liveBlock(message: Message, answer: string | null, index: number, source: string, complete: boolean, lang: string, info: string): HTMLElement | null {
+/** A block Muse chose to show interactively inline in chat:
+    - ```muse-ask: quick option buttons
+    - ```muse-checklist / ```checklist: interactive checklist & structured inputs
+    - ```artifact / ```page / ```svg / ```mermaid / ```html / ```widget: live
+      visual artifacts, diagrams, and widgets rendered directly in chat (never
+      forcing a separate right sidebar). */
+function liveBlock(
+  message: Message,
+  answer: string | null,
+  index: number,
+  source: string,
+  complete: boolean,
+  lang: string,
+  info: string,
+): HTMLElement | null {
   if (lang === "muse-ask") {
-    if (!complete) return writing();
+    if (!complete) return writing("Preparing a question…");
     const questions = parseAsk(source);
     return questions ? askView(questions, answer, (text) => void send(text, message.id || null)) : null;
+  }
+  if (lang === "muse-checklist" || lang === "checklist") {
+    if (!complete) return writing("Preparing checklist…");
+    const spec = parseChecklist(source);
+    return spec
+      ? checklistView(spec, keepFor(message, `checklist-${index}`), answer, (text) => void send(text, message.id || null))
+      : null;
   }
   const kind = artifactKind(lang, source);
   if (kind !== null) {
     const title = artifactTitle(source, kind, info);
-    return artifactCard(title, kind, source, complete, message);
+    if (!complete && (kind === "svg" || kind === "mermaid")) {
+      return writing(`Drawing ${artifactLabel(kind).toLowerCase()}…`);
+    }
+    return artifactFrameFor(message, String(index), source, complete, kind, title);
   }
   return frameFor(message, String(index), source, complete, lang === "html" && usesNetwork(source));
 }
@@ -675,7 +798,15 @@ function liveBlock(message: Message, answer: string | null, index: number, sourc
 /** Frames in the chat, by message and place. A message is drawn again
     whenever it changes, but a running frame stays where it is: moving one in
     the page would start it over. */
-type Frame = { node: LiveFrameEl; text: LiveText | null; page: boolean };
+type Frame = {
+  node: LiveFrameEl;
+  text: LiveText | null;
+  page: boolean;
+  rawSource?: string;
+  title?: string;
+  kind?: ArtifactKind;
+  updateBar?: (title: string, complete: boolean, rawSource: string) => void;
+};
 const liveFrames = new Map<string, Frame>();
 
 function fileFrameFor(file: MuseFile): HTMLElement {
@@ -698,6 +829,140 @@ function fileFrameFor(file: MuseFile): HTMLElement {
     resized: keepScrolled,
   });
   liveFrames.set(id, { node, text: null, page: true });
+  return node;
+}
+
+/** Render a titled Artifact, SVG graphic, or Mermaid diagram directly inline
+    in chat with Preview/Code toggle, Expand height toggle, Reset, Copy & Save,
+    and full two-way `keepFor` / `frameActions` interactivity. */
+function artifactFrameFor(
+  message: Message,
+  slot: string,
+  rawSource: string,
+  done: boolean,
+  kind: ArtifactKind,
+  title: string,
+): HTMLElement {
+  const id = `${view?.session ?? "main"}|${normId(message.id) || message.seq}#art-${slot}`;
+  const doc = artifactDocument(rawSource, kind, title);
+  const had = liveFrames.get(id);
+  if (had) {
+    had.rawSource = rawSource;
+    had.title = title;
+    had.updateBar?.(title, done, rawSource);
+    had.text?.update(doc, done);
+    if (had.node.isConnected) {
+      const stand = el("i", "live-here");
+      stand.dataset.live = id;
+      return stand;
+    }
+    return had.node;
+  }
+
+  const text = new LiveText(doc, done);
+  const actions = frameActions(message);
+  let currentRaw = rawSource;
+  let currentTitle = title;
+  let showingCode = false;
+  let codePane: HTMLElement | null = null;
+  let codeBtn!: HTMLButtonElement;
+  let expandBtn!: HTMLButtonElement;
+  let node!: LiveFrameEl;
+
+  const renderInlineCode = () => {
+    const lit = highlight(currentRaw, artifactCodeLang(kind));
+    const pre = el("pre", "inline-artifact-code");
+    pre.append(lit?.node ?? el("code", "", currentRaw));
+    return pre;
+  };
+
+  node = liveFrame({
+    id,
+    feed: text.feed,
+    page: true,
+    keep: keepFor(message, slot),
+    actions,
+    label: `${title} · ${done ? artifactLabel(kind) : "Building…"}`,
+    tools: [
+      [
+        "Code",
+        () => {
+          showingCode = !showingCode;
+          codeBtn.textContent = showingCode ? "Preview" : "Code";
+          codeBtn.setAttribute("aria-pressed", String(showingCode));
+          node.classList.toggle("showing-code", showingCode);
+          if (showingCode) {
+            codePane?.remove();
+            codePane = renderInlineCode();
+            node.append(codePane);
+          } else {
+            codePane?.remove();
+            codePane = null;
+          }
+        },
+      ],
+      [
+        "Expand",
+        () => {
+          const expanded = node.classList.toggle("expanded");
+          expandBtn.textContent = expanded ? "Compact" : "Expand";
+          expandBtn.setAttribute("aria-pressed", String(expanded));
+          node.dispatchEvent(new Event("muse:refit"));
+        },
+      ],
+      [
+        "Reset",
+        () => {
+          if (showingCode) {
+            showingCode = false;
+            codeBtn.textContent = "Code";
+            codeBtn.setAttribute("aria-pressed", "false");
+            node.classList.remove("showing-code");
+            codePane?.remove();
+            codePane = null;
+          }
+          node.reload?.();
+        },
+      ],
+      [
+        "Copy",
+        () => void copyText(currentRaw).then((ok) => notice(ok ? "Copied." : "Copy failed.")),
+      ],
+      [
+        "Save",
+        () =>
+          void invoke("chat_save_page", { name: currentTitle, html: currentRaw, ext: artifactExt(kind) }).then(
+            () => notice("Saved to Downloads."),
+            problem,
+          ),
+      ],
+    ],
+    resized: keepScrolled,
+  });
+
+  node.classList.add("is-artifact");
+  node.dataset.artifactTitle = title;
+  const barButtons = node.querySelectorAll<HTMLButtonElement>(":scope > .widget-bar > button");
+  codeBtn = barButtons[0];
+  expandBtn = barButtons[1];
+  const barLabel = node.querySelector<HTMLElement>(":scope > .widget-bar > span");
+
+  const updateBar = (nextTitle: string, nextDone: boolean, nextRaw: string) => {
+    currentTitle = nextTitle;
+    currentRaw = nextRaw;
+    node.dataset.artifactTitle = nextTitle;
+    if (barLabel) {
+      const nextLabel = `${nextTitle} · ${nextDone ? artifactLabel(kind) : "Building…"}`;
+      if (barLabel.textContent !== nextLabel) barLabel.textContent = nextLabel;
+    }
+    if (showingCode && codePane) {
+      const fresh = renderInlineCode();
+      codePane.replaceWith(fresh);
+      codePane = fresh;
+    }
+  };
+
+  liveFrames.set(id, { node, text, page: true, rawSource, title, kind, updateBar });
   return node;
 }
 
@@ -725,7 +990,6 @@ function frameFor(message: Message, slot: string, source: string, done: boolean,
     actions,
     label: page ? "Interactive" : "Interactive widget",
     tools: [
-      ["Open in panel", () => openArtifact(artifactTitle(text.text, "html"), text.text, "html", text.done, message)],
       ["Reset", () => node.reload?.()],
       ["Copy code", () => void copyText(text.text).then((ok) => notice(ok ? "Copied." : "Copy failed."))],
     ],
@@ -768,36 +1032,21 @@ function settle(now: HTMLElement, next: HTMLElement) {
   }
 }
 
-/** Artifacts in this chat, by title (page.ts), and how many versions each had. */
+/** Artifacts in this chat, by title (page.ts), for the quick jump menu. */
 let pages = new Map<string, Artifact>();
-let pageCounts: Map<string, number> | null = null;
-/** Artifacts the user closed in this chat: title -> version count dismissed. */
-const dismissedArtifacts = new Map<string, number>();
+let lastPagesSig = "";
+let lastActivitySig = "";
 
 const artifactsPicker = createPicker($("artifacts-picker"), $<HTMLButtonElement>("artifacts-button"), $("artifacts-menu"));
 
-function syncActiveArtifactCards(shownTitle: string | null) {
-  for (const card of log.querySelectorAll<HTMLElement>(".artifact-card[data-artifact-title]")) {
-    const active = shownTitle !== null && card.dataset.artifactTitle === shownTitle;
-    card.classList.toggle("active", active);
-    const cta = card.querySelector(".artifact-cta");
-    if (cta) cta.textContent = active ? "Viewing" : card.classList.contains("building") ? "Live" : "Open";
-  }
-  for (const item of $("artifacts-menu").querySelectorAll<HTMLButtonElement>("[data-artifact-title]")) {
-    item.setAttribute("aria-checked", String(shownTitle !== null && item.dataset.artifactTitle === shownTitle));
-  }
+function jumpToInlineArtifact(title: string) {
+  const matches = [...log.querySelectorAll<HTMLElement>(`[data-artifact-title="${CSS.escape(title)}"]`)];
+  const target = matches[matches.length - 1];
+  if (!target) return;
+  target.scrollIntoView({ behavior: "smooth", block: "center" });
+  target.classList.add("artifact-highlight");
+  setTimeout(() => target.classList.remove("artifact-highlight"), 1600);
 }
-
-onViewerChange((shownTitle, dismissedTitle) => {
-  if (dismissedTitle) {
-    const art = pages.get(dismissedTitle);
-    dismissedArtifacts.set(dismissedTitle, art?.versions.length ?? 1);
-  }
-  syncActiveArtifactCards(shownTitle);
-  if (!shownTitle && view && document.body.classList.contains("activity-open")) {
-    drawActivity($("activity-list"), tasks(view.messages, view.activity ?? [], view.session));
-  }
-});
 
 function drawArtifactsMenu() {
   const picker = $("artifacts-picker");
@@ -810,75 +1059,41 @@ function drawArtifactsMenu() {
     menu.replaceChildren();
     return;
   }
-  const active = pageShown();
   const list = [...pages.values()].reverse();
   menu.replaceChildren(
     ...list.map((art) => {
       const btn = el("button");
       btn.type = "button";
-      btn.setAttribute("role", "menuitemradio");
+      btn.setAttribute("role", "menuitem");
       btn.dataset.artifactTitle = art.title;
-      btn.setAttribute("aria-checked", String(active === art.title));
       const latest = art.versions[art.versions.length - 1];
       const icon = el("span", "art-menu-icon");
       icon.append(artifactSvg(latest?.kind ?? art.kind));
       const copy = el("span", "art-menu-copy");
       copy.append(
         el("b", "", art.title),
-        el("small", "", `${artifactLabel(latest?.kind ?? art.kind)}${art.versions.length > 1 ? ` · ${art.versions.length} versions` : ""}`),
+        el("small", "", `${artifactLabel(latest?.kind ?? art.kind)}${art.versions.length > 1 ? ` · ${art.versions.length} versions` : ""} · Jump in chat`),
       );
       btn.append(icon, copy);
       btn.addEventListener("click", (event) => {
         if (!event.isTrusted) return;
         artifactsPicker.setOpen(false);
-        dismissedArtifacts.delete(art.title);
-        void viewPage(art, art.versions.length - 1, problem, "preview", frameActions(null));
+        jumpToInlineArtifact(art.title);
       });
       return btn;
     }),
   );
 }
 
-function openArtifact(title: string, source: string, kind: ArtifactKind = "html", complete = true, message: Message | null = null) {
-  dismissedArtifacts.delete(title);
-  const existing = pages.get(title);
-  const artifact: Artifact = existing ?? { title, kind, versions: [{ source, kind, complete }] };
-  const at = artifact.versions.findIndex((v) => v.source === source);
-  void viewPage(artifact, at >= 0 ? at : artifact.versions.length - 1, problem, "preview", frameActions(message));
-}
-
-/** Track every Artifact in the chat: keep the header switcher up to date,
-    stream live into an open Artifact pane, and auto-open brand new Artifacts
-    beside the chat on wide screens (just like Claude). */
+/** Track every inline Artifact in the chat for the header jump picker,
+    memoized so unchanged message history is never re-parsed. */
 function trackPages(messages: Message[]) {
+  const last = messages[messages.length - 1];
+  const sig = `${messages.length}|${last?.seq ?? 0}|${last?.id ?? ""}|${last?.done ? 1 : 0}|${last?.text.length ?? 0}`;
+  if (sig === lastPagesSig) return;
+  lastPagesSig = sig;
   pages = collectArtifacts(messages);
   drawArtifactsMenu();
-  const before = pageCounts;
-  if (!messages.length) return;
-  pageCounts = new Map([...pages].map(([title, page]) => [title, page.versions.length]));
-  const shown = pageShown();
-  if (shown && pages.has(shown)) {
-    pageUpdated(pages.get(shown)!, problem, frameActions(null));
-  }
-  if (!before) return;
-  const newest = messages[messages.length - 1];
-  if (!newest || (newest.at_ms && Date.now() - newest.at_ms > 5 * 60_000)) return;
-  for (const [title, art] of pages) {
-    const prevCount = before.get(title) ?? 0;
-    if (prevCount >= art.versions.length) continue;
-    if (shown === title) {
-      pageUpdated(art, problem, frameActions(null));
-      continue;
-    }
-    const dismissedCount = dismissedArtifacts.get(title) ?? 0;
-    if (dismissedCount >= art.versions.length) continue;
-    // Wait until a streaming artifact has a real title or enough substance before auto-opening.
-    const latest = art.versions[art.versions.length - 1];
-    if (latest && !latest.complete && title === "Artifact" && latest.source.length < 240) continue;
-    if (window.innerWidth >= 1000) {
-      void viewPage(art, art.versions.length - 1, problem, "preview", frameActions(null));
-    }
-  }
 }
 
 function draw(message: Message, answer: string | null, byId: Map<string, Message>): HTMLElement {
@@ -888,19 +1103,39 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   if (message.push) node.append(el("span", "note", `${museName()} wrote first`));
   if (message.uses?.length) node.append(usesView(message.uses));
   let links: string[] = [];
+  const inlineMediaSeen = new Set<string>();
   if (message.text) {
     const body = el("div", "body");
     if (message.role === "assistant") {
-      // Only an assistant message may carry widget blocks; a user's message,
-      // a quote and a tool result never reach this branch. A block still
-      // being written shows as code until it is complete.
-      body.append(markdown(separateAnswers(message.text), open, (index, source, complete, lang, info) => liveBlock(message, answer, index, source, complete, lang, info)));
-    }
-    else body.textContent = message.text;
+      // Only an assistant message may carry live blocks, inline images, and
+      // interactive checklists; user messages stay plain text.
+      body.append(
+        markdown(
+          separateAnswers(message.text),
+          open,
+          (index, source, complete, lang, info) => liveBlock(message, answer, index, source, complete, lang, info),
+          {
+            streaming: !message.done,
+            media: (src, alt) => inlineImageNode(src, alt, inlineMediaSeen, message),
+            onCheckSubmit: (items) => {
+              const lines = items.map((it) => `- [${it.checked ? "x" : " "}] ${it.label}`);
+              void send(`Checklist update:\n${lines.join("\n")}`, message.id || null);
+            },
+          },
+        ),
+      );
+    } else body.textContent = message.text;
     links = linksIn(body);
     node.append(body);
   }
-  for (const file of message.files) node.append(fileView(file));
+  for (const file of message.files) {
+    if (inlineMediaSeen.size > 0) {
+      const classified = classifyImageSource(file.path);
+      const norm = classified ? (classified.kind === "tunnel" ? classified.path : classified.url) : file.path;
+      if (inlineMediaSeen.has(file.path) || inlineMediaSeen.has(norm)) continue;
+    }
+    node.append(fileView(file));
+  }
   if (message.role === "user" && message.files.length) {
     const sent = el("span", "file-sent", "✓ Sent to Muse");
     sent.title = "Attachment appears in the conversation history";
@@ -987,6 +1222,35 @@ function msgHead(): HTMLElement {
 
 const day = (ms: number) => new Date(ms).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" });
 
+/** Fast zero-allocation 32-bit FNV-1a hash so drawLog never runs JSON.stringify
+    over 200 full markdown messages on every streaming frame. */
+function fnv32(text: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+function messageRenderKey(m: Message, answer: string | null): string {
+  let k = `${m.seq}|${m.id}|${m.role}|${m.done ? 1 : 0}|${m.push ? 1 : 0}|${m.at_ms}|${m.reply_to ?? ""}|${m.intro ? 1 : 0}|${m.text.length}:${fnv32(m.text)}`;
+  if (m.tool_result !== null) k += `|tr:${m.tool_result.length}:${fnv32(m.tool_result)}`;
+  if (m.html !== null) k += `|h:${m.html.length}:${fnv32(m.html)}`;
+  if (m.files.length) {
+    k += "|f:" + m.files.map((f) => `${f.path}:${f.kind}:${f.name}:${f.bytes ?? ""}`).join(",");
+  }
+  if (m.choices.length) {
+    k += "|ch:" + m.choices.map((c) => `${c.selected ?? ""}:${c.options.join("\x1f")}`).join(",");
+  }
+  if (m.card) {
+    k += `|c:${m.card.id ?? ""}:${m.card.kind}:${m.card.title}:${m.card.subtitle ?? ""}:${m.card.url ?? ""}:${m.card.status ?? ""}`;
+  }
+  if (m.voices.length) k += `|v:${m.voices.join(",")}`;
+  if (m.uses?.length) k += `|u:${m.uses.join(",")}`;
+  if (answer !== null) k += `|a:${answer.length}:${fnv32(answer)}`;
+  return k;
+}
 /** Trails, asks and turn heads, kept so what is unfolded stays so. */
 const stepNodes = new Map<string, { key: string; node: HTMLElement }>();
 const dayNodes = new Map<string, HTMLElement>();
@@ -1050,8 +1314,7 @@ function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolea
     const answer = answers.get(message.seq) ?? (pending[0]?.text || null);
     // Live backend widget state/version mirrors the running iframe; changing
     // it on a background poll must never trigger a DOM redraw of the widget.
-    const { widget_state: _ws, widget_version: _wv, ...stable } = message;
-    const key = JSON.stringify([stable, answer]);
+    const key = messageRenderKey(message, answer);
     const id = msgKey(message);
     let entry = drawn.get(id);
     if (entry?.key !== key) {
@@ -1095,7 +1358,6 @@ function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolea
   for (const k of drawn.keys()) if (!present.has(k)) drawn.delete(k);
   for (const [id, frame] of liveFrames) if (!frame.node.isConnected) liveFrames.delete(id);
   for (const id of stepNodes.keys()) if (!kept.has(id)) stepNodes.delete(id);
-  syncActiveArtifactCards(pageShown());
 }
 
 function resultView(result: string): HTMLElement {
@@ -1344,8 +1606,15 @@ function render(toEnd = false) {
   paintComposer();
   const doing = line?.text ?? "";
   drawLog(view.messages, view.activity ?? [], view.more, busy, doing, work.since);
-  if (document.body.classList.contains("activity-open") && !document.body.classList.contains("viewer-open")) {
-    drawActivity($("activity-list"), tasks(view.messages, view.activity ?? [], view.session));
+  if (document.body.classList.contains("activity-open")) {
+    const acts = view.activity ?? [];
+    const lastAct = acts[acts.length - 1];
+    const lastMsg = view.messages[view.messages.length - 1];
+    const actSig = `${view.session ?? ""}|${view.messages.length}|${lastMsg?.seq ?? 0}|${lastMsg?.text.length ?? 0}|${acts.length}|${lastAct?.id ?? ""}|${lastAct?.state ?? ""}|${lastAct?.output?.length ?? 0}`;
+    if (actSig !== lastActivitySig) {
+      lastActivitySig = actSig;
+      drawActivity($("activity-list"), tasks(view.messages, acts, view.session));
+    }
   }
   const out = view.connection === "signed_out" || view.connection === "expired";
   const empty = $("empty");
@@ -1512,8 +1781,8 @@ function show(next: View) {
   if (switched) {
     if (dictating) stopDictation(true, false);
     pending = [];
-    pageCounts = null;
-    dismissedArtifacts.clear();
+    lastPagesSig = "";
+    lastActivitySig = "";
     closeViewer(false);
     nearby.disconnect();
     widgetStates.clear();
@@ -1522,7 +1791,7 @@ function show(next: View) {
     drawn.clear();
     liveFrames.clear();
     stepNodes.clear();
-    for (const url of files.values()) url.then(URL.revokeObjectURL, () => {});
+    for (const url of files.values()) url.then((u) => u.startsWith("blob:") && URL.revokeObjectURL(u), () => {});
     files.clear();
   }
   const first = !view?.messages.length;
@@ -2007,7 +2276,7 @@ $("activity-toggle").addEventListener("click", () => {
 startClock($("activity-list"));
 startTrailClock(log);
 const peekPage = createPages($("pages"), $("activity-badge"),
-  () => document.body.classList.contains("activity-open") && !document.body.classList.contains("viewer-open"), problem);
+  () => document.body.classList.contains("activity-open"), problem);
 
 $("jump").addEventListener("click", () => {
   scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
@@ -2151,8 +2420,8 @@ void listen<string | null>(
     if (event.payload) return signInStatus(event.payload, true);
     signInStatus("");
     view = null;
-    pageCounts = null;
-    dismissedArtifacts.clear();
+    lastPagesSig = "";
+    lastActivitySig = "";
     closeViewer(false);
     nearby.disconnect();
     widgetStates.clear();

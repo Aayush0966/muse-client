@@ -255,11 +255,14 @@ fn list_markdown(data: &Value) -> Option<String> {
 
 /// The media route for a sandbox path or media URL, or None if it is neither.
 pub fn media_path(reference: &str) -> Option<String> {
+    let reference = reference.trim();
     let relative = if let Some(rest) = reference.strip_prefix("sandbox://") {
         rest.to_string()
     } else if reference.starts_with("https://") || reference.starts_with("http://") {
         let url = url::Url::parse(reference).ok()?;
         url.path().strip_prefix("/media/raw/")?.to_string()
+    } else if reference.contains("://") || reference.starts_with("data:") || reference.starts_with("javascript:") {
+        return None;
     } else {
         reference.to_string()
     };
@@ -287,9 +290,9 @@ fn kind_of(mime: Option<&str>, name: &str) -> &'static str {
     let family = mime.and_then(|m| m.split('/').next()).unwrap_or("");
     let extension = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match (family, extension.as_str()) {
-        ("image", _) | ("", "png" | "jpg" | "jpeg" | "gif" | "webp") => "image",
-        ("audio", _) | ("", "mp3" | "wav" | "ogg" | "m4a") => "audio",
-        ("video", _) | ("", "mp4" | "webm" | "mov") => "video",
+        ("image", _) | ("", "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "avif" | "ico" | "jfif") => "image",
+        ("audio", _) | ("", "mp3" | "wav" | "ogg" | "m4a" | "flac" | "opus" | "aac") => "audio",
+        ("video", _) | ("", "mp4" | "webm" | "mov" | "mkv") => "video",
         _ => "file",
     }
 }
@@ -306,33 +309,96 @@ fn keep_extension(label: String, name: &str) -> String {
     }
 }
 
-fn add_file(files: &mut Vec<File>, item: &Value) {
-    let path = match item {
+fn extract_item_path(item: &Value) -> Option<&str> {
+    match item {
         Value::String(s) => Some(s.as_str()),
-        other => other["path"].as_str().or_else(|| other["variants"]["original"].as_str()),
+        other => [
+            &other["path"],
+            &other["file_path"],
+            &other["image_path"],
+            &other["media_path"],
+            &other["variants"]["original"],
+            &other["variants"]["large"],
+            &other["variants"]["medium"],
+            &other["variants"]["default"],
+            &other["variants"]["preview"],
+            &other["image_url"],
+            &other["media_url"],
+            &other["src"],
+            &other["url"],
+            &other["uri"],
+        ]
+        .into_iter()
+        .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty())),
+    }
+}
+
+fn add_file(files: &mut Vec<File>, item: &Value) {
+    add_file_with_hint(files, item, false);
+}
+
+fn add_file_with_hint(files: &mut Vec<File>, item: &Value, hint_image: bool) {
+    let Some(raw_path) = extract_item_path(item) else { return };
+    if item["missing"] == Value::Bool(true) {
+        return;
+    }
+    let mime = item["mime"]
+        .as_str()
+        .or_else(|| item["mime_type"].as_str())
+        .or_else(|| item["content_type"].as_str())
+        .map(String::from);
+    let raw_name = file_name(raw_path);
+    let mut detected_kind = kind_of(mime.as_deref(), &raw_name);
+    if detected_kind == "file" && hint_image {
+        detected_kind = "image";
+    }
+
+    let normalized_path = if raw_path.starts_with("sandbox://") || raw_path.contains("/media/raw/") {
+        if media_path(raw_path).is_none() {
+            return;
+        }
+        raw_path.to_string()
+    } else if raw_path.starts_with("workspace/") || raw_path.starts_with("/workspace/") {
+        let candidate = format!("sandbox://{}", raw_path.trim_start_matches('/'));
+        if media_path(&candidate).is_none() {
+            return;
+        }
+        candidate
+    } else if raw_path.starts_with("local://") {
+        if detected_kind != "image" {
+            return;
+        }
+        raw_path.to_string()
+    } else if (raw_path.starts_with("https://") || raw_path.starts_with("http://")) && detected_kind == "image" {
+        if url::Url::parse(raw_path).is_err() {
+            return;
+        }
+        raw_path.to_string()
+    } else {
+        return;
     };
-    let Some(path) = path else { return };
-    let is_media = path.starts_with("sandbox://") || path.contains("/media/raw/");
-    if !is_media || item["missing"] == Value::Bool(true) || media_path(path).is_none() {
+
+    if files.iter().any(|f| f.path == normalized_path) {
         return;
     }
-    if files.iter().any(|f| f.path == path) {
-        return;
-    }
-    let mime = item["mime"].as_str().or_else(|| item["mime_type"].as_str()).map(String::from);
-    let name = file_name(path);
+    let name = file_name(&normalized_path);
     files.push(File {
-        path: path.to_string(),
-        kind: kind_of(mime.as_deref(), &name),
-        name: first(&[&item["label"], &item["filename"]]).map(|label| keep_extension(label, &name)).unwrap_or(name),
+        path: normalized_path,
+        kind: detected_kind,
+        name: first(&[&item["label"], &item["filename"], &item["alt"], &item["caption"]])
+            .map(|label| keep_extension(label, &name))
+            .unwrap_or(name),
         mime,
-        bytes: item["byte_len"].as_u64().or_else(|| item["bytes_len"].as_u64()),
+        bytes: item["byte_len"]
+            .as_u64()
+            .or_else(|| item["bytes_len"].as_u64())
+            .or_else(|| item["size"].as_u64()),
     });
 }
 
-/// sandbox:// links written into text.
-fn sandbox_links(text: &str) -> impl Iterator<Item = &str> {
-    text.match_indices("sandbox://").map(|(start, _)| {
+/// sandbox:// or local:// links written into text.
+fn media_links_in_text<'a>(text: &'a str, scheme: &'static str) -> impl Iterator<Item = &'a str> {
+    text.match_indices(scheme).map(|(start, _)| {
         let rest = &text[start..];
         let end = rest.find(|c: char| c.is_whitespace() || ")]\"'>".contains(c)).unwrap_or(rest.len());
         &rest[..end]
@@ -342,14 +408,15 @@ fn sandbox_links(text: &str) -> impl Iterator<Item = &str> {
 /// Every downloadable file an event refers to.
 fn files_of(event: &Value) -> Vec<File> {
     let payload = &event["payload"];
+    let image_event = payload["kind"] == "image";
     let mut files = Vec::new();
     if let Some(data) = payload["data"].as_object() {
-        for value in data.values() {
+        add_file_with_hint(&mut files, &payload["data"], image_event);
+        for (key, value) in data {
+            let key_is_image = image_event || matches!(key.as_str(), "image" | "images" | "photo" | "photos" | "media");
             match value {
-                Value::Array(items) => items.iter().for_each(|i| add_file(&mut files, i)),
-                Value::Object(o) if o.contains_key("path") || o.contains_key("variants") => {
-                    add_file(&mut files, value)
-                }
+                Value::Array(items) => items.iter().for_each(|i| add_file_with_hint(&mut files, i, key_is_image)),
+                Value::Object(_) => add_file_with_hint(&mut files, value, key_is_image),
                 _ => {}
             }
         }
@@ -368,8 +435,13 @@ fn files_of(event: &Value) -> Vec<File> {
         }
     }
     for text in [&payload["fallback_text"], &payload["data"]["fallback_text"], &payload["display_text"], &payload["content"]] {
-        for link in text.as_str().into_iter().flat_map(sandbox_links) {
-            add_file(&mut files, &Value::from(link));
+        if let Some(s) = text.as_str() {
+            for link in media_links_in_text(s, "sandbox://") {
+                add_file(&mut files, &Value::from(link));
+            }
+            for link in media_links_in_text(s, "local://") {
+                add_file_with_hint(&mut files, &Value::from(link), true);
+            }
         }
     }
     files
@@ -965,6 +1037,20 @@ mod tests {
         let image = shown("image", "Poster", json!({"images": [{"path": "sandbox://workspace/a b.png", "mime": "image/png", "byte_len": 3}]}));
         assert_eq!(image.files[0].kind, "image");
         assert!(image.card.is_none());
+        let direct = shown("image", "Chart", json!({"path": "workspace/plots/chart.svg"}));
+        assert_eq!(direct.files[0].path, "sandbox://workspace/plots/chart.svg");
+        assert_eq!(direct.files[0].kind, "image");
+        let variant = shown("image", "Render", json!({"variants": {"large": "sandbox://workspace/out.avif"}}));
+        assert_eq!(variant.files[0].path, "sandbox://workspace/out.avif");
+        assert_eq!(variant.files[0].kind, "image");
+        let remote = shown("image", "Remote", json!({"image_url": "https://cdn.example.com/diagram.webp"}));
+        assert_eq!(remote.files[0].path, "https://cdn.example.com/diagram.webp");
+        assert_eq!(remote.files[0].kind, "image");
+        let local = to_message(&said("assistant", json!({
+            "display_text": "Here it is:\n\n![Screenshot](local:///home/user/pic.png)",
+        }))).unwrap();
+        assert_eq!(local.files[0].path, "local:///home/user/pic.png");
+        assert_eq!(local.files[0].kind, "image");
         let upload = to_message(&said("user", json!({
             "display_text": "[image:image/jpeg workspace/up.jpg] look",
             "metadata": {"attachments": [{"path": "workspace/up.jpg", "mime_type": "image/jpeg", "filename": "up.jpg"}]},
@@ -1094,10 +1180,12 @@ mod tests {
     #[test]
     fn media_paths_cannot_climb() {
         assert_eq!(media_path("sandbox://workspace/a b.png").unwrap(), "/media/raw/workspace/a%20b.png");
+        assert_eq!(media_path("workspace/charts/out.png").unwrap(), "/media/raw/workspace/charts/out.png");
         assert_eq!(media_path("https://x.metaaivm.com/media/raw/workspace/p").unwrap(), "/media/raw/workspace/p");
         assert!(media_path("sandbox://workspace/../etc").is_none());
         assert!(media_path("sandbox://workspace/%2e%2e/etc").is_none());
         assert!(media_path("https://evil.com/other").is_none());
+        assert!(media_path("local:///home/user/pic.png").is_none());
     }
 
     #[test]

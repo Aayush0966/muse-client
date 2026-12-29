@@ -67,10 +67,11 @@ const POLICY = [
 ].join("; ");
 
 /** Frames running at once. Past this, the ones longest off screen stop, and
-    start again as they come near. */
-const MOST_LIVE = 16;
-/** The tallest an inline frame grows; past it the frame scrolls. */
+    start again as they come near. Kept bounded so WebKit iframe memory stays low. */
+const MOST_LIVE = 8;
+/** The tallest an inline frame grows by default; `.expanded` lifts the cap. */
 const TALLEST = 900;
+const TALLEST_EXPANDED = 1800;
 
 /** Runs inside the frame: reports the height its content needs. The root is
     always at least as tall as the frame, so a page that fits is measured by
@@ -194,10 +195,12 @@ const PAGE_POLICY = [
 function head(page: boolean, fill: boolean, saved: unknown, doctype: string): string {
   const meta = `<meta http-equiv="Content-Security-Policy" content="${page ? PAGE_POLICY : POLICY}">`;
   const { cssVars, snapshot } = readTheme();
+  const isLight = document.documentElement.dataset.mode === "light" || getComputedStyle(document.documentElement).colorScheme === "light";
+  const scheme = isLight ? "light" : "dark";
   const rootBg = page && fill ? `html{background:${snapshot.canvas};min-height:100%}` : `html,body{margin:0;padding:0;background:transparent}`;
   const css = [
     `:root{${cssVars}}`,
-    `html{color-scheme:dark}`,
+    `html{color-scheme:${scheme}}`,
     rootBg,
     `:where(*,*::before,*::after){box-sizing:border-box}`,
     `:where(body){margin:0;color:var(--text);font:14px/1.55 var(--sans);-webkit-font-smoothing:antialiased}`,
@@ -212,7 +215,8 @@ function head(page: boolean, fill: boolean, saved: unknown, doctype: string): st
     `::-webkit-scrollbar-corner{background:transparent}`,
   ].join("");
   const themeAttr = JSON.stringify(snapshot.name).replace(/</g, "\\u003c");
-  const base = `<style>${css}</style><script>document.documentElement.setAttribute("data-theme","dark");document.documentElement.setAttribute("data-muse-theme",${themeAttr})</script>`;
+  const schemeAttr = JSON.stringify(scheme);
+  const base = `<style>${css}</style><script>document.documentElement.setAttribute("data-theme",${schemeAttr});document.documentElement.setAttribute("data-muse-theme",${themeAttr})</script>`;
   return `${doctype || "<!doctype html>"}${meta}${base}${bridge(saved, snapshot)}${fill ? "" : REPORTER}`;
 }
 
@@ -479,8 +483,11 @@ export function liveFrame(opts: FrameOptions): LiveFrameEl {
       frame.src = frame.src;
     };
 
+    let lastReported = 0;
     const resize = (to: number) => {
-      const next = Math.min(TALLEST, Math.max(40, Math.round(to)));
+      lastReported = to;
+      const cap = wrap.classList.contains("expanded") ? TALLEST_EXPANDED : TALLEST;
+      const next = Math.min(cap, Math.max(40, Math.round(to)));
       const by = next - (height || box.offsetHeight);
       if (opts.fill || frozen || Math.abs(by) < 2) return;
       // Still arriving: only ever grow, so half a page does not bounce.
@@ -495,6 +502,13 @@ export function liveFrame(opts: FrameOptions): LiveFrameEl {
       wrap.classList.add("drawn");
       opts.resized?.(by, wrap);
     };
+    wrap.dataset.refit = "1";
+    wrap.addEventListener("muse:refit", () => {
+      if (lastReported > 0) {
+        frozen = false;
+        resize(lastReported);
+      }
+    });
 
     const heard = (data: Heard) => {
       if (data.loader === true) return begin();
