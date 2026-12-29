@@ -32,6 +32,33 @@ pub struct Card {
     pub status: Option<String>,
 }
 
+/// Pure display data from Muse. A task update is never an app-tool request.
+#[derive(Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct TaskUpdate {
+    pub id: u32,
+    pub title: String,
+    pub state: String,
+    #[serde(default)]
+    pub note: String,
+    pub progress: Option<u8>,
+}
+
+impl TaskUpdate {
+    fn parse(value: Value) -> Option<Self> {
+        let mut update: Self = serde_json::from_value(value).ok()?;
+        if update.id == 0 || update.title.trim().is_empty()
+            || !matches!(update.state.as_str(), "queued" | "working" | "blocked" | "done" | "failed" | "cancelled")
+            || update.progress.is_some_and(|n| n > 100)
+        {
+            return None;
+        }
+        update.title = update.title.trim().chars().take(100).collect();
+        update.note = update.note.trim().chars().take(320).collect();
+        Some(update)
+    }
+}
+
 #[derive(Serialize, Clone, PartialEq, Debug, Default)]
 pub struct Message {
     pub seq: i64,
@@ -63,6 +90,8 @@ pub struct Message {
     pub intro: bool,
     /// The app's answer to a tool request; not something the user typed.
     pub tool_result: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub task_updates: Vec<TaskUpdate>,
     /// Things Muse asked this app to do. Never sent to the page.
     #[serde(skip)]
     pub requests: Vec<Value>,
@@ -104,7 +133,7 @@ fn strip_user(message: &mut Message) {
         return;
     }
     message.intro = !take_blocks(&mut message.text, CONTEXT_OPEN, CONTEXT_CLOSE).is_empty();
-    // Messages sent before 0.2.22 carried a longer note.
+    // Hide current access instructions and legacy mode notes.
     take_blocks(&mut message.text, MODE_OPEN, MODE_CLOSE);
     for mark in [WORK_MARK, CHAT_MARK] {
         if let Some(rest) = message.text.strip_suffix(mark).filter(|rest| rest.is_empty() || rest.ends_with('\n')) {
@@ -124,19 +153,14 @@ pub fn normalize_assistant_id(id: &str) -> &str {
     id.strip_prefix("assistant-msg-").filter(|rest| !rest.is_empty()).unwrap_or(id)
 }
 
-/// Clean a live streaming draft for display: strips any complete or in-progress
-/// ```muse-app tool blocks so raw JSON never flashes in the chat bubble.
-pub fn clean_draft_text(text: &str) -> String {
-    split_requests(text).0
-}
-
-/// Take the ```muse-app blocks out of a reply: (the rest, the requests). A
-/// block still being written is hidden and not acted on.
-fn split_requests(text: &str) -> (String, Vec<Value>) {
+/// Only complete, top-level Muse fences are meaningful. Separate display
+/// updates from executable requests at the parser, including in live drafts.
+pub(super) fn split_requests(text: &str) -> (String, Vec<Value>, Vec<TaskUpdate>) {
+    let mut updates = Vec::new();
     let mut rest = String::new();
     let mut requests = Vec::new();
-    // The fence of an open block: ordinary (false = skip) or ours.
-    let mut open: Option<(String, bool)> = None;
+    // (opening marks, language). Leave ordinary code samples intact.
+    let mut open: Option<(String, &str)> = None;
     let mut body = String::new();
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
@@ -144,21 +168,33 @@ fn split_requests(text: &str) -> (String, Vec<Value>) {
             None => {
                 let marks: String = trimmed.chars().take_while(|c| *c == '`' || *c == '~').collect();
                 if marks.len() >= 3 {
-                    let ours = trimmed[marks.len()..].trim() == FENCE;
-                    open = Some((marks, ours));
-                    if ours {
+                    let language = trimmed[marks.len()..].trim();
+                    open = Some((marks, language));
+                    if matches!(language, FENCE | "muse-tasks") {
                         continue;
                     }
                 }
                 rest.push_str(line);
             }
-            Some((marks, ours)) => {
+            Some((marks, language)) => {
                 let closes = trimmed.starts_with(marks.as_str()) && trimmed.chars().all(|c| marks.starts_with(c));
-                if !*ours {
+                if !matches!(*language, FENCE | "muse-tasks") {
                     // Another language's block, even one showing ours inside.
                     rest.push_str(line);
                 } else if !closes {
                     body.push_str(line);
+                } else if *language == "muse-tasks" {
+                    if body.len() <= 32_768 && updates.len() < 32 {
+                        if let Ok(value) = serde_json::from_str::<Value>(body.trim()) {
+                            let rows = match value {
+                                Value::Array(rows) => rows,
+                                row => vec![row],
+                            };
+                            let remaining = 32 - updates.len();
+                            updates.extend(rows.into_iter().take(remaining).filter_map(TaskUpdate::parse));
+                        }
+                    }
+                    body.clear();
                 } else {
                     match serde_json::from_str::<Value>(body.trim()) {
                         Ok(Value::Array(items)) => requests.extend(items),
@@ -175,7 +211,7 @@ fn split_requests(text: &str) -> (String, Vec<Value>) {
         }
     }
     requests.truncate(MOST_REQUESTS);
-    (rest.trim().to_string(), requests)
+    (rest.trim().to_string(), requests, updates)
 }
 
 /// Names arrive wrapped in Unicode isolates.
@@ -581,7 +617,8 @@ pub fn to_message(event: &Value) -> Option<Message> {
     if message.role == "user" {
         strip_user(&mut message);
     } else if assistant {
-        let (rest, requests) = split_requests(&message.text);
+        let (rest, requests, updates) = split_requests(&message.text);
+        message.task_updates = updates;
         message.text = rest;
         message.requests = requests;
     }
@@ -592,6 +629,7 @@ pub fn to_message(event: &Value) -> Option<Message> {
         && message.uses.is_empty()
         && message.tool_result.is_none()
         && !message.intro
+        && message.task_updates.is_empty()
         && message.requests.is_empty();
     (!empty).then_some(message)
 }
@@ -618,19 +656,20 @@ pub fn is_reply(message: &Message, baseline: i64) -> bool {
     message.role == "assistant" && message.seq > baseline && message.done && !message.push && !message.text.is_empty()
 }
 
-/// A finished assistant reply newer than `baseline`, including file/card/widget
-/// replies without plain text (excludes pushes and bare tool-request wrappers).
-pub fn has_reply(message: &Message, baseline: i64) -> bool {
+/// Content the user can read. Bare tools and status updates are silent.
+pub fn visible_reply(message: &Message) -> bool {
     message.role == "assistant"
-        && message.seq > baseline
-        && message.done
-        && !message.push
         && (!message.text.is_empty()
             || !message.files.is_empty()
             || message.card.is_some()
             || message.html.is_some()
             || !message.choices.is_empty()
             || !message.voices.is_empty())
+}
+
+/// A finished assistant reply newer than the send, including files or widgets.
+pub fn has_reply(message: &Message, baseline: i64) -> bool {
+    message.seq > baseline && message.done && !message.push && visible_reply(message)
 }
 
 #[derive(Serialize, Clone, PartialEq, Debug)]
@@ -993,10 +1032,49 @@ mod tests {
     }
 
     #[test]
+    fn task_reports_are_display_only_and_survive_history() {
+        let report = r#"```muse-tasks
+[{"id":7,"title":"Rename","state":"working","note":"Checking redirects","progress":50},
+ {"id":8,"title":"Build","state":"blocked","note":"Needs access"}]
+```"#;
+        let event = said("assistant", json!({"display_text": report}));
+        let history = messages(&json!({"chat_events":[event]}));
+        let m = &history[0];
+        assert_eq!(m.task_updates.len(), 2);
+        assert_eq!(m.task_updates[0].progress, Some(50));
+        assert!(m.text.is_empty() && m.requests.is_empty() && !has_reply(m, 0));
+        let user = to_message(&said("user", json!({"display_text": report}))).unwrap();
+        assert!(user.task_updates.is_empty() && user.text == report);
+        let both = format!("{report}\n```muse-app\n{{\"tool\":\"inspect\",\"muse_task\":7}}\n```\nReady");
+        let (text, calls, tasks) = split_requests(&both);
+        assert_eq!((text.as_str(), calls.len(), tasks.len()), ("Ready", 1, 2));
+        assert!(split_requests(&format!("````\n{report}\n````")).2.is_empty());
+        assert!(split_requests(report.trim_end_matches('`')).2.is_empty());
+    }
+
+    #[test]
+    fn malformed_task_reports_cannot_start_tools_or_change_state() {
+        let input = r#"```muse-tasks
+[{"tool":"open"},{"state":"done","id":0,"title":"No"},
+ {"state":"working","id":1,"title":"No","progress":101},
+ {"state":"unknown","id":2,"title":"No"},
+ {"state":"done","id":3,"title":"Yes","note":"Verified"}]
+```"#;
+        let (_, calls, tasks) = split_requests(input);
+        assert!(calls.is_empty());
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, 3);
+    }
+
+    #[test]
     fn the_mode_mark_is_hidden_and_only_on_its_own_line() {
         let shown = |text: &str| to_message(&said("user", json!({"display_text": text}))).unwrap().text;
         assert_eq!(shown("Book it\n\n[W]"), "Book it");
         assert_eq!(shown("Book it\n\n[C]"), "Book it");
+        for (work, enabled) in [(true, true), (true, false), (false, true), (false, false)] {
+            let note = crate::gateway::apptools::mode_note(work, enabled);
+            assert_eq!(shown(&format!("Book it\n\n{note}")), "Book it");
+        }
         // The user's own words stay, also when they look like a mark.
         assert_eq!(shown("press [W]"), "press [W]");
         assert_eq!(shown("[W]\nis a key\n\n[C]"), "[W]\nis a key");

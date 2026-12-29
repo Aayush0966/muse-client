@@ -1,8 +1,8 @@
 // The panel beside the chat: the pages Muse works in (pages.ts), and under
-// them what it did, one task per request, with every step of each.
+// them what it did, grouped by the task IDs Muse reports.
 import { el } from "./markdown";
 import { row, span } from "./steps";
-import type { Task } from "./taskTimeline";
+import { isOpen, statusLabel, type Task } from "./taskTimeline";
 
 const SLOW_MS = 60_000;
 
@@ -29,29 +29,37 @@ function live(say: string, since: number, tag: string, name: string) {
   return node;
 }
 
-function taskView(task: Task, first: boolean, doing: string): HTMLElement {
+function taskView(task: Task, first: boolean): HTMLElement {
   const node = el("details", "task");
-  node.open = chosen.get(task.id) ?? (first || task.current || task.steps.some(s => s.state === "running"));
-  const running = task.steps.filter((s) => s.state === "running");
-  const failed = task.steps.filter((s) => s.state === "failed").length;
-  const state = task.current || running.length ? "running" : failed ? "failed" : task.reply?.done ? "done" : "pending";
-  node.classList.add(state);
+  node.open = chosen.get(task.id) ?? (first || isOpen(task));
+  node.classList.add(task.state);
   const head = el("summary", "task-head");
   head.addEventListener("click", () => chosen.set(task.id, !node.open));
-  const tools = task.steps.filter(s => s.source !== "think");
-  const completed = tools.filter(s => s.state === "done").length;
-  const status = state === "running" ? "Working" : task.reply?.done ? "Answered"
-    : failed ? "Check steps" : task.shared ? "Activity" : task.progress ? "Last update" : task.sharedReply ? "Shared reply" : "Awaiting reply";
-  const count = tools.length ? `${completed}/${tools.length} steps complete` : "";
-  head.append(el("b", "", task.title), el("span", "task-state",
-    [status, count, failed ? `${failed} failed` : ""].filter(Boolean).join(" · ")));
+  const latest = task.reports[task.reports.length - 1];
+  const percent = task.progress == null ? "" : " · " + task.progress + "%";
+  const time = latest ? " · " + new Date(latest.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+  head.append(el("b", "", task.title), el("span", "task-state", statusLabel[task.state] + percent + time));
   node.append(head);
-  if (tools.length) {
+  if (task.progress != null) {
     const meter = el("progress", "task-progress");
-    meter.max = tools.length;
-    meter.value = completed;
-    meter.setAttribute("aria-label", "Completed steps so far");
+    meter.max = 100;
+    meter.value = task.progress;
+    meter.setAttribute("aria-label", "Progress reported by Muse");
     node.append(meter);
+  }
+  if (latest) {
+    const text = el("p", "task-now", latest.text);
+    text.title = "Muse updated this task at " + new Date(latest.at).toLocaleTimeString();
+    if (latest.text !== statusLabel[task.state]) node.append(text);
+    if (task.reports.length > 1) {
+      const history = el("details", "task-history");
+      history.append(el("summary", "", "Earlier updates"));
+      for (const report of task.reports.slice(0, -1)) {
+        const time = new Date(report.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        history.append(el("p", "", time + " · " + report.text));
+      }
+      node.append(history);
+    }
   }
   for (const step of task.steps) {
     const view = row(step, opened);
@@ -62,7 +70,7 @@ function taskView(task: Task, first: boolean, doing: string): HTMLElement {
   }
   if (task.reply) {
     const reply = task.reply;
-    const jump = el("button", "task-answer", reply.excerpt.replace(/\*\*|__|`/g, ""));
+    const jump = el("button", "task-answer", "View reply ↗");
     jump.title = "Go to reply";
     jump.onclick = () => {
       const article = document.querySelector<HTMLElement>(`article[data-id="${CSS.escape(reply.id)}"]`);
@@ -74,24 +82,20 @@ function taskView(task: Task, first: boolean, doing: string): HTMLElement {
     };
     node.append(jump);
   }
-  if (task.current) {
-    const last = task.steps[task.steps.length - 1];
-    if (doing) node.append(el("p", "task-now", doing));
-    if (!running.length && last) node.append(live("No new step for", last.done_ms ?? last.at_ms, "p", "task-quiet"));
-  }
   return node;
 }
 
-export function drawActivity(root: HTMLElement, list: Task[], doing: string) {
-  const active = list.filter(t => t.current);
+export function drawActivity(root: HTMLElement, list: Task[]) {
   const keep = new Set<string>();
   const nodes = list.map((task, i) => {
-    const detail = active.length === 1 && active[0] === task ? doing : "";
-    const key = JSON.stringify([task, detail, i === 0]);
+    const key = JSON.stringify([task, i === 0]);
     keep.add(task.id);
     let card = cards.get(task.id);
     if (card?.key !== key) {
-      card = { key, node: taskView(task, i === 0, detail) };
+      const node = taskView(task, i === 0);
+      const history = node.querySelector<HTMLDetailsElement>(".task-history");
+      if (history && card?.node.querySelector(".task-history[open]")) history.open = true;
+      card = { key, node };
       cards.set(task.id, card);
     }
     return card.node;
@@ -100,7 +104,7 @@ export function drawActivity(root: HTMLElement, list: Task[], doing: string) {
     cards.delete(id);
     chosen.delete(id);
   }
-  if (!nodes.length) nodes.push(el("p", "task-none", "Each task will appear here."));
+  if (!nodes.length) nodes.push(el("p", "task-none", "No task updates from Muse yet."));
   const wanted = new Set(nodes);
   for (const child of [...root.children]) if (!wanted.has(child as HTMLElement)) child.remove();
   nodes.forEach((node, index) => {

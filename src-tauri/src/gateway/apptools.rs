@@ -29,8 +29,7 @@ const MOST_RESULTS: usize = 12_000;
 pub struct Memory {
     /// Chat -> the newest message already looked at for requests.
     pub marks: HashMap<String, i64>,
-    /// The rules this Muse was last given, by fingerprint. It is told once and
-    /// keeps them in its own memory; every message then says only [W] or [C].
+    /// Legacy fingerprint from clients that taught the rules once.
     pub taught: String,
     /// The skill file last written to the Muse computer, by fingerprint.
     pub context: String,
@@ -136,7 +135,7 @@ Mix formats in one reply when that helps: one plain sentence, then an Artifact o
 
 const PAGE_TOOLS: &str = r#"| tool | arguments |
 |---|---|
-| open | url. Opens a new tab in the user's app |
+| open | url. Opens a new tab in the user's app. Omit url only for an explicitly requested blank tab |
 | read_tab | max_chars? (4000 by default, up to 12000; raise only when needed), links?, selector? |
 | inspect | selector? (links, buttons and form fields with selectors) |
 | click | text or selector; near_text?, within?, index? |
@@ -146,7 +145,8 @@ const PAGE_TOOLS: &str = r#"| tool | arguments |
 | scroll | direction (up, down, top, bottom) |
 | wait | selector or text; timeout_ms? |
 | screenshot | (the picture is attached to the result) |
-| list_tabs, close_tab, back, forward, reload | tab_id? |
+| list_tabs | no arguments |
+| close_tab, back, forward, reload | tab_id |
 | attention | message. Asks the user to look, for a sign-in or CAPTCHA |
 | ask | message. A yes or no question to the user |
 | ask_muse | question; to? (the other Muse's name, needed only with three or more); check? (true reads an answer that took longer than the wait). Asks the user's other Muse and gives you its answer |"#;
@@ -163,7 +163,7 @@ pub fn skill_file(skills: &[(String, String, String)], relay: Option<(&str, bool
         format!("## Asking the app\n\n{HOW}\n")
     };
     let mut out = format!(
-        "---\nname: {SKILL}\ndescription: Work mode in the user's Muse desktop app: their browser, their other Muse, skills, tools and interactive replies. Read this before any website visit, check, login or form, and whenever a skill or tool might fit.\n---\n\n# The user's Muse desktop app\n\n{RULES}\n\n## Reply formats\n\n{FORMATS}\n\n{how_section}\n## Browser tools\n\nThese act in tabs of the user's app. They never touch the chat.\n\n{PAGE_TOOLS}\n"
+        "---\nname: {SKILL}\ndescription: Work mode in the user's Muse desktop app: their browser, their other Muse, skills, tools and interactive replies. Read this before any website visit, check, login or form, and whenever a skill or tool might fit.\n---\n\n# The user's Muse desktop app\n\n{RULES}\n\n## Task reports\n\n{TASK_NOTE}\n\nSend updates alongside tool calls and final answers. For separate concurrent tasks use chat-scoped muse-app blocks with muse_task, even if the relay is configured. Never put commands, secrets, or private reasoning in task notes. State the concrete action, result or blocker. Keep the task list in this conversation, never in another chat.\n\n## Reply formats\n\n{FORMATS}\n\n{how_section}\n## Browser tools\n\nThese act in tabs of the user's app. They never touch the chat. Pass tab_id from open or list_tabs on every call that targets a page. With several tabs open the app will ask which one you mean.\n\n{PAGE_TOOLS}\n"
     );
     out.push_str("\n## Computer tools (Work mode)\n\nFiles and commands on the user's computer, inside folders they allowed. Names only here: send {\"tool\": \"computer_help\"} for arguments and the allowed folders before first use.\n\n");
     for (name, about) in crate::computer::TOOLS {
@@ -188,16 +188,24 @@ pub fn skill_file(skills: &[(String, String, String)], relay: Option<(&str, bool
     out
 }
 
-/// The rules of both modes. Kept in the skill file, and told to Muse once.
-const RULES: &str = r#"The app ends each of the user's messages with a line holding only [W] or [C]. That line is from the app: never mention it. It overrides your defaults.
+/// Keep task ownership with Muse even before skill sync, or with app access off.
+/// A report is display metadata, independent of the app-tool permission.
+const TASK_NOTE: &str = r#"You own task tracking. Identify independent jobs, including in ordinary prose. Reuse a stable positive id per job across turns in this chat. Assign a new id for new work. Report each job at start, meaningful changes and finish in a fenced muse-tasks JSON block:
+```muse-tasks
+[{"id":1,"title":"Check build","state":"working","note":"Running tests","progress":40}]
+```
+Use queued, working, blocked, done, failed or cancelled. Omit progress unless measurable (0-100). Only mark done after verification. Keep other jobs open. This is display data, never a tool. Continue working after an interim report. Do not end a turn with only metadata. Give each final result its own visible paragraph. Skip small talk."#;
+
+/// The rules of both modes. Kept in Muse's installed skill across restarts.
+const RULES: &str = r#"The app ends each user message with its current access and [W] or [C]. Respect these settings on this turn. Keep the mode note hidden.
 
 How long to answer, in both modes: let the question decide. A status, a yes or no, a small fact: one or two lines. Why, how, compare, explain, plan, teach: a full answer with the reasons, the steps and an example where one helps, in normal sentences. Always the answer first, facts exact, no filler. Do not cut what the user needs to be brief, and do not pad to look thorough.
-While you work, do not narrate: the app already shows every step you take. No "Loading", no "Scrolling". Between steps a reply may hold only the ```muse-app block. Write words when you learned something the user would want to know now, and one complete answer at the end.
-When asked for multiple independent tasks, give each its own paragraph under a separate Markdown heading ### Task 1, ### Task 2, etc. Match the user's order and numbering. Report each outcome or blocker separately. For each muse-app request associated with one of those tasks, include the top-level field "muse_task": 1 (or the matching positive task number). Omit it for shared work. For other tools with a display label, prefix only the label with "Task N:". Never rename files or alter commands to add labels.
+While you work, do not narrate: the app already shows every step you take. No "Loading", no "Scrolling". Between steps send task reports and tool requests without filler. Write words when you learned something the user would want to know now, and one complete answer at the end.
+Maintain the task list yourself, in both modes. Follow the Task reports section. A follow-up, correction or status question about a job keeps its id. Start new jobs in user order and never recycle ids. Skip task metadata for small talk. Include a separate ### Task N paragraph per outcome, using each job's id. Add "muse_task": N to each related muse-app request. For other tools prefix only a display label with "Task N:". Leave shared work untagged. Never alter files or commands to add labels.
 
 [W] Work mode:
-1. You control the user's app by writing a ```muse-app block in your reply, for example {"tool": "open", "url": "https://example.com"}. The app runs it and sends you "[muse-app result]". You always have this control.
-2. Websites (visit, check, login, form, purchase, reading a specific site) happen only in the app, never in your own browser, so the user can watch and take over. Open a NEW tab for each task with open, work only in that tab, and close_tab when done. Your own web search is fine for finding pages. Stuck, a login or a CAPTCHA: use attention and wait.
+1. You control the user's app by writing a ```muse-app block in your reply, for example {"tool": "open", "url": "https://example.com"}. The app runs it and sends you "[muse-app result]". Use it only when app access is enabled. Wait for the result and use its tab_id on every action in that tab.
+2. Websites (visit, check, login, form, purchase, reading a specific site) happen only in the app, never in your own browser, so the user can watch and take over. Use open with an absolute HTTPS URL for each new task. Inspect before clicking. On wait_error the tab exists, so wait or inspect it again. If unsure which tab opened, list_tabs before retrying. Your own web search is fine for finding pages. Stuck, a login or a CAPTCHA: use attention and wait.
 3. When the user's other Muse knows or owns something you need, ask it with ask_muse: one clear, self-contained question. When it asks you, just answer.
 4. Before building, researching or checking anything, look at the user's workflows (workflow_list), skills and the app's tools. If one fits, use it without being asked.
 5. Choose the reply format yourself: ```muse-ask for decisions, ```artifact (with a <title>) for interactive visualizations, dashboards, tools and reports that open beside the chat (same title creates a new version), ```mermaid or ```svg for diagrams, and compact ```html only for small inline widgets. Read SKILL.md for theme variables, charting CDNs and window.muse interactivity hooks.
@@ -207,6 +215,17 @@ When asked for multiple independent tasks, give each its own paragraph under a s
 /// The one line every message carries.
 pub fn marker(work: bool) -> &'static str {
     if work { chat::WORK_MARK } else { chat::CHAT_MARK }
+}
+
+/// Short enough to travel with every turn, even before skill sync succeeds.
+/// strip_user removes this envelope from history in the client.
+pub fn mode_note(work: bool, enabled: bool) -> String {
+    let instruction = match (work, enabled) {
+        (false, _) => "Chat mode. Discussion and research only. Do not use app tools or the desktop browser.",
+        (true, false) => "Work mode. App access is disabled in Settings. Do not use app tools or claim to open tabs.",
+        (true, true) => r#"Work mode with app access. Use the Muse Client browser for websites. Read .agents/skills/muse-client-app/SKILL.md. Use open for a new tab. Without the relay send a fenced muse-app block containing {"tool":"open","url":"https://example.com"} with the requested URL. Wait for the result. Use its tab_id for inspect, click and read_tab. Use list_tabs to recover a tab. Never claim success before verifying."#,
+    };
+    format!("{}\n{instruction}\n{TASK_NOTE}\n{}\n\n{}", chat::MODE_OPEN, chat::MODE_CLOSE, marker(work))
 }
 
 /// Kept for reference/tests only; the app no longer injects rule blocks or
@@ -311,7 +330,7 @@ pub fn pill_step(request: &Value) -> String {
         "list_dir" => with_detail("Listing", arg("path"), "List folder"),
         "git_status" => with_detail("Git status", arg("repo"), "Git status"),
         "git_diff" => with_detail("Git diff", arg("repo").or_else(|| arg("path")), "Git diff"),
-        "open" | "navigate" | "open_tab" => with_detail("Opening", arg("url"), "Open site"),
+        "open" | "navigate" | "open_tab" | "new_tab" => with_detail("Opening", arg("url"), "Open site"),
         "desktop_screenshot" | "screenshot" => "Screenshot".into(),
         "desktop_focus" => with_detail("Focusing", arg("match").or_else(|| arg("address")), "Focus window"),
         "desktop_click" => {
@@ -326,7 +345,7 @@ pub fn pill_step(request: &Value) -> String {
             }
         }
         "click" => with_detail("Click", arg("text").or_else(|| arg("selector")), "Click"),
-        "desktop_type" | "type" => with_detail("Typing", arg("text"), "Type"),
+        "desktop_type" | "type" => "Typing".into(),
         "desktop_key" | "press_key" => with_detail("Key", arg("key"), "Press key"),
         "desktop_windows" => "List windows".into(),
         "desktop_controls" => with_detail("Reading controls", arg("match").or_else(|| arg("address")), "Read controls"),
@@ -352,7 +371,7 @@ pub fn describe(app: Option<&AppHandle>, request: &Value) -> (String, String) {
     let text = |key: &str| request[key].as_str().unwrap_or_default().to_string();
     let name = text("tool");
     let title = match name.as_str() {
-        "open" | "navigate" | "open_tab" => "Open site",
+        "open" | "navigate" | "open_tab" | "new_tab" => "Open site",
         "read_tab" => "Read page",
         "inspect" => "Look over page",
         "click" => "Click",
@@ -396,6 +415,9 @@ pub fn describe(app: Option<&AppHandle>, request: &Value) -> (String, String) {
         _ => "",
     };
     if !title.is_empty() {
+        if matches!(name.as_str(), "type" | "desktop_type") {
+            return (title.into(), super::progress::short(&text("label")));
+        }
         let argv = request["argv"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "));
         let detail = ["url", "question", "message", "text", "selector", "key", "direction", "path", "repo", "command", "id", "run"]
             .iter()
@@ -438,7 +460,7 @@ fn result_cap(request: &Value) -> usize {
 
 /// Do one request for `account`. Blocks (a question may wait for the user):
 /// never call it on an async worker or the main thread. `work`: the chat is
-/// in Work mode (computer tools need it).
+/// in Work mode (all app tools require it).
 pub fn run(app: &AppHandle, account: &str, request: &Value, mode: crate::approvals::ApprovalMode, work: bool) -> Outcome {
     let fail = |text: String| Outcome { ok: false, text, image: None };
     if let Some(error) = request["error"].as_str() {
@@ -447,6 +469,9 @@ pub fn run(app: &AppHandle, account: &str, request: &Value, mode: crate::approva
     let Some(name) = request["tool"].as_str().filter(|n| !n.is_empty()) else {
         return fail("give a \"tool\"".into());
     };
+    if !work {
+        return fail("Chat mode is active. App actions require switching this chat to Work mode.".into());
+    }
     if !crate::agents::settings(app).app_tools {
         return fail("the user has turned app tools off in Settings".into());
     }
@@ -475,7 +500,7 @@ pub fn run(app: &AppHandle, account: &str, request: &Value, mode: crate::approva
     if let Some(args) = args.as_object_mut() {
         args.remove("tool");
     }
-    let action = if matches!(name, "open" | "navigate") { "open_tab" } else { name };
+    let action = if matches!(name, "open" | "navigate" | "new_tab") { "open_tab" } else { name };
     if name == "ask_muse" {
         let question = request["question"].as_str().or_else(|| request["message"].as_str()).unwrap_or_default();
         let check = request["check"].as_bool() == Some(true);
@@ -523,7 +548,12 @@ mod no_control_tests {
     }
 
     #[test]
-    fn a_message_carries_only_its_mode() {
+    fn mode_notes_match_app_access() {
+        let enabled = mode_note(true, true);
+        assert!(enabled.contains("tab_id") && enabled.contains("muse-app") && enabled.ends_with("[W]"));
+        assert!(mode_note(true, false).contains("disabled"));
+        assert!(mode_note(false, true).ends_with("[C]"));
+        assert!(!mode_note(false, true).contains("tab_id"));
         assert_eq!((marker(true), marker(false)), ("[W]", "[C]"));
         let rules = teach();
         assert!(rules.contains("[W]") && rules.contains("[C]") && rules.contains("SKILL.md") && rules.len() < 3_400, "{}", rules.len());
@@ -560,7 +590,8 @@ mod tests {
         let file = skill_file(&[("muse-client-x".into(), "X".into(), "does x".into())], None);
         let rules = teach();
         assert!(rules.starts_with(chat::CONTEXT_OPEN) && rules.ends_with(chat::CONTEXT_CLOSE));
-        assert!(file.contains(RULES));
+        assert!(file.contains(RULES) && file.contains(TASK_NOTE));
+        assert!(mode_note(false, false).contains(TASK_NOTE));
         assert!(file.starts_with("---\nname: muse-client-app") && file.contains("muse-client-x/SKILL.md") && file.contains("ask_muse"));
         assert!(file.contains("`run_command`") && file.contains("computer_help") && file.contains("`workflow_run`") && !file.contains("argv"), "computer tools: names in the file, schema on demand");
         assert!(!file.contains("does x"), "skills: names in the file, the skill itself on demand");
@@ -601,6 +632,11 @@ mod tests {
             pill_step(&json!({"tool": "desktop_key", "key": "ctrl+c"})),
             "Key: ctrl+c"
         );
+        for tool in ["type", "desktop_type"] {
+            let request = json!({"tool": tool, "label": "Password", "text": "private input"});
+            assert_eq!(pill_step(&request), "Typing");
+            assert_eq!(describe(None, &request).1, "Password");
+        }
         // Secrets in commands are redacted before reaching the pill.
         let secret_step = pill_step(&json!({
             "tool": "shell_run",

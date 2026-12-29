@@ -2,6 +2,8 @@ export type Account = { id: string; label: string };
 export type MuseActivity = { account_id: string; name: string | null; action: string | null };
 // Mirrors TabStatus in src-tauri/src/tabs.rs.
 export type TabStatus = {
+  browser_steps?: [number, string][];
+  acting?: boolean;
   tab_id: string;
   kind: "chat" | "page";
   account_id: string;

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent } from "react";
 import { BESIDE_PX, GUTTER_PX, loadSplit, saveSplit, shortUrl, TOOLBAR_HEIGHT_PX } from "../storage";
 import type { Account, TabStatus } from "../types";
+import { actionOf, locationOf, tabLabel } from "../chat/browserActivity";
 import { Favicon, TabActivity } from "./bits";
 import { Icon } from "./icons";
 
@@ -97,10 +98,12 @@ function Toolbar({
       {pages.length > 1 && (
         <div className="page-tabs" role="tablist" aria-label="Pages">
           {pages.map((p) => {
-            const name = p.title || shortUrl(p.url) || "New tab";
+            const name = tabLabel(p) + " · " + (p.title || locationOf(p));
+            const action = actionOf(p);
             return (
-              <button key={p.tab_id} role="tab" aria-selected={p.tab_id === tabId} aria-label={name} title={name} onClick={() => onShow(p.tab_id, p.account_id)}>
+              <button key={p.tab_id} role="tab" aria-selected={p.tab_id === tabId} aria-label={name} title={[name, action].filter(Boolean).join(" · ")} onClick={() => onShow(p.tab_id, p.account_id)}>
                 <Favicon url={p.url} />
+                {p.working && <span className="acting-page">{name}</span>}
                 {p.working ? <span className="live-dot" /> : p.attention && <span className="dot wait" />}
               </button>
             );
@@ -136,7 +139,9 @@ function Toolbar({
           else if (e.key === "Escape") e.currentTarget.blur();
         }}
       />
-      <TabActivity muses={tab.muses} accounts={accounts} compact />
+      <TabActivity muses={tab.muses.map(m => ({
+        ...m, action: m.action ? actionOf(tab) : null,
+      }))} accounts={accounts} compact />
       {/* Nothing to take over in a page Muse never touched. */}
       {(tab.takeover || tab.muses.length > 0) && (
         <button

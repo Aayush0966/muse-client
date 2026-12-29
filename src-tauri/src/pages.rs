@@ -204,6 +204,11 @@ pub(crate) fn open(
 pub(crate) fn open_blank(app: &AppHandle, account: &str) -> Result<String, String> {
     let account = super::sanitize_id(account);
     let below = shown_tab(app, &account);
+    open_url(app, &account, blank_url(app), None, true, Some(&below), true)
+}
+
+/// Use the same isolated New Tab document for user and Muse-created tabs.
+pub(crate) fn blank_url(app: &AppHandle) -> WebviewUrl {
     let theme = super::sanitize_id(&super::agents::settings(app).theme);
     let url = if theme == "wallpaper" {
         match super::wallpaper::compact_query(app) {
@@ -213,16 +218,7 @@ pub(crate) fn open_blank(app: &AppHandle, account: &str) -> Result<String, Strin
     } else {
         format!("newtab.html?theme={theme}")
     };
-    open_url(
-        app,
-        &account,
-        // Its own profile, so it cannot read the theme: it is told.
-        WebviewUrl::App(url.into()),
-        None,
-        true,
-        Some(&below),
-        true,
-    )
+    WebviewUrl::App(url.into())
 }
 
 fn next_id(app: &AppHandle) -> String {

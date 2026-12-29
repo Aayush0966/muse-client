@@ -25,6 +25,8 @@ const CHANGED_EVENT: &str = "tabs://changed";
 
 #[derive(Default)]
 struct Tab {
+    // A small, in-memory trail per page. Never record typed input.
+    browser_steps: Vec<(u64, String)>,
     active: BTreeMap<u64, (String, &'static str)>,
     recent: HashMap<String, (Instant, &'static str)>,
     /// Picks an account's default tab.
@@ -79,6 +81,8 @@ struct MuseActivity {
 
 #[derive(Serialize)]
 pub(crate) struct TabStatus {
+    browser_steps: Vec<(u64, String)>,
+    acting: bool,
     /// The account id for a chat tab, "page-<n>" for a page tab.
     tab_id: String,
     /// "chat" or "page".
@@ -165,6 +169,12 @@ pub(crate) fn begin_action(
         }
         inner.next_action += 1;
         tab.active.insert(inner.next_action, (actor.clone(), action));
+        if super::pages::is_page_id(id) && action != "Opening page" {
+            if tab.browser_steps.len() == 5 {
+                tab.browser_steps.remove(0);
+            }
+            tab.browser_steps.push((inner.next_action, action.to_string()));
+        }
         tab.last_used = Some(Instant::now());
         inner.muse_tabs.insert(actor.clone(), (id.to_string(), Instant::now()));
         Ok(inner.next_action)
@@ -180,6 +190,33 @@ pub(crate) struct Action {
     app: AppHandle,
     tab: String,
     token: u64,
+}
+
+impl Action {
+    /// Drop emits the change. Track the action token so overlapping clicks
+    /// retain their original order even if the second finishes first.
+    pub(crate) fn click_result<E>(&self, result: &Result<serde_json::Value, E>) {
+        let label = match result {
+            Err(_) => "Click failed".into(),
+            Ok(value) => {
+                let Some(clicked) = value.get("clicked") else { return };
+                let text = clicked["text"].as_str().unwrap_or_default().trim();
+                if text.is_empty() {
+                    format!("Clicked {}", clicked["tag"].as_str().unwrap_or("element"))
+                } else {
+                    let label: String = crate::debug::redact(text).chars().take(72).collect();
+                    format!("Clicked “{label}”")
+                }
+            }
+        };
+        with(&self.app, |inner| {
+            if let Some((_, line)) = inner.tabs.get_mut(&self.tab)
+                .and_then(|tab| tab.browser_steps.iter_mut().find(|(token, _)| *token == self.token))
+            {
+                *line = label;
+            }
+        });
+    }
 }
 
 impl Drop for Action {
@@ -219,6 +256,10 @@ pub(crate) fn page_opened(app: &AppHandle, id: &str, actor: Option<&str>, unseen
         tab.by_muse = by_muse;
         tab.unseen = unseen;
         if let Some(actor) = actor {
+            // Includes blank tabs and popups opened by links, even though
+            // these do not wait for the new document before returning.
+            inner.next_action += 1;
+            tab.browser_steps.push((inner.next_action, "Opening page".into()));
             tab.recent.insert(actor.to_string(), (Instant::now(), "Opening page"));
             inner.muse_tabs.insert(actor.to_string(), (id.to_string(), Instant::now()));
         }
@@ -641,6 +682,8 @@ pub(crate) async fn get_tabs_status(app: AppHandle) -> Result<Vec<TabStatus>, St
                     }
                 });
                 TabStatus {
+                    browser_steps: tab.map(|t| t.browser_steps.clone()).unwrap_or_default(),
+                    acting: !takeover && tab.is_some_and(|t| !t.active.is_empty()),
                     signed_in: *kind == "chat" && super::gateway::service::signed_in(account),
                     avatar: if *kind == "chat" { super::gateway::service::avatar(account) } else { None },
                     tab_id: id.clone(),

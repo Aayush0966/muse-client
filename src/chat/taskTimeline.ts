@@ -1,17 +1,31 @@
 import type { Step } from "./steps";
 
+export type TaskUpdate = {
+  id: number;
+  title: string;
+  state: "queued" | "working" | "blocked" | "done" | "failed" | "cancelled";
+  note: string;
+  progress?: number | null;
+};
+
 type Message = {
   id: string; role: "user" | "assistant"; text: string; at_ms: number;
-  done: boolean; push: boolean; reply_to: string | null; tool_result: string | null;
-  files: unknown[];
+  task_updates?: TaskUpdate[];
 };
 
 export type Task = {
-  id: string; title: string; steps: Step[]; current: boolean;
-  reply?: { id: string; excerpt: string; done: boolean; number?: number };
-  shared?: boolean;
-  sharedReply?: boolean;
-  progress?: boolean;
+  id: string;
+  title: string;
+  state: TaskUpdate["state"] | "unassigned";
+  steps: Step[];
+  reports: { at: number; text: string }[];
+  progress?: number | null;
+  reply?: { id: string; number: number };
+};
+
+export const statusLabel = {
+  queued: "Queued", working: "Working", blocked: "Blocked", done: "Done",
+  failed: "Failed", cancelled: "Cancelled", unassigned: "Not assigned to a task",
 };
 
 const label = /^\s*(?:#{1,4}\s+)?(?:\*\*)?task\s+(\d+)\b(?:\*\*)?[\s.:–—-]*(?:\*\*)?\s*/i;
@@ -59,107 +73,45 @@ export function separateAnswers(text: string) {
   }).join("\n").trimStart();
 }
 
-function makeTask(id: string, title: string, shared = false): Task {
-  return { id, title: title.trim().split("\n")[0].slice(0, 100) || "Files", steps: [], current: false, shared };
-}
-
-// A reply can target an earlier request. Untagged tool events have no parent
-// in the wire format, so show them once in a shared trail during overlap.
-// Message.done only means the text stream ended. An acknowledgement
-// does not finish the job, even when another prompt follows immediately.
-function inProgress(text: string) {
-  return /^(?:on it\b|working on (?:it|that)\b|(?:i['’]m|i am|i['’]ll|i will|let me)\s+(?:now\s+)?(?:check|look|run|start|work|rename|review|test|build|fix|investigat|updat|deploy|open|search|read|verify|compar))/i.test(text.trim().replace(/^[*#\s]+/, ""));
-}
-
-export function tasks(messages: Message[], steps: Step[], working: boolean): Task[] {
-  const groups: Task[][] = [];
-  const byRequest = new Map<string, Task[]>();
-  let batch: Task[] = [];
-  let shared: Task | undefined;
-  function common() {
-    if (!shared) {
-      shared = makeTask("shared-" + (batch[0]?.id ?? "past"), batch.length ? "Shared activity" : "Earlier activity", true);
-      groups.push([shared]);
-    }
-    return shared;
-  }
-  const events = [
-    ...messages.filter(m => !m.push && m.tool_result === null).map(message => ({ at: message.at_ms, message })),
-    ...steps.map(step => ({ at: step.at_ms, step })),
-  ].sort((a, b) => a.at - b.at);
-  for (const event of events) {
-    if ("step" in event) {
-      const step = event.step;
-      const n = Number(label.exec(step.title)?.[1]);
-      const open = batch.filter(t => !t.reply?.done);
-      const owner = batch[n - 1] ?? (batch.length === 1 ? batch[0] : !n && open.length === 1 ? open[0] : common());
-      owner.steps.push(step);
-      if (step.state === "running" && owner.reply) owner.reply.done = false;
-      continue;
-    }
-    const m = event.message;
-    if (m.role === "user") {
-      const parts = sections(m.text, true);
-      const separate = parts.length > 1 && parts.every((p, i) => p.number === i + 1 && p.text.trim());
-      const group = separate
-        ? parts.map(p => makeTask(`${m.id}-${p.number}`, `${p.number}. ${p.text.trim()}`))
-        : [makeTask(m.id, m.text || (m.files.length ? "Review attachments" : "Request"))];
-      if (batch.every(t => t.reply?.done) || shared?.reply?.done) {
-        batch = [];
-        shared = undefined;
-      }
-      batch.push(...group);
-      byRequest.set(m.id, group);
-      groups.push(group);
-    } else if (m.text.trim() || m.files.length) {
-      const targets = m.reply_to ? byRequest.get(m.reply_to) : batch;
-      if (!targets?.length) continue;
-      const bind = (task: Task, text: string, number?: number) => {
-        task.progress = inProgress(text);
-        task.reply = { id: m.id, number, excerpt: text.trim().slice(0, 180) || "View reply", done: m.done && !task.progress };
+// Only Muse's structured reports create tasks or change their state.
+// Neither a completed reply nor an idle chat finishes an individual job.
+export function tasks(messages: Message[], steps: Step[], session: string | null = null): Task[] {
+  const byId = new Map<number, Task>();
+  for (const message of messages) {
+    if (message.role !== "assistant" || !message.task_updates?.length) continue;
+    for (const update of message.task_updates) {
+      const { id, title, state, note, progress } = update;
+      const task: Task = byId.get(id) ?? {
+        id: JSON.stringify([session, id]), title, state, reports: [], steps: [],
       };
-      const parts = sections(m.text);
-      // A natural-language prompt can be divided by Muse's explicit headings.
-      // Keep its original steps, separating only the ones Muse labelled.
-      if (targets.length === 1 && targets[0] === batch[0] && batch.length === 1 &&
-          parts.length > 1 && parts.every((p, i) => p.number === i + 1)) {
-        const original = targets[0];
-        const group = groups.find(g => g[0] === original)!;
-        const split = parts.map(p => makeTask(`${original.id}-${p.number}`, `Task ${p.number} · ${original.title}`));
-        for (const step of original.steps) {
-          const index = Number(label.exec(step.title)?.[1]) - 1;
-          (split[index] ?? common()).steps.push(step);
-        }
-        group.splice(0, 1, ...split);
-        batch.splice(0, 1, ...split);
+      task.title = id + ". " + title;
+      task.state = state;
+      task.progress = progress;
+      const report = note || statusLabel[state];
+      if (task.reports[task.reports.length - 1]?.text !== report) {
+        task.reports.push({ at: message.at_ms, text: report });
       }
-      if (targets.length === 1) bind(targets[0], m.text);
-      else if (parts.length && parts.every(p => targets[p.number - 1])) {
-        for (const p of parts) if (p.text.trim()) bind(targets[p.number - 1], p.text, p.number);
-      } else {
-        const open = targets.filter(t => !t.reply?.done);
-        const latest = open[open.length - 1];
-        if (latest && !latest.reply && open.slice(0, -1).every(t => t.progress)) {
-          bind(latest, m.text);
-          continue;
-        }
-        bind(open.length === 1 ? open[0] : common(), m.text);
-        if (open.length > 1 && m.done) for (const task of open) task.sharedReply = true;
-      }
+      // Only link to the message carrying the current update. A later
+      // progress-only report must not point to an earlier answer.
+      task.reply = message.text.trim() ? { id: message.id, number: id } : undefined;
+      byId.set(id, task);
     }
   }
-  // The gateway can finish streaming a progress note while still running
-  // the latest request. Preserve earlier acknowledgements independently.
-  if (working) {
-    const open = batch.filter(t => !t.reply?.done);
-    for (const task of open) {
-      task.current = !!task.progress || task.reply?.done === false || open.length === 1 ||
-        task.steps.some(s => s.state === "running");
-    }
-    const latest = batch[batch.length - 1];
-    if (latest && (batch.length === 1 || open.some(task => task.progress)) &&
-        !latest.reply?.number && !latest.steps.some(s => s.state === "failed")) latest.current = true;
-    if (!batch.length || (open.length > 1 && !open.some(t => t.current))) common().current = true;
+  const other: Step[] = [];
+  for (const step of steps) {
+    const n = step.muse_task ?? Number(/^Task (\d+):/i.exec(step.title)?.[1]);
+    const task = byId.get(n);
+    if (task) task.steps.push(step);
+    else other.push(step);
   }
-  return groups.reverse().flat();
+  const list = [...byId.values()];
+  list.sort((a, b) => Number(isOpen(b)) - Number(isOpen(a)));
+  if (other.length) list.push({
+    id: JSON.stringify([session, null]), title: "Other activity", state: "unassigned", steps: other, reports: [],
+  });
+  return list;
+}
+
+export function isOpen(task: Task) {
+  return task.state === "working" || task.state === "blocked" || task.state === "queued";
 }

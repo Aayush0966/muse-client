@@ -7,39 +7,69 @@ const msg = (at_ms, text, role = "user", reply_to = null) => ({
 });
 const step = (at_ms, title, state = "done") => ({ id: String(at_ms), at_ms, title, state, source: "app" });
 
-test("one prompt can start three independent timelines and finish out of order", () => {
-  const questions = msg(1, "Task 1: Read\nTask 2: Compare\nTask 3: Draft");
-  const answer = msg(6, "### Task 3\nReady\n### Task 1\nRead it", "assistant");
-  const list = tasks([questions, answer], [step(2, "Task 3: Draft"), step(3, "Task 2: Check", "running")], true);
-  assert.equal(list.length, 3);
-  assert.equal(list[0].reply.excerpt, "Read it");
-  assert.equal(list[1].current, true);
-  assert.equal(list[1].steps[0].id, "3");
-  assert.equal(list[2].steps[0].id, "2");
-  assert.equal(list[2].reply.excerpt, "Ready");
+const report = (at, task_updates, text = "") => ({ ...msg(at, text, "assistant"), task_updates });
+const task = (id, title, state, note = "", progress) => ({ id, title, state, note, progress });
+const find = (list, n) => list.find(t => t.title.startsWith(n + ". "));
+
+test("only Muse creates tasks, never lists, reply text, user metadata or tool activity", () => {
+  const fake = { ...msg(1, "Task 1: A\\nTask 2: B"), task_updates: [task(1, "Fake", "working")] };
+  assert.deepEqual(tasks([fake, msg(2, "### Task 1\\nFinished", "assistant")], []), []);
+  const other = tasks([msg(1, "Build")], [step(2, "Task 1: Inspect", "running")]);
+  assert.equal(other.length, 1);
+  assert.equal(other[0].state, "unassigned");
 });
 
-test("overlapping asks retain their replies and ambiguous steps are only shown once", () => {
-  const list = tasks([msg(1, "Review"), msg(3, "Build"), msg(5, "Ready", "assistant", "m1"),
-    msg(7, "Failed", "assistant", "m3")], [step(2, "Open"), step(4, "Read"), step(6, "Run", "failed")], false);
-  assert.deepEqual(list.find(t => t.shared).steps.map(s => s.id), ["4"]);
-  assert.equal(list.find(t => t.id === "m1").reply.excerpt, "Ready");
-  assert.equal(list.find(t => t.id === "m3").steps[0].state, "failed");
-  assert.equal(list.flatMap(t => t.steps).length, 3);
+test("three independent tasks complete out of order, never by tool completion", () => {
+  const start = report(1, [task(1, "Read", "working"), task(2, "Compare", "working"), task(3, "Draft", "queued")]);
+  const finish = report(5, [task(3, "Draft", "done", "Sent"), task(1, "Read", "done", "Verified")],
+    "### Task 3\\nSent\\n### Task 1\\nVerified");
+  const list = tasks([start, finish], [step(2, "Task 3: Draft"), { ...step(3, "Read"), muse_task: 2 }]);
+  assert.equal(list.length, 3);
+  assert.equal(list[0].state, "working");
+  assert.equal(find(list, 1).reply.number, 1);
+  assert.equal(find(list, 2).steps[0].id, "3");
+  assert.equal(find(list, 3).steps[0].id, "2");
+  assert.equal(find(list, 3).reply.number, 3);
 });
 
-test("ignores tool results and pushes, preserves unlabelled answers as shared", () => {
-  const list = tasks([msg(1, "1. Review\n2. Build"), { ...msg(2, "tool"), tool_result: "internal" },
-    { ...msg(3, "Hi", "assistant"), push: true }, msg(4, "Finished", "assistant")], [], false);
-  assert.equal(list.length, 3);
-  assert.equal(list[0].shared, true);
-  assert.equal(list[1].reply, undefined);
-  assert.equal(list[2].reply, undefined);
+test("an acknowledgement then a second request cannot finish the rename", () => {
+  const history = [msg(1, "Rename the repo"), report(2, [task(11, "Rename", "working", "Checking redirects", 45)], "On it, boss."),
+    msg(3, "How is the other job?"), report(4, [task(12, "Streetahari", "working", "Checking the build")]),
+    msg(5, "All done.", "assistant", "m1")];
+  const list = tasks(history, []);
+  assert.equal(list.length, 2);
+  assert.ok(list.every(t => t.state === "working"));
+  assert.equal(find(list, 11).progress, 45);
+  assert.equal(find(list, 12).progress, undefined);
+  const result = tasks([...history, report(6, [task(11, "Rename", "done", "Redirect verified", 100)])], []);
+  assert.equal(find(result, 11).state, "done");
+  assert.equal(find(result, 11).reports.length, 2);
+  assert.equal(find(result, 12).state, "working");
+});
+
+test("unassigned steps are shown once and never move between overlapping jobs", () => {
+  const history = [report(1, [task(42, "Build", "working"), task(7, "Review", "done")])];
+  const list = tasks(history, [step(2, "Open"), step(3, "Task 7: Read"), step(4, "Task 2: Test")]);
+  assert.deepEqual(list.find(t => t.state === "unassigned").steps.map(s => s.id), ["2", "4"]);
+  assert.deepEqual(find(list, 7).steps.map(s => s.id), ["3"]);
+  assert.equal(find(list, 42).steps.length, 0);
+});
+
+test("explicit reports survive replay and use separate keys for each chat", () => {
+  const update = report(1, [task(1, "Login", "blocked", "Sign in"), task(2, "Clone", "failed"), task(3, "Build", "cancelled")]);
+  const a = tasks([update, update], [], "a");
+  const b = tasks([update], [], "b");
+  assert.equal(a.length, 3);
+  assert.equal(find(a, 1).reports.length, 1);
+  assert.equal(find(a, 1).state, "blocked");
+  assert.equal(find(a, 2).state, "failed");
+  assert.equal(find(a, 3).state, "cancelled");
+  assert.notEqual(find(a, 1).id, find(b, 1).id);
 });
 
 test("leaves code, single requests and ordinary prose unchanged", () => {
   const code = "Example\n```txt\nTask 1: X\nTask 2: Y\n```";
-  assert.equal(tasks([msg(1, code)], [], false).length, 1);
+  assert.equal(tasks([msg(1, code)], []).length, 0);
   assert.equal(separateAnswers(code), code);
   assert.equal(separateAnswers("Task 1: X\nTask 2: Y"), "Task 1: X\n\nTask 2: Y");
   assert.equal(separateAnswers("First and second"), "First and second");
@@ -50,36 +80,4 @@ test("task button preserves drafts and supports adding to an existing list", () 
   assert.equal(addTask("Task 1: Draft\nTask 2: Check"), "Task 1: Draft\nTask 2: Check\nTask 3: ");
   assert.equal(addTask("Task 1: "), "Task 1: ");
   assert.equal(addTask("- first\n- second"), "- first\n- second\n- ");
-});
-
-test("a draft answer and failed step cannot indicate completion", () => {
-  const [task] = tasks([msg(1, "Inspect"), { ...msg(3, "Partial", "assistant"), done: false }], [step(2, "Read", "failed")], true);
-  assert.equal(task.current, true);
-  assert.equal(task.reply.done, false);
-});
-
-
-test("Muse's answer can separate a natural-language request and preserve earlier work", () => {
-  const list = tasks([msg(1, "Read the report and check the build"), msg(5, "### Task 1\nRead\n### Task 2\nPassed", "assistant", "m1")],
-    [step(2, "Task 2: Build"), step(3, "Read"), step(4, "Task 1: Review")], false);
-  assert.deepEqual(list.map(t => t.steps.map(s => s.id)), [["3"], ["4"], ["2"]]);
-  assert.equal(list[2].reply.excerpt, "Passed");
-});
-
-test("On it stays active when a second request receives a progress update", () => {
-  const history = [msg(1, "Rename the repo"), msg(2, "On it, boss — renaming now.", "assistant"),
-    msg(3, "How is the other job?"), { ...msg(4, "Here’s where it stands", "assistant"), done: false }];
-  const list = tasks(history, [], true);
-  assert.equal(list.length, 2);
-  assert.ok(list.every(t => t.current && !t.reply.done));
-  const result = tasks([...history, msg(5, "Renamed and verified.", "assistant", "m1")], [], true);
-  assert.equal(result.find(t => t.id === "m1").current, false);
-  assert.equal(result.find(t => t.id === "m3").current, true);
-});
-
-test("two running tools stay independent even after a short reply", () => {
-  const list = tasks([msg(1, "Rename"), msg(2, "Checking now.", "assistant"), msg(4, "Build")],
-    [step(3, "Rename", "running"), step(5, "Task 2: Build", "running")], true);
-  assert.equal(list.length, 2);
-  assert.ok(list.every(t => t.current && t.steps.length === 1));
 });

@@ -17,7 +17,8 @@
       const middleY = (Math.max(0, rect.top) + Math.min(innerHeight, rect.bottom)) / 2;
       const x = Math.max(0, Math.min(innerWidth - 1, scrolling ? rect.right - 24 : middleX));
       const y = Math.max(0, Math.min(innerHeight - 1, middleY));
-      const label = `${tidy(a.muse_cursor, 30)} · ${action}`;
+      const target = action === "Click" ? tidy(describe(element).text, 32) : "";
+      const label = [tidy(a.muse_cursor, 30), action, target].filter(Boolean).join(" · ");
       const canvas = document.createElement("canvas");
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
@@ -578,9 +579,11 @@
     }
     r.e.scrollIntoView({ block: "center", behavior: "instant" });
     r.e.focus?.();
+    const clicked = describe(r.e);
+    const selector = uniqueSelector(r.e);
     showCursor(r.e, "Click");
     r.e.click();
-    return { clicked: describe(r.e), selector: uniqueSelector(r.e), matches: r.match_count };
+    return { clicked, selector, matches: r.match_count };
   }
 
   if (a.op === "type") {

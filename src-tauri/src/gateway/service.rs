@@ -87,6 +87,7 @@ pub(crate) struct View {
     /// Work mode: app browser, the other Muse, skills, interactive replies.
     /// Chat mode: discussion and research.
     work_mode: bool,
+    app_tools: bool,
     /// "connecting", "online", "offline", "expired" or "signed_out".
     connection: &'static str,
     error: Option<String>,
@@ -178,6 +179,7 @@ struct Track {
     halts: u64,
     /// The instructions on the Muse computer are up to date.
     context_checked: bool,
+    context_retry: Option<Instant>,
     /// `memory` changed and is not saved yet.
     memory_dirty: bool,
     /// Open chats that are not on screen, by session (None is the main chat).
@@ -488,6 +490,7 @@ impl Account {
                 view
             })
             .unwrap_or_default();
+        view.app_tools = crate::agents::settings(app).app_tools;
         view.local = crate::approvals::local_for(app, &self.id);
         view
     }
@@ -677,7 +680,8 @@ pub(crate) fn publish_all(app: &AppHandle) {
     }
 }
 
-/// Is any working chat (or else the open chat) for this account in Work mode?
+/// Unscoped relay calls are allowed only if all working chats are in Work
+/// mode. Mixed sessions can still use chat-scoped muse-app blocks.
 /// Checking working chats first lets a background Work-mode pill session use
 /// relay/shell tools even when the main window is displaying a Chat-mode tab.
 fn work_mode_of(track: &Track) -> bool {
@@ -692,7 +696,7 @@ fn work_mode_of(track: &Track) -> bool {
         .map(|s| apptools::work_mode(&track.memory, &apptools::key(s.as_deref())))
         .collect();
     if !working.is_empty() {
-        return working.iter().any(|w| *w);
+        return working.iter().all(|w| *w);
     }
     track.view.work_mode
 }
@@ -745,7 +749,10 @@ pub(crate) fn context_changed(app: &AppHandle) {
     let accounts: Vec<Arc<Account>> =
         app.state::<Light>().0.lock().map(|a| a.values().cloned().collect()).unwrap_or_default();
     for account in accounts {
-        account.change(|t| t.context_checked = false);
+        account.change(|t| {
+            t.context_checked = false;
+            t.context_retry = None;
+        });
         account.wake.notify_one();
     }
 }
@@ -1048,7 +1055,7 @@ fn fresh_messages(old: &[Message], primed: bool, newest: i64, messages: &[Messag
 fn clear_responding_if_replied(track: &mut Track, session: &Option<String>, fresh: &[Message], now_ms: i64) {
     let Some(reply_at) = fresh
         .iter()
-        .filter(|m| m.role == "assistant" && m.done && m.requests.is_empty())
+        .filter(|m| m.done && m.requests.is_empty() && chat::visible_reply(m))
         .map(|m| m.at_ms)
         .max()
     else {
@@ -1151,7 +1158,7 @@ async fn refresh_background(app: &AppHandle, account: &Account) {
                         let was_working = chat_working(t, &session, now);
                         let state = t.chats.entry(session.clone()).or_insert_with(ChatState::fresh);
                         let fresh = absorb_state(state, messages, newest, now);
-                        if fresh.iter().any(|m| m.role == "assistant" && (m.requests.is_empty() || !m.text.is_empty())) {
+                        if fresh.iter().any(chat::visible_reply) {
                             state.unread = true;
                         }
                         if fresh.iter().any(|m| m.role == "user" && m.tool_result.is_none()) {
@@ -1518,6 +1525,7 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
             session: session.clone(),
             at_ms: ops::now_ms(),
             source: "app".into(),
+            muse_task: task,
             name: request["tool"].as_str().unwrap_or_default().to_string(),
             title: title.clone(),
             detail,
@@ -1620,7 +1628,14 @@ async fn act(app: AppHandle, account: Arc<Account>, session: Option<String>, req
 
 /// Keep the instructions on the Muse computer matching this app.
 async fn sync_context(app: &AppHandle, account: &Account) {
-    if account.change(|t| std::mem::replace(&mut t.context_checked, true)) != Some(false) {
+    if account.change(|t| {
+        if t.context_checked || t.context_retry.is_some_and(|at| at > Instant::now()) {
+            return false;
+        }
+        t.context_checked = true;
+        t.context_retry = None;
+        true
+    }) != Some(true) {
         return;
     }
     let wanted = crate::agents::settings(app).app_tools;
@@ -1653,7 +1668,13 @@ async fn sync_context(app: &AppHandle, account: &Account) {
             account.change(|t| t.memory.context = mark);
             account.persist();
         }
-        Err(error) => crate::debug::error(&format!("Muse app instructions: {error}")),
+        Err(error) => {
+            account.change(|t| {
+                t.context_checked = false;
+                t.context_retry = Some(Instant::now() + Duration::from_secs(30));
+            });
+            crate::debug::error(&format!("Muse app instructions: {error}"));
+        }
     }
 }
 
@@ -1670,7 +1691,7 @@ fn announce(app: &AppHandle, account: &Account, changed: &[Message]) {
     account.publish(app);
     // A bare tool request is not something to read.
     let from_muse: Vec<&Message> =
-        changed.iter().filter(|m| m.role == "assistant" && (m.requests.is_empty() || !m.text.is_empty())).collect();
+        changed.iter().filter(|m| chat::visible_reply(m)).collect();
     if from_muse.is_empty() || crate::tabs::watching(app, &account.id) {
         return;
     }
@@ -1694,7 +1715,7 @@ fn announce_background(app: &AppHandle, account: &Account, changed: &[Message]) 
     }
     account.publish(app);
     let from_muse: Vec<&Message> =
-        changed.iter().filter(|m| m.role == "assistant" && (m.requests.is_empty() || !m.text.is_empty())).collect();
+        changed.iter().filter(|m| chat::visible_reply(m)).collect();
     if from_muse.is_empty() {
         return;
     }
@@ -1954,7 +1975,10 @@ async fn install_mentioned(app: &AppHandle, account: &Account, gateway: &Gateway
         let (folder, files) = crate::agents::skill_package(app, &mention.name).map_err(|e| Error::failed("skill", e))?;
         ops::install_skill(gateway, &folder, &files).await?;
         let _ = crate::agents::set_skill_enabled(app.clone(), account.id.clone(), mention.name.clone(), true);
-        account.change(|t| t.context_checked = false);
+        account.change(|t| {
+            t.context_checked = false;
+            t.context_retry = None;
+        });
     }
     Ok(())
 }
@@ -1997,9 +2021,7 @@ async fn send_with_opts(
         }
     };
     add(&mut full, &apptools::mentions(mentions));
-    // Instructions live in `.agents/skills/muse-client-app/SKILL.md` (synced by
-    // `sync_context`), never injected into chat messages. Each message carries
-    // only `[W]` or `[C]` so Muse knows the chat's mode without rule spam.
+    // Keep the full tool catalogue in the skill and send current access per turn.
     let key = apptools::key(session.as_deref());
     let work = if force_work {
         account.change(|t| {
@@ -2012,9 +2034,7 @@ async fn send_with_opts(
     } else {
         account.change(|t| apptools::work_mode(&t.memory, &key)).unwrap_or(false)
     };
-    if !work || force_work || crate::agents::settings(app).app_tools {
-        add(&mut full, apptools::marker(work));
-    }
+    add(&mut full, &apptools::mode_note(work, crate::agents::settings(app).app_tools));
     let started_ms = ops::now_ms();
     let items = ops::items(&gateway, &full, uploads).await?;
     let baseline = ops::send(&gateway, &saved(id).node_id, session.as_deref(), items, in_reply_to).await?;
@@ -3823,7 +3843,7 @@ pub(crate) async fn pill_send(
         chat::MODE_OPEN,
         apptools::PILL_DIRECTIVE,
         chat::MODE_CLOSE,
-        apptools::marker(true),
+        apptools::mode_note(true, crate::agents::settings(app).app_tools),
     );
     let started_ms = ops::now_ms();
     let items = ops::items(&gateway, &full, &[]).await.map_err(self::text)?;
@@ -4204,6 +4224,9 @@ mod tests {
         // Background pill session being active makes work_mode_of true even while main is Chat mode.
         track.chats.get_mut(&Some("pill-sess-1".into())).unwrap().sent = Some(Instant::now());
         assert!(work_mode_of(&track));
+        // A concurrent Chat turn cannot inherit the background session's access.
+        track.sent = Some(Instant::now());
+        assert!(!work_mode_of(&track));
         // Exact running tool label overrides vague server status.
         track.log.push(Activity {
             id: "t1".into(),

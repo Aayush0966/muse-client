@@ -102,3 +102,6 @@
 .today-chats small { color: var(--soft); font: 13px var(--sans); text-transform: capitalize; }
 .today-chats .working { color: var(--good); }
 .today-chats .waiting { color: var(--wait); }
+
+.page-tabs button:has(.acting-page) { display: flex; align-items: center; gap: 6px; width: auto; max-width: 135px; padding: 0 12px; }
+.acting-page { font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

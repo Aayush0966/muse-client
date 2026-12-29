@@ -310,8 +310,8 @@ pub fn merge_drafts(
         if &draft.session != session || stopped_before(draft.at_ms) {
             continue;
         }
-        let clean = super::chat::clean_draft_text(&draft.text);
-        if clean.is_empty() {
+        let (clean, _, task_updates) = super::chat::split_requests(&draft.text);
+        if clean.is_empty() && task_updates.is_empty() {
             continue;
         }
         if let Some(existing) = messages.iter_mut().find(|m| {
@@ -319,8 +319,13 @@ pub fn merge_drafts(
                 && !m.id.is_empty()
                 && super::chat::normalize_assistant_id(&m.id) == draft.norm_id
         }) {
-            if !existing.done && clean.len() > existing.text.len() {
-                existing.text = clean;
+            if !existing.done {
+                if clean.len() > existing.text.len() {
+                    existing.text = clean;
+                }
+                if task_updates.len() > existing.task_updates.len() {
+                    existing.task_updates = task_updates;
+                }
             }
             continue;
         }
@@ -330,6 +335,7 @@ pub fn merge_drafts(
             id: draft.id.clone(),
             role: "assistant",
             text: clean,
+            task_updates,
             at_ms: draft.at_ms,
             done: false,
             ..super::chat::Message::default()
@@ -361,6 +367,8 @@ pub fn prune_drafts(drafts: &mut Vec<LiveDraft>, session: &Option<String>, messa
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 pub struct Activity {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muse_task: Option<u64>,
     /// None is the main chat.
     pub session: Option<String>,
     pub at_ms: i64,
@@ -469,6 +477,9 @@ fn tool(payload: &Value, session: Option<String>, done: bool, now: i64, log: &mu
     });
     let request = object(&payload["request"]);
     let result = object(&payload["result"]);
+    if let Some(id) = request["muse_task"].as_u64().filter(|id| *id > 0) {
+        entry.muse_task = Some(id);
+    }
     if let Some(name) = text(&payload["name"]) {
         if entry.title.is_empty() {
             entry.title = text(&request["label"]).map(String::from).unwrap_or_else(|| pretty(name));
@@ -480,6 +491,9 @@ fn tool(payload: &Value, session: Option<String>, done: bool, now: i64, log: &mu
     // Muse's summary, then exactly what it ran or opened, one per line.
     let mut parts: Vec<&str> = [&payload["summary"], &request["summary"], &request["detail"]].into_iter().find_map(text).into_iter().collect();
     for key in ["command", "query", "url", "path", "file", "pattern", "text", "title"] {
+        if key == "text" && matches!(entry.name.as_str(), "type" | "desktop_type") {
+            continue;
+        }
         if let Some(part) = text(&request[key]).filter(|part| !parts.contains(part)) {
             parts.push(part);
         }
@@ -816,6 +830,26 @@ mod phase_tests {
         }];
         prune_drafts(&mut drafts, &None, &done, 2_000);
         assert!(drafts.is_empty(), "empty hidden draft pruned once a real finished reply lands");
+    }
+
+    #[test]
+    fn live_tasks_become_visible_when_complete_without_executing_tools() {
+        let mut draft = LiveDraft {
+            id: "m7".into(), norm_id: "m7".into(), session: None, at_ms: 4, done: false,
+            text: "```muse-tasks\n{\"id\":1,\"state\":\"working\",\"title\":\"Rename\"}".into(),
+        };
+        let mut msgs = Vec::new();
+        merge_drafts(&mut msgs, &[draft.clone()], &None, |_| false);
+        assert!(msgs.is_empty());
+        draft.text.push_str("\n```\n```muse-app\n{\"tool\":\"open\"}\n```");
+        merge_drafts(&mut msgs, &[draft.clone()], &None, |_| false);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].requests.is_empty() && msgs[0].text.is_empty());
+        assert_eq!(msgs[0].task_updates[0].state, "working");
+        msgs[0].done = true;
+        msgs[0].task_updates[0].state = "done".into();
+        merge_drafts(&mut msgs, &[draft], &None, |_| false);
+        assert_eq!(msgs[0].task_updates[0].state, "done");
     }
 
     #[test]

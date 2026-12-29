@@ -3,17 +3,17 @@
 // beside the chat; nothing opens by itself.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { faviconFor, shortUrl } from "../storage";
+import { faviconFor } from "../storage";
 import type { TabStatus } from "../types";
+import { actionOf, browserFocus, latestStep, locationOf, orderedPages, tabLabel } from "./browserActivity";
 import { el } from "./markdown";
 
 /** Rows before the rest fold away. */
 const SHOWN = 4;
 const LOOK_EVERY_MS = 4000;
 
-const nameOf = (p: TabStatus) => p.title || shortUrl(p.url) || "New tab";
-const hostOf = (p: TabStatus) => shortUrl(p.url).split("/")[0];
-const actionOf = (p: TabStatus) => p.muses.find((m) => m.action)?.action ?? null;
+const nameOf = (p: TabStatus) => p.title || locationOf(p);
+const hostOf = (p: TabStatus) => locationOf(p).split("/")[0];
 
 function icon(p: TabStatus): HTMLElement {
   const box = el("span", "page-icon", hostOf(p).charAt(0));
@@ -28,6 +28,7 @@ function icon(p: TabStatus): HTMLElement {
 }
 
 export function createPages(root: HTMLElement, badge: HTMLElement, visible: () => boolean, problem: (e: unknown) => void) {
+  const watch = document.getElementById("browser-watch")!;
   let pages: TabStatus[] = [];
   let all = false;
   let drawn = "";
@@ -42,7 +43,7 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
     const node = el("div", `page-card${featured ? " featured" : ""}${p.shown ? " shown" : ""}${p.asleep ? " asleep" : ""}`);
     const main = el("button", "page-main");
     main.type = "button";
-    main.title = p.shown ? "Hide this page" : `Open beside the chat\n${shortUrl(p.url)}`;
+    main.title = p.shown ? "Hide this page" : `Open beside the chat\n${locationOf(p)}`;
     main.setAttribute("aria-pressed", String(p.shown));
     main.addEventListener("click", () => show(p.shown ? null : p.tab_id));
     if (featured) {
@@ -51,7 +52,7 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
       img.alt = "";
       img.hidden = look?.tab !== p.tab_id;
       if (!img.hidden) img.src = look!.url;
-      const state = p.attention ? "Needs you" : p.takeover ? "You have control" : p.shown ? "Open beside chat" : "Muse is browsing";
+      const state = p.attention ? "Needs you" : p.takeover ? "You have control" : p.shown ? "Beside chat" : p.acting ? "Muse is browsing" : "Last action";
       const caption = el("span", "browser-state", state);
       if (img.hidden) window.append(el("span", "browser-host", hostOf(p) || nameOf(p)));
       window.append(img, caption);
@@ -59,11 +60,23 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
     }
     const words = el("span", "page-words");
     const action = actionOf(p);
-    const state = p.attention ? "Needs you" : p.takeover ? "You are driving" : action;
-    words.append(el("b", "", nameOf(p)), el("small", p.attention ? "wait" : state ? "live" : "", state ?? hostOf(p)));
+    const detail = action ?? latestStep(p)?.[1] ?? hostOf(p);
+    words.append(el("b", "", tabLabel(p) + " · " + nameOf(p)), el("small", p.attention ? "wait" : p.acting ? "live" : "", detail));
     const line = el("span", "page-line");
     line.append(icon(p), words);
     main.append(line);
+    if (featured) {
+      const location = el("span", "browser-location", locationOf(p));
+      location.title = location.textContent ?? "";
+      main.append(location);
+      const steps = p.browser_steps ?? [];
+      const end = latestStep(p)?.[1] === detail ? steps.length - 1 : steps.length;
+      for (const [, step] of steps.slice(Math.max(0, end - 3), end)) {
+        const line = el("span", "browser-step", step);
+        line.title = step;
+        main.append(line);
+      }
+    }
     if (p.attention) main.append(el("span", "page-ask", p.attention));
     const close = el("button", "page-close", "✕");
     close.type = "button";
@@ -74,14 +87,28 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
     return node;
   }
 
-  /** The page worth a look: one that needs the user, else the one Muse is in. */
-  const main = () => pages.find(p => p.attention) ?? pages.find(p => actionOf(p)) ?? pages.find(p => p.working || p.shown);
+  const main = () => browserFocus(pages);
+
+  function drawWatch(first?: TabStatus) {
+    watch.hidden = !first;
+    if (!first) return;
+    const location = locationOf(first);
+    const action = actionOf(first) ?? "Open beside chat";
+    watch.querySelector("strong")!.textContent = tabLabel(first) + " · " + location;
+    const status = watch.querySelector(".watch-action")!;
+    if (status.textContent !== action) status.textContent = action;
+    watch.querySelector(".watch-open")!.textContent = first.shown ? "Hide" : "Watch ↗";
+    watch.title = [tabLabel(first), nameOf(first), location, action].join(" · ");
+    watch.classList.toggle("active", !!first.acting);
+    watch.onclick = () => show(first.shown ? null : first.tab_id);
+  }
 
   function draw() {
-    const key = JSON.stringify([pages, all, look?.url]);
+    const key = JSON.stringify([pages.map(({ working_ms_left: _left, ...page }) => page), all]);
     if (key === drawn) return;
     drawn = key;
     const first = main();
+    drawWatch(first);
     const rest = pages.filter((p) => p !== first);
     const some = all || rest.length <= SHOWN + 1 ? rest : rest.slice(0, SHOWN);
     root.hidden = !pages.length;
@@ -108,10 +135,17 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
     looking = true;
     try {
       const bytes = await invoke<ArrayBuffer>("chat_page_look", { tabId: first.tab_id });
-      if (!bytes?.byteLength || main()?.tab_id !== first.tab_id) return;
+      if (!bytes?.byteLength || main()?.tab_id !== first.tab_id || !visible() || document.hidden) return;
       const old = look?.url;
       look = { tab: first.tab_id, url: URL.createObjectURL(new Blob([bytes])) };
-      draw();
+      // Replace only the image. Rebuilding the card here would lose focus
+      // and interrupt pointer clicks on the Watch button.
+      const img = root.querySelector<HTMLImageElement>(".featured .page-look img");
+      if (img) {
+        img.src = look.url;
+        img.hidden = false;
+        img.parentElement?.querySelector(".browser-host")?.remove();
+      }
       if (old) window.setTimeout(() => URL.revokeObjectURL(old), 1000);
     } catch {
       // No picture here (loading, or not Linux): the card does without.
@@ -125,8 +159,7 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
     const mine = ++reads;
     const next = await invoke<TabStatus[] | null>("chat_pages").catch(() => null);
     if (mine !== reads || !next) return;
-    // An empty new page is nothing to look at.
-    pages = next.filter((p) => shortUrl(p.url) || p.shown);
+    pages = orderedPages(next);
     if (look && look.tab !== main()?.tab_id) {
       URL.revokeObjectURL(look.url);
       look = null;
@@ -137,7 +170,15 @@ export function createPages(root: HTMLElement, badge: HTMLElement, visible: () =
     if (left.length) timer = window.setTimeout(() => void read(), Math.min(...left) + 50);
     if (main() && look?.tab !== main()!.tab_id) void peek();
   }
-  void listen("tabs://changed", () => void read());
+  let frame = 0;
+  void listen("tabs://changed", () => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      void read();
+    });
+  });
   setInterval(() => void peek(), LOOK_EVERY_MS);
   void read();
+  return peek;
 }

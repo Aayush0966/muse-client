@@ -14,7 +14,7 @@ import { copyButton, copyText, el, linksIn, markdown, setRunner } from "./markdo
 import { createMentions, type Mention } from "./mention";
 import { createPicker } from "./picker";
 import { drawActivity, startClock } from "./activity";
-import { addTask, separateAnswers, tasks } from "./taskTimeline";
+import { addTask, separateAnswers, tasks, type TaskUpdate } from "./taskTimeline";
 import { idleWork, onEvent, onTick, statusLine, type WorkState } from "./working";
 import { canRun, run } from "./run";
 import { fileFeed, type FrameActions, framesIn, isSubmit, type Keep, type LiveFrameEl, LiveText, liveFrame, usesNetwork } from "./sandbox";
@@ -34,6 +34,7 @@ initTheme();
 
 type Card = { id: string | null; kind: string; title: string; subtitle: string | null; url: string | null; status: string | null };
 type Message = {
+  task_updates?: TaskUpdate[];
   seq: number;
   id: string;
   role: "user" | "assistant";
@@ -67,6 +68,7 @@ type View = {
   approvals: Approval[];
   approval_mode: ApprovalMode;
   work_mode: boolean;
+  app_tools?: boolean;
   connection: "connecting" | "online" | "offline" | "expired" | "signed_out";
   error: string | null;
   name: string | null;
@@ -102,6 +104,7 @@ const quote = $("quote");
 const modeButton = $<HTMLButtonElement>("mode-button");
 const modeLabel = $<HTMLSpanElement>("mode-label");
 const modeMenu = $<HTMLDivElement>("mode-menu");
+let changingWork: Promise<void> | null = null;
 let changingApproval: Promise<void> | null = null;
 
 // Only this webview's events and account (the module that names it would
@@ -295,8 +298,8 @@ async function send(
   problem(null);
   render(true);
   try {
-    if (changingApproval) {
-      await changingApproval;
+    if (changingWork || changingApproval) {
+      await Promise.all([changingWork, changingApproval]);
       if (view?.session !== session) throw new Error("The active chat changed before the message was sent.");
     }
     await invoke("send_message", {
@@ -792,7 +795,7 @@ onViewerChange((shownTitle, dismissedTitle) => {
   }
   syncActiveArtifactCards(shownTitle);
   if (!shownTitle && view && document.body.classList.contains("activity-open")) {
-    drawActivity($("activity-list"), tasks(view.messages, view.activity ?? [], busyNow(view)), $("state-text").textContent ?? "");
+    drawActivity($("activity-list"), tasks(view.messages, view.activity ?? [], view.session));
   }
 });
 
@@ -1342,7 +1345,7 @@ function render(toEnd = false) {
   const doing = line?.text ?? "";
   drawLog(view.messages, view.activity ?? [], view.more, busy, doing, work.since);
   if (document.body.classList.contains("activity-open") && !document.body.classList.contains("viewer-open")) {
-    drawActivity($("activity-list"), tasks(view.messages, view.activity ?? [], busy), doing);
+    drawActivity($("activity-list"), tasks(view.messages, view.activity ?? [], view.session));
   }
   const out = view.connection === "signed_out" || view.connection === "expired";
   const empty = $("empty");
@@ -1441,20 +1444,30 @@ function setModeDisabled(disabled: boolean) {
   if (disabled) modeOpen(false);
 }
 let workMode = true;
-function setWorkUI(work: boolean) {
+function setWorkUI(work: boolean, enabled = view?.app_tools !== false) {
   workMode = work;
-  $("work-label").textContent = work ? "Work" : "Chat";
+  $("work-label").textContent = !work ? "Chat" : enabled ? "Work · App" : "Work · App off";
+  $("work-mode").title = !work ? "Chat mode · No app actions. Switch to Work mode."
+    : enabled ? "Work mode · Muse can use app tabs and tools. Switch to Chat mode."
+    : "App access is off. Enable Let Muse use this app in Settings.";
   $("work-mode").setAttribute("aria-pressed", String(work));
   $("work-mode").classList.toggle("chat", !work);
 }
 $("work-mode").addEventListener("click", (event) => {
   if (!event.isTrusted || !view) return;
   const session = view.session;
+  if (changingWork) return;
   const work = !workMode;
   setWorkUI(work);
-  invoke("chat_work_mode", { session, work }).catch((error) => {
+  const button = $<HTMLButtonElement>("work-mode");
+  button.disabled = true;
+  changingWork = invoke<void>("chat_work_mode", { session, work });
+  void changingWork.catch((error) => {
     setWorkUI(view?.work_mode ?? true);
     problem(error);
+  }).finally(() => {
+    button.disabled = false;
+    changingWork = null;
   });
 });
 /** Pick a mode: same invoke and same recovery as the old selector. */
@@ -1515,7 +1528,7 @@ function show(next: View) {
   const first = !view?.messages.length;
   const expired = next.connection === "expired" && view !== null && view.connection !== "expired";
   if (opened || view?.approval_mode !== next.approval_mode) setModeUI(next.approval_mode);
-  if (opened || view?.work_mode !== next.work_mode) setWorkUI(next.work_mode);
+  if (opened || view?.work_mode !== next.work_mode || view?.app_tools !== next.app_tools) setWorkUI(next.work_mode, next.app_tools !== false);
   setModeDisabled(changingApproval !== null || next.connection !== "online");
   chats.drawTabs(next.tabs ?? []);
   view = next;
@@ -1989,10 +2002,12 @@ $("activity-toggle").addEventListener("click", () => {
   const open = !document.body.classList.contains("activity-open");
   if (roomy.matches) localStorage.setItem("muse.activity", open ? "open" : "closed");
   showActivity(open);
+  if (open) void peekPage();
 });
 startClock($("activity-list"));
 startTrailClock(log);
-createPages($("pages"), $("activity-badge"), () => document.body.classList.contains("activity-open"), problem);
+const peekPage = createPages($("pages"), $("activity-badge"),
+  () => document.body.classList.contains("activity-open") && !document.body.classList.contains("viewer-open"), problem);
 
 $("jump").addEventListener("click", () => {
   scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
