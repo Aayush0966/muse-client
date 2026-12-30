@@ -58,7 +58,13 @@ fn tool(program: &str) -> Command {
     let mut command = Command::new(program);
     command
         .env("PATH", format!("{path}:/usr/local/bin:/usr/bin:/bin"))
-        .env_remove("MUSE_CLIENT_BRIDGE_TOKEN");
+        .env_remove("MUSE_CLIENT_BRIDGE_TOKEN")
+        // The AppImage runtime sets LD_LIBRARY_PATH to its bundled libs;
+        // an old bundled libnghttp2 there breaks the system curl
+        // (symbol lookup error), so helpers must run with the system
+        // library path instead.
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LD_PRELOAD");
     command
 }
 
