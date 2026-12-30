@@ -141,6 +141,26 @@ pub(crate) fn is_muse_url(url: &Url) -> bool {
             .is_some_and(|h| h == "muse.ai" || h.ends_with(".muse.ai"))
 }
 
+/// Whether WebKitGTK can build an audio sink: `libgstautodetect.so` must be
+/// findable in a GStreamer plugin directory. Under the AppImage that
+/// directory is missing (the AppImage sets GST_PLUGIN_SYSTEM_PATH_1_0 to
+/// $APPDIR/usr/lib/gstreamer-1.0 but bundles no plugins), so the media
+/// player's `createAudioSink()` gets NULL and RELEASE_ASSERTs (SIGABRT)
+/// the web process on any page with <video> or <audio>.
+#[cfg(target_os = "linux")]
+fn gstreamer_autodetect_available() -> bool {
+    use std::path::PathBuf;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(paths) = std::env::var("GST_PLUGIN_SYSTEM_PATH_1_0") {
+        dirs.extend(std::env::split_paths(&paths));
+    }
+    if let Ok(paths) = std::env::var("GST_PLUGIN_PATH") {
+        dirs.extend(std::env::split_paths(&paths));
+    }
+    dirs.push(PathBuf::from("/usr/lib/gstreamer-1.0"));
+    dirs.iter().any(|d| d.join("libgstautodetect.so").is_file())
+}
+
 /// Configure media/WebRTC, low-RAM WebKitGTK cache/compositing settings, and
 /// crash recovery for page tabs on Linux WebKitGTK.
 pub(crate) fn configure_webview(wv: &tauri::Webview) {
@@ -148,6 +168,10 @@ pub(crate) fn configure_webview(wv: &tauri::Webview) {
     {
         let app = wv.app_handle().clone();
         let tab_id = wv.label().strip_prefix("muse-").map(str::to_owned);
+        // Without a usable GStreamer audio sink, any page with <video> or
+        // <audio> SIGABRTs the web process (see gstreamer_autodetect_available).
+        // Disable media instead of crashing; the page still loads and works.
+        let media_ok = gstreamer_autodetect_available();
         let _ = wv.with_webview(move |platform_wv| {
             use gtk::glib::object::ObjectExt;
             use webkit2gtk::{SettingsExt, WebContextExt, WebViewExt};
@@ -159,12 +183,12 @@ pub(crate) fn configure_webview(wv: &tauri::Webview) {
                 settings.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::OnDemand);
                 settings.set_enable_smooth_scrolling(true);
                 settings.set_enable_page_cache(false);
-                settings.set_enable_media_stream(true);
-                settings.set_enable_webaudio(true);
-                settings.set_enable_mediasource(true);
+                settings.set_enable_media_stream(media_ok);
+                settings.set_enable_webaudio(media_ok);
+                settings.set_enable_mediasource(media_ok);
                 settings.set_media_playback_requires_user_gesture(false);
                 if settings.find_property("enable-media").is_some() {
-                    settings.set_property("enable-media", true);
+                    settings.set_property("enable-media", media_ok);
                 }
                 if settings.find_property("enable-webrtc").is_some() {
                     settings.set_property("enable-webrtc", true);
