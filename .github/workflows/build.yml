@@ -59,6 +59,34 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # The Ubuntu AppImage bundles libwebkit2gtk + libgstreamer but no
+      # GStreamer plugins: GST_PLUGIN_SYSTEM_PATH_1_0 points at
+      # $APPDIR/usr/lib/gstreamer-1.0, which is empty, so any page with
+      # <video>/<audio> SIGABRTs the web process (createAudioSink gets
+      # NULL for "autoaudiosink"). Inject the runner's matching 1.20
+      # plugins (and the GStreamer libs they link against) and repack.
+      - name: bundle GStreamer plugins into AppImage (ubuntu only)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-tools
+          appimage="$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' | head -n 1)"
+          [ -n "$appimage" ] || { echo "No AppImage found to patch" >&2; exit 1; }
+          curl -fsSL -o /tmp/appimagetool-x86_64.AppImage https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool-x86_64.AppImage
+          work="$(mktemp -d)"
+          (cd "$work" && "$GITHUB_WORKSPACE/$appimage" --appimage-extract >/dev/null)
+          mkdir -p "$work/squashfs-root/usr/lib/gstreamer-1.0"
+          cp /usr/lib/x86_64-linux-gnu/gstreamer-1.0/*.so "$work/squashfs-root/usr/lib/gstreamer-1.0/"
+          cp /usr/lib/x86_64-linux-gnu/libgst*.so* "$work/squashfs-root/usr/lib/" 2>/dev/null || true
+          cp /usr/lib/x86_64-linux-gnu/libgstreamer*.so* "$work/squashfs-root/usr/lib/" 2>/dev/null || true
+          scanner="$(find /usr/lib -name 'gst-plugin-scanner' -type f 2>/dev/null | head -n 1 || true)"
+          if [ -n "$scanner" ]; then cp "$scanner" "$work/squashfs-root/usr/lib/gstreamer-1.0/gst-plugin-scanner"; fi
+          test -f "$work/squashfs-root/usr/lib/gstreamer-1.0/libgstautodetect.so" || { echo "libgstautodetect.so not bundled" >&2; exit 1; }
+          (cd "$work" && /tmp/appimagetool-x86_64.AppImage squashfs-root "$GITHUB_WORKSPACE/$appimage")
+          rm -rf "$work"
+
       - name: package linux binary
         if: matrix.platform == 'ubuntu-22.04'
         run: |
