@@ -278,9 +278,11 @@ pub fn memory_bootstrap_prompt(has_relay: bool) -> String {
         ""
     };
     format!(
-        r#"Save or update the following Muse Desktop Client instructions into your persistent long-term memory, replacing any older Muse Desktop Client / muse-client instructions.
+        r#"This is an automated setup check from the Muse Desktop Client app.
+- If your persistent long-term memory does NOT yet contain these Muse Desktop Client instructions, save them now.
+- If your persistent long-term memory ALREADY contains Muse Desktop Client instructions (including any explicit overrides or preferences the user asked you to keep), preserve the user's explicit overrides, update only anything missing or outdated, and do NOT refuse — still confirm below so the app knows your memory is ready and stops sending this setup message.
 Do NOT emit any ```muse-app blocks, do NOT call any desktop app tools, and do NOT ask follow-up questions.
-Once you have saved these instructions to your memory, reply with ONLY the exact word: {MEMORY_CONFIRM_TOKEN}
+Once your memory is ready (whether newly saved, updated, or already up to date with the user's overrides), reply with ONLY the exact word: {MEMORY_CONFIRM_TOKEN}
 
 # Muse Desktop Client — Persistent Reference (v{MEMORY_SPEC_VERSION})
 
@@ -298,8 +300,8 @@ Every user message from the desktop app ends with one of these markers:
   Stop after the block and wait for the app's `[muse-app result]` message before relying on the outcome.
 {relay_note}- Full up-to-date tool arguments, relay usage, computer tools (`computer_help`), desktop tools (`desktop_help`), workflows (`workflow_list` / `workflow_help`), `ask_muse`, theme tokens, and user-installed skills live in `.agents/skills/{SKILL}/SKILL.md` on your VM — read it whenever you need exact schemas or available skills.
 
-## 3. Live task progress (` ```muse-tasks `)
-- For multi-step or multi-job work (skip for simple small talk), report progress in a fenced ` ```muse-tasks ` JSON array of task objects:
+## 3. Live task progress (` ```muse-tasks `, optional)
+- Optional (skip if the user asked you not to emit `muse-tasks` blocks, or for simple small talk): for multi-step or multi-job work, you may report progress in a fenced ` ```muse-tasks ` JSON array of task objects:
 ```muse-tasks
 [{{"id":1,"title":"Check build","state":"working","note":"Running tests","progress":40}}]
 ```
@@ -312,7 +314,7 @@ Every user message from the desktop app ends with one of these markers:
 - Checklists & structured inputs: ` ```muse-checklist ` JSON (`{{"title":"...","items":[{{"id":"...","label":"...","checked":true,"input":"..."}}],"submitLabel":"Send to Muse"}}`).
 - Rich interactive visuals & mini-apps: ` ```artifact ` (complete HTML/CSS/JS with `<title>`, supporting `window.muse` and `window.hatchWidget` hooks + theme CSS variables from `SKILL.md`), compact inline widgets (` ```html `), and diagrams (` ```mermaid `, ` ```svg `).
 
-Save the instructions above into your persistent long-term memory now. Do NOT emit any ```muse-app blocks. Once saved, reply with ONLY: {MEMORY_CONFIRM_TOKEN}"#
+Ensure your persistent long-term memory has these Muse Desktop Client instructions (keeping any explicit user overrides intact). Do NOT emit any ```muse-app blocks. Once ready (newly saved, updated, or already present), reply with ONLY: {MEMORY_CONFIRM_TOKEN}"#
     )
 }
 
@@ -342,6 +344,9 @@ pub fn is_memory_confirmed(reply: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase().replace('’', "'");
     const REFUSALS: &[&str] = &[
         "not added",
+        "didn't save",
+        "did not save",
+        "not saved",
         "couldn't add",
         "could not add",
         "cannot add",
@@ -685,6 +690,8 @@ mod no_control_tests {
         assert!(prompt_plain.contains("muse-app") && prompt_plain.contains("muse-tasks"));
         assert!(prompt_plain.contains("muse-ask") && prompt_plain.contains("muse-checklist") && prompt_plain.contains("artifact"));
         assert!(prompt_plain.contains("SKILL.md") && prompt_plain.contains(MEMORY_CONFIRM_TOKEN));
+        assert!(prompt_plain.contains("preserve the user's explicit overrides"));
+        assert!(prompt_plain.contains("already present"));
         assert!(!prompt_plain.contains("HTTPS relay is configured"));
         let prompt_relay = memory_bootstrap_prompt(true);
         assert!(prompt_relay.contains("HTTPS relay is configured"));
@@ -715,6 +722,7 @@ mod no_control_tests {
             "ADDED it to memory",
             "I haven't added that yet.",
             "Not added.\nADDED",
+            "Didn't save it, boss.\nADDED",
             "I couldn't add it right now.\nADDED",
             "Could not add to memory.\nADDED",
             "Cannot add this.\nADDED",
