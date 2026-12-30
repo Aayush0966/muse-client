@@ -1656,7 +1656,7 @@ function signInStatus(text: string, bad = false) {
 
 $("signin-web").addEventListener("click", (event) => {
   if (!event.isTrusted) return;
-  signInStatus("Finish signing in, in the window that opened.");
+  signInStatus("Finish signing in, in the tab that opened.");
   invoke("chat_sign_in_web").catch((e) => signInStatus(String(e), true));
 });
 

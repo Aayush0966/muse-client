@@ -331,6 +331,7 @@ fn is_protected(app: &AppHandle, id: &str, on_screen: &[String]) -> bool {
         || super::tabs::wants_attention(app, id)
         || super::workflows::uses(app, id)
         || super::tabs::working_actor(app, id).is_some()
+        || super::gateway::signin::is_signin_tab(id)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -628,6 +629,7 @@ pub(crate) fn save(app: &AppHandle) {
     }
     let mut list: Vec<serde_json::Value> = all(app)
         .into_iter()
+        .filter(|p| !super::gateway::signin::is_signin_tab(&p.id))
         .filter_map(|p| {
             let url = p.asleep.clone().or(p.last_url.clone())?;
             web_url(&url).ok()?;
@@ -819,6 +821,7 @@ pub(crate) fn close(app: &AppHandle, tab: &str) -> Result<(), String> {
         if let Some(wv) = app.get_webview(&super::webview_label(tab)) {
             wv.close().map_err(|e| e.to_string())?;
         }
+        super::gateway::signin::forget_tab(tab);
         (was_shown, next)
     };
     if was_shown {
