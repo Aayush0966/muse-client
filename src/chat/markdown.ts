@@ -5,7 +5,6 @@
 // highlight.js, which escapes what it colours, so highlighted code is text
 // too — never innerHTML from Muse.
 import { invoke } from "@tauri-apps/api/core";
-import hljs from "highlight.js/lib/common";
 import { marked, type Token, type Tokens } from "marked";
 
 export type Open = (url: string) => void;
@@ -187,41 +186,27 @@ export function copyButton(text: string, label = "Copy"): HTMLButtonElement {
   return copy;
 }
 
-const HIGHLIGHT_CACHE_MAX = 80;
-const highlightCache = new Map<string, { value: string; language: string } | null>();
-
-/** Highlighted code and the language used, or null when none fits. A block
-    with no language is guessed, when it is short enough to guess quickly and
-    not actively streaming (avoiding 35-grammar auto-detect on every frame). */
-export function highlight(code: string, language: string, streaming = false): { node: HTMLElement; language: string } | null {
-  try {
-    if (streaming) return null;
-    const cacheKey = `${language}\0${code}`;
-    let cached = highlightCache.get(cacheKey);
-    if (cached !== undefined) {
-      // Refresh LRU position.
-      highlightCache.delete(cacheKey);
-      highlightCache.set(cacheKey, cached);
-    } else {
-      let result: { value: string; language?: string } | null = null;
-      if (language && hljs.getLanguage(language)) result = hljs.highlight(code, { language });
-      else if (!language && code.length < 20_000) {
-        const guess = hljs.highlightAuto(code);
-        if (guess.language && guess.relevance >= 5) result = guess;
-      }
-      cached = result ? { value: result.value, language: language || result.language || "" } : null;
-      highlightCache.set(cacheKey, cached);
-      if (highlightCache.size > HIGHLIGHT_CACHE_MAX) {
-        highlightCache.delete(highlightCache.keys().next().value!);
-      }
-    }
-    if (!cached) return null;
-    const node = el("code");
-    node.append(document.createRange().createContextualFragment(cached.value));
-    return { node, language: cached.language };
-  } catch {
-    return null;
-  }
+// Paint escaped plain text immediately. Only load the language grammars
+// when a finished code block approaches the viewport. Each observer is
+// scoped to its node so removed messages are not held in a global queue.
+export function highlight(code: string, language: string, guessed?: (name: string) => void): HTMLElement {
+  const node = el("code", "", code);
+  if (!code || code.length > 150_000 || (!language && code.length >= 20_000)) return node;
+  const observer = new IntersectionObserver(([entry]) => {
+    if (!entry.isIntersecting && node.isConnected) return;
+    observer.disconnect();
+    if (!node.isConnected) return;
+    void import("./highlight").then(({ colorize }) => {
+      if (!node.isConnected) return;
+      const result = colorize(code, language);
+      if (!result) return;
+      // The only markup here is generated and escaped by highlight.js.
+      node.replaceChildren(document.createRange().createContextualFragment(result.value));
+      if (!language && result.language) guessed?.(result.language);
+    }).catch(() => { /* Keep plain text if syntax highlighting is unavailable. */ });
+  }, { rootMargin: "480px" });
+  observer.observe(node);
+  return node;
 }
 
 /** What runs a code block, set by the chat (run.ts). */
@@ -261,13 +246,13 @@ function codeBlock(code: string, language: string, streaming = false): HTMLEleme
     wrapToggle.setAttribute("aria-pressed", String(wrapped));
   });
   actions.append(wrapToggle, copyButton(code));
-  const lit = highlight(code, language, streaming);
-  const shown = language || lit?.language || "";
-  head.append(el("span", "", `${shown || "Code"} · ${lines} ${lines === 1 ? "line" : "lines"}`), actions);
+  const title = el("span");
+  head.append(title, actions);
   const pre = el("pre");
-  pre.append(lit?.node ?? el("code", "", code));
   wrap.append(head, pre);
-  if (runner?.can(shown)) {
+  function showLanguage(shown: string) {
+    title.textContent = `${shown || "Code"} · ${lines} ${lines === 1 ? "line" : "lines"}`;
+    if (!runner?.can(shown)) return;
     // Only the user's own click runs it, never something the page did.
     const go = el("button", "run", "Run");
     go.type = "button";
@@ -288,6 +273,8 @@ function codeBlock(code: string, language: string, streaming = false): HTMLEleme
     });
     actions.prepend(go);
   }
+  showLanguage(language);
+  pre.append(streaming ? el("code", "", code) : highlight(code, language, showLanguage));
   return wrap;
 }
 

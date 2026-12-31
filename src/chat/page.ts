@@ -398,29 +398,29 @@ function extractArtifacts(text: string, includeOpen: boolean): { info: string; l
 }
 
 type ExtractedBlock = { info: string; lang: string; source: string; complete: boolean };
-const EXTRACT_CACHE_MAX = 200;
-const extractCache = new Map<string, ExtractedBlock[]>();
+// Key by immutable completed message, not its potentially very large text.
+// Dropping history (e.g. closing a temporary chat) releases the cache too.
+type ArtifactMessage = { role: string; done: boolean; text: string };
+const extractCache = new WeakMap<ArtifactMessage, ExtractedBlock[]>();
 
-function cachedExtractArtifacts(text: string, includeOpen: boolean): ExtractedBlock[] {
-  if (includeOpen) return extractArtifacts(text, true);
-  let cached = extractCache.get(text);
-  if (cached) return cached;
-  cached = extractArtifacts(text, false);
-  extractCache.set(text, cached);
-  if (extractCache.size > EXTRACT_CACHE_MAX) {
-    extractCache.delete(extractCache.keys().next().value!);
+function cachedExtractArtifacts(message: ArtifactMessage): ExtractedBlock[] {
+  if (!message.done) return extractArtifacts(message.text, true);
+  let blocks = extractCache.get(message);
+  if (!blocks) {
+    blocks = extractArtifacts(message.text, false);
+    extractCache.set(message, blocks);
   }
-  return cached;
+  return blocks;
 }
 
 /** Every artifact in the conversation, by title, versions in order. Includes
     an actively streaming artifact from an unfinished assistant reply so the
     split side pane can render it live as Muse writes. */
-export function collectArtifacts(messages: { role: string; done: boolean; text: string }[]): Map<string, Artifact> {
+export function collectArtifacts(messages: ArtifactMessage[]): Map<string, Artifact> {
   const artifacts = new Map<string, Artifact>();
   for (const msg of messages) {
     if (msg.role !== "assistant" || !msg.text.includes("```")) continue;
-    const blocks = cachedExtractArtifacts(msg.text, !msg.done);
+    const blocks = cachedExtractArtifacts(msg);
     for (const block of blocks) {
       const kind = artifactKind(block.lang, block.source);
       if (!kind) continue;

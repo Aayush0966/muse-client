@@ -11,7 +11,7 @@ import { ALLOW, ALWAYS, answerKey, DENY, expiry, inView, KEYS, READ_MS, SESSION 
 import { createAttachments, size, type Attachment } from "./attach";
 import { createChats, type ChatTab } from "./chats";
 import { copyButton, copyText, el, highlight, linksIn, markdown, setRunner } from "./markdown";
-import { streamMessages } from "./stream";
+import { streamMessages, textDelta } from "./stream";
 import { checklistView, classifyImageSource, imageCaption, parseChecklist } from "./checklist";
 import { createMentions, type Mention } from "./mention";
 import { createPicker } from "./picker";
@@ -233,6 +233,7 @@ let quoted = "";
 /** Sent but not yet in the history. */
 type Pending = { text: string; after: number; files: Attachment[]; uses: string[]; stopped?: boolean; sent?: boolean };
 let pending: Pending[] = [];
+const messageTime = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit" });
 const drawn = new Map<string, { message: Message; answer: string | null; node: HTMLElement }>();
 const files = new Map<string, Promise<string>>();
 const normId = (id: string) => id.replace(/^assistant-msg-/, "");
@@ -915,9 +916,8 @@ function artifactFrameFor(
   let node!: LiveFrameEl;
 
   const renderInlineCode = () => {
-    const lit = highlight(currentRaw, artifactCodeLang(kind));
     const pre = el("pre", "inline-artifact-code");
-    pre.append(lit?.node ?? el("code", "", currentRaw));
+    pre.append(highlight(currentRaw, artifactCodeLang(kind)));
     return pre;
   };
 
@@ -1082,9 +1082,9 @@ let pages = new Map<string, Artifact>();
 let fenced: Message[] | null = null;
 let lastActivitySig = "";
 let lastSteps: Step[] = [];
-function sameSteps(steps: Step[]) {
-  return steps.length === lastSteps.length && steps.every((s, i) => {
-    const old = lastSteps[i];
+function sameSteps(steps: Step[], previous = lastSteps) {
+  return steps.length === previous.length && steps.every((s, i) => {
+    const old = previous[i];
     return old.id === s.id && old.state === s.state && old.title === s.title &&
       old.muse_task === s.muse_task && old.at_ms === s.at_ms && old.done_ms === s.done_ms &&
       old.name === s.name && old.source === s.source && old.detail === s.detail && old.output === s.output;
@@ -1223,7 +1223,7 @@ function draw(message: Message, answer: string | null, byId: Map<string, Message
   }
   const meta = el("div", "meta");
   if (message.at_ms) {
-    meta.append(el("time", "", new Date(message.at_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })));
+    meta.append(el("time", "", messageTime.format(message.at_ms)));
   }
   if (message.text && !photoLabel) meta.append(copyButton(message.text));
   if (links.length) {
@@ -1356,6 +1356,37 @@ function place(nodes: Node[]) {
     if (node === at) at = at.nextSibling;
     else log.insertBefore(node, at);
   }
+}
+
+// A text delta changes one article. Keep the rest of the log, open trails,
+// and live players in place. Rich content and state transitions use drawLog.
+let previousLog: {
+  messages: Message[]; steps: Step[]; busy: boolean; doing: string; since: number | null; name: string; more: boolean;
+} | null = null;
+
+function updateLog(next: View, busy: boolean, doing: string) {
+  const { messages, activity: steps = [], more, prefix } = next;
+  const name = museName();
+  const prev = previousLog;
+  previousLog = pending.length ? null : { messages, steps, busy, doing, since: work.since, name, more };
+  if (prev && previousLog && prev.busy === busy && prev.doing === doing && prev.since === work.since &&
+      prev.name === name && prev.more === more && textDelta(prev.messages, messages, prefix) && sameSteps(steps, prev.steps)) {
+    const message = messages[messages.length - 1];
+    const entry = drawn.get(msgKey(message));
+    if (entry?.node.parentNode === log && !steps.some(step => step.at_ms >= message.at_ms)) {
+      if (!sameMessage(entry.message, message)) {
+        const node = draw(message, null, new Map());
+        node.dataset.id = message.id;
+        node.classList.toggle("follow", entry.node.classList.contains("follow"));
+        entry.node.replaceWith(node);
+        entry.message = message;
+        entry.node = node;
+      }
+      return;
+    }
+  }
+  trackPages(messages);
+  drawLog(messages, steps, more, busy, doing, work.since);
 }
 
 function drawLog(messages: Message[], steps: Step[], more: boolean, busy: boolean, doing: string, sinceMs: number | null) {
@@ -1680,7 +1711,6 @@ function render(toEnd = false) {
           (m.text.trim() === p.text || (p.files.length > 0 && m.files.length > 0)),
       ),
   );
-  trackPages(view.messages);
   drawApprovals(view.approvals, view.local ?? []);
   $("older").hidden = !view.more;
   const muse = museName();
@@ -1710,7 +1740,7 @@ function render(toEnd = false) {
   paintState(line);
   paintComposer();
   const doing = line?.text ?? "";
-  drawLog(view.messages, view.activity ?? [], view.more, busy, doing, work.since);
+  updateLog(view, busy, doing);
   if (document.body.classList.contains("activity-open")) {
     const acts = view.activity ?? [];
     // Include updates to earlier parallel steps, even at equal output length.
@@ -1784,13 +1814,32 @@ const chats = createChats(
 
 /** What is typed is kept per chat, even across restarts. */
 const draftKey = (session: string | null) => `muse-client.draft.${label}.${session ?? "main"}`;
-function keepDraft() {
-  // A temporary chat leaves nothing behind, not even a half-typed message.
-  if (view?.temporary) return;
-  const key = draftKey(view?.session ?? null);
-  if (box.value) localStorage.setItem(key, box.value);
-  else localStorage.removeItem(key);
+// Batch synchronous storage writes during typing and dictation. Capture the
+// key and text together so switching chats never writes into the next one.
+let draftTimer = 0;
+let unsaved: { key: string; text: string } | null = null;
+function flushDraft() {
+  clearTimeout(draftTimer);
+  if (!unsaved) return;
+  const { key, text } = unsaved;
+  unsaved = null;
+  try {
+    if (text) localStorage.setItem(key, text);
+    else localStorage.removeItem(key);
+  } catch {
+    problem("Could not save this draft on your device.");
+  }
 }
+function keepDraft() {
+  if (!view || view.temporary) return;
+  unsaved = { key: draftKey(view.session), text: box.value };
+  clearTimeout(draftTimer);
+  if (!box.value) flushDraft();
+  else draftTimer = window.setTimeout(flushDraft, 250);
+}
+box.addEventListener("blur", flushDraft);
+window.addEventListener("pagehide", flushDraft);
+document.addEventListener("visibilitychange", () => { if (document.hidden) flushDraft(); });
 let lastError: string | null = null;
 
 /** Short on the pill; the menu says what each one means. */
@@ -1827,7 +1876,7 @@ function setModeDisabled(disabled: boolean) {
 let workMode = true;
 function setWorkUI(work: boolean, enabled = view?.app_tools !== false) {
   workMode = work;
-  $("work-label").textContent = !work ? "Chat" : enabled ? "Work · App" : "Work · App off";
+  $("work-label").textContent = !work ? "Chat" : enabled ? "Work" : "Work · App off";
   $("work-mode").title = !work ? "Chat mode · No app actions. Switch to Work mode."
     : enabled ? "Work mode · Muse can use app tabs and tools. Switch to Chat mode."
     : "App access is off. Enable Let Muse use this app in Settings.";
@@ -1910,6 +1959,7 @@ function show(next: View) {
     widgetStates.clear();
     widgetSent.clear();
     unfolded.clear();
+    previousLog = null;
     dayNodes.clear();
     drawn.clear();
     log.replaceChildren();
@@ -1924,16 +1974,14 @@ function show(next: View) {
   if (opened || view?.approval_mode !== next.approval_mode) setModeUI(next.approval_mode);
   if (opened || view?.work_mode !== next.work_mode || view?.app_tools !== next.app_tools) setWorkUI(next.work_mode, next.app_tools !== false);
   setModeDisabled(changingApproval !== null || next.connection !== "online");
-  chats.drawTabs(next.tabs ?? []);
-  const online = next.connection === "online" && view?.connection !== "online";
   view = next;
-  if (online) warmMic();
+  chats.drawTabs(next.tabs ?? [], opened);
   if (opened) {
     if (switched) resetPages();
-    box.value = localStorage.getItem(draftKey(next.session)) ?? "";
+    flushDraft();
+    box.value = next.temporary ? "" : localStorage.getItem(draftKey(next.session)) ?? "";
     boxUndo.reset(box.value);
     grow();
-    chats.show();
   }
   fetchPortrait(next.avatar);
   // The logins to offer come with a fresh subscription.
@@ -1979,12 +2027,21 @@ picker.addEventListener("change", () => {
   box.focus();
 });
 
+const autoSize = CSS.supports("field-sizing", "content");
+let resizeFrame = 0;
 function grow() {
   $<HTMLButtonElement>("send").disabled = !hasDraft();
   paintComposer();
-  box.style.height = "auto";
-  box.style.height = `${Math.min(box.scrollHeight, 180)}px`;
+  if (autoSize || resizeFrame) return;
+  // Older WebKit needs JS sizing. Measure at most once per frame.
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = 0;
+    box.style.height = "auto";
+    box.style.height = `${box.scrollHeight}px`;
+  });
 }
+
+if (!autoSize) window.addEventListener("resize", grow);
 
 function hasDraft(): boolean {
   return !!attachments?.ready && (!!box.value.trim() || !!attachments.count || !!mentions?.count);
@@ -1998,7 +2055,7 @@ function paintComposer() {
   $("send").hidden = busy && !hasDraft();
   // Muse takes several tasks at once: a message sent now is not lost or
   // held back, it runs alongside what Muse is already doing.
-  const placeholder = busy ? `Add another task — ${museName()} takes it on alongside` : `Message ${museName()}`;
+  const placeholder = busy ? `Add another task for ${museName()}` : `Message ${museName()}`;
   if (!dictating && box.placeholder !== placeholder) box.placeholder = placeholder;
 }
 
@@ -2289,6 +2346,8 @@ composer.addEventListener("submit", (event) => {
     return;
   }
   if (!attachments.ready || (!text && !attachments.count && !mentions.count)) return;
+  const sendingSession = view?.session ?? null;
+  const temporary = view?.temporary;
   const target = replyTo?.id ?? null;
   const cited = quoted;
   const files = attachments.take();
@@ -2305,11 +2364,22 @@ composer.addEventListener("submit", (event) => {
       for (const file of files) if (file.preview) URL.revokeObjectURL(file.preview);
       return;
     }
+    // A failed send can finish after the user has switched chats.
+    if (view?.session !== sendingSession) {
+      if (!temporary && text) {
+        const key = draftKey(sendingSession);
+        try {
+          if (!localStorage.getItem(key)) localStorage.setItem(key, text);
+        } catch { problem("Could not restore the previous chat’s draft."); }
+      }
+      return;
+    }
     // Give back what did not go.
     if (!box.value) {
       box.value = text;
       recordBox(true);
     }
+    keepDraft();
     attachments.put(files);
     mentions.put(uses);
     grow();
@@ -2467,8 +2537,8 @@ quote.querySelector("button")!.addEventListener("click", () => {
 });
 $("older").addEventListener("click", () => void invoke("get_history").catch(problem));
 
-// Open by default where there is room; the user's choice is remembered. Beside
-// an open page there is none: it opens over the chat, for as long as wanted.
+// Give the conversation the full pane until Activity is explicitly opened.
+// Remember wide-pane choices. Narrow panes use a temporary overlay.
 function showActivity(open: boolean) {
   document.body.classList.toggle("activity-open", open);
   $("activity-toggle").setAttribute("aria-expanded", String(open));
@@ -2476,7 +2546,7 @@ function showActivity(open: boolean) {
 }
 const activityChoice = () => localStorage.getItem("muse.activity");
 const roomy = window.matchMedia("(min-width: 820px)");
-const settleActivity = () => showActivity(roomy.matches && activityChoice() !== "closed");
+const settleActivity = () => showActivity(roomy.matches && activityChoice() === "open");
 settleActivity();
 // A smaller window, larger text or a page beside it must not leave it lying
 // over the chat.
@@ -2495,7 +2565,9 @@ const { peek: peekPage, reset: resetPages } = createPages($("pages"), $("activit
 $("jump").addEventListener("click", () => {
   scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
 });
-window.addEventListener("storage", identify);
+window.addEventListener("storage", event => {
+  if (event.key === STORAGE_ACCOUNTS || event.key === null) identify();
+});
 identify();
 const target = { kind: "Webview" as const, label };
 // Official Muse voice calls (Cosmos WebRTC over ICE-TCP in Rust).
@@ -2685,6 +2757,7 @@ void listen<string | null>(
     signInStatus("");
     dismissedMemoryError = null;
     cancelQueuedPaint();
+    flushDraft();
     view = null;
     replyTo = null;
     quoted = "";
@@ -2701,6 +2774,7 @@ void listen<string | null>(
     widgetStates.clear();
     widgetSent.clear();
     unfolded.clear();
+    previousLog = null;
     dayNodes.clear();
     drawn.clear();
     log.replaceChildren();
@@ -2708,11 +2782,10 @@ void listen<string | null>(
     liveFrames.clear();
     stepNodes.clear();
     resetActivity();
-    void join().then(chats.load).catch(problem);
+    chats.reset();
+    void join().catch(problem);
   },
   { target },
 );
-join().then(() => {
-  chats.load();
-}, problem).catch(problem);
+void join().catch(problem);
 box.focus();
