@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { streamMessages } from "../src/chat/stream.ts";
+import { streamMessages, textDelta } from "../src/chat/stream.ts";
 import { imageCaption } from "../src/chat/checklist.ts";
 
 const complete = { seq: 1, id: "one", done: true, text: "Hello" };
@@ -34,4 +34,28 @@ test("only authored captions are shown below inline images", () => {
     assert.equal(imageCaption(alt, src, filename), "");
   }
   assert.equal(imageCaption("  Release page  ", src, filename), "Release page");
+});
+
+test("the incremental path requires one unfinished text reply and the same completed history", () => {
+  const message = {
+    ...draft, at_ms: 10, role: "assistant", files: [], choices: [], voices: [],
+    html: null, card: null, tool_result: null, reply_to: null,
+  };
+  const older = [complete, message];
+  const delta = { ...message, text: "Hello with **bold**" };
+  const next = [complete, delta];
+  assert.ok(textDelta(older, next, frame.prefix));
+  assert.equal(textDelta(older, next), false);
+  assert.equal(textDelta(older, [{ ...complete }, delta], frame.prefix), false);
+  assert.equal(textDelta(older, [...next, draft], frame.prefix), false);
+  for (const change of [
+    { done: true }, { role: "user" }, { id: "other" }, { seq: 5 }, { at_ms: 20 },
+    { files: [{}] }, { choices: [{}] }, { voices: ["voice"] }, { html: "<p>" },
+    { card: {} }, { tool_result: "" }, { reply_to: "one" }, { text: "![a](test)" },
+    { text: "```html" }, { text: "~~~js" }, { text: "" },
+  ]) {
+    const rich = [complete, { ...delta, ...change }];
+    assert.equal(textDelta(older, rich, frame.prefix), false);
+    assert.equal(textDelta(rich, next, frame.prefix), false);
+  }
 });

@@ -1,6 +1,8 @@
 name: 'build'
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches:
       - main
@@ -54,6 +56,10 @@ jobs:
       - name: install frontend dependencies
         run: npm ci
 
+      - name: test chat and frontend helpers
+        if: matrix.platform == 'ubuntu-22.04'
+        run: node --test test/*.test.mjs
+
       - name: build
         uses: tauri-apps/tauri-action@v1
         env:
@@ -84,6 +90,10 @@ jobs:
           scanner="$(find /usr/lib -name 'gst-plugin-scanner' -type f 2>/dev/null | head -n 1 || true)"
           if [ -n "$scanner" ]; then cp -a "$scanner" "$work/squashfs-root/usr/lib/gstreamer-1.0/gst-plugin-scanner"; fi
           test -f "$work/squashfs-root/usr/lib/gstreamer-1.0/libgstautodetect.so" || { echo "libgstautodetect.so not bundled" >&2; exit 1; }
+          # Extraction can leave the AppDir and its subdirectories at 0700.
+          # Restore traversal and readability without making data files executable.
+          chmod -R a+rX "$work/squashfs-root"
+          chmod a+rx "$work/squashfs-root/AppRun"
           (cd "$work" && ARCH=x86_64 /tmp/appimagetool-x86_64.AppImage --appimage-extract-and-run squashfs-root "$GITHUB_WORKSPACE/$appimage")
           rm -rf "$work"
 
@@ -98,6 +108,7 @@ jobs:
           tar -C src-tauri/target/release -czf "src-tauri/target/release/bundle/muse-client_linux_${arch}.tar.gz" muse-client
 
       - name: upload artifacts
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: muse-client-${{ matrix.platform }}

@@ -169,9 +169,8 @@ function longText(text: string): HTMLElement {
 
 function codeView(source: string, kind: ArtifactKind): HTMLElement {
   if (source.length > MOST_HIGHLIGHT) return longText(source);
-  const lit = highlight(source, artifactCodeLang(kind));
   const pre = el("pre", "view-code");
-  pre.append(lit?.node ?? el("code", "", source));
+  pre.append(highlight(source, artifactCodeLang(kind)));
   return pre;
 }
 

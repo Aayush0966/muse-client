@@ -20,7 +20,8 @@ export function createPicker(
     setOpen(!open);
   });
   document.addEventListener("click", (event) => {
-    if (open && !container.contains(event.target as Node)) setOpen(false);
+    // A click can replace its own row before reaching this listener.
+    if (open && !event.composedPath().includes(container)) setOpen(false);
   });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && open) setOpen(false);
