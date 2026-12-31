@@ -52,6 +52,9 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 
 **Muse at work in your app**
 - Muse can open websites, read them and click in them. Pages never open by themselves on your screen. You can take over a page, or pause Muse everywhere.
+- **One-time Muse memory sync:** On your first prompt (or from **Settings → What Muse can do → Muse memory**), the app teaches each Muse how Work (`[W]`) and Chat (`[C]`) modes, tools, and inline widgets work once in a hidden setup chat and saves the synced state — keeping everyday chat prompts short and fast.
+- **Idle tab sleep:** Hidden browser tabs automatically sleep after 1 minute of inactivity (freeing their WebKit process RAM) and wake cleanly on click; blank or broken unused tabs close automatically.
+- **Plan usage:** Track each Muse's plan percentage, estimated weekly token usage (500M tokens/week budget), and 14-day local chart in **Settings → Usage**.
 - Choose which skills each Muse has, in **Settings → Skills**.
 - If you allow it, Muse can read files, edit them and run commands in folders you pick.
 
@@ -73,21 +76,32 @@ A small desktop app for [Muse](https://muse.ai). Keep two or more Muse accounts 
 
 ## Install
 
-### Linux
+### Linux (Recommended: Native binary)
+
+The native binary uses your system's WebKitGTK and GStreamer directly — fastest startup, lowest memory, and no AppImage library conflicts:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Aayush0966/muse-client/main/install.sh | sh
 ```
 
-This installs `muse-client` to `/usr/local/bin`, with its desktop entry and icon under `/usr/local/share`. It asks for `sudo` if needed.
+This downloads the latest native Linux binary (`muse-client_linux_amd64.tar.gz`) and installs `muse-client` to `/usr/local/bin`, with its desktop entry and icon under `/usr/local/share`. It asks for `sudo` if needed.
 
 | Variable | What it changes |
 |---|---|
-| `MUSE_VERSION=v0.1.1` | Installs that release instead of the latest |
+| `MUSE_VERSION=v0.2.46` | Installs that release instead of the latest |
 | `MUSE_PREFIX="$HOME/.local"` | Installs for you only, without `sudo` |
 | `MUSE_BIN_DIR="$MUSE_PREFIX/bin"` | Puts the program in another folder |
 
-There are also `.deb` and `.AppImage` files on the [releases page](https://github.com/Aayush0966/muse-client/releases/latest). Running code blocks for Python, shell and similar languages needs `bwrap` (bubblewrap).
+**Required system libraries** (already installed on most Linux desktops):
+
+- **Arch / CachyOS / EndeavourOS:** `sudo pacman -S --needed webkit2gtk-4.1 gst-plugins-base gst-plugins-good`
+- **Ubuntu / Debian:** `sudo apt install libwebkit2gtk-4.1-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good`
+- **Fedora:** `sudo dnf install webkit2gtk4.1 gstreamer1-plugins-base gstreamer1-plugins-good`
+
+> [!TIP]
+> **Switching from an older `.AppImage`?** If the login page froze/blanked or the app launcher still opens an old AppImage, delete the old `.AppImage` and remove any user-level `~/.local/share/applications/muse-client.desktop` file that points to it (which shadows `/usr/local/share/applications/muse-client.desktop`), then run the `install.sh` command above.
+
+There are also `.deb` and `.AppImage` builds on the [releases page](https://github.com/Aayush0966/muse-client/releases/latest) (starting in `v0.2.46`, the AppImage bundles matching GStreamer plugins and isolates helper environments). Running code blocks for Python, shell and similar languages needs `bwrap` (bubblewrap).
 
 Meetings need Google Chrome or Chromium and the package `pulseaudio-utils`, which also works with PipeWire. Install `espeak-ng` too: it speaks when Muse's own voice is not available.
 

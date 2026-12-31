@@ -25,6 +25,7 @@ import { startTrailClock, trailView } from "./trail";
 import { plan } from "./turns";
 import { createPages } from "./pages";
 import { createVoiceUI, type VoicePhase } from "./voice";
+import { createUndoStack, undoKey } from "../undoStack";
 import { askCard } from "./askcard";
 import { askView, parseAsk } from "./ask";
 import {
@@ -1930,6 +1931,7 @@ function show(next: View) {
   if (opened) {
     if (switched) resetPages();
     box.value = localStorage.getItem(draftKey(next.session)) ?? "";
+    boxUndo.reset(box.value);
     grow();
     chats.show();
   }
@@ -1947,13 +1949,28 @@ async function join() {
   show(current);
   if (draft !== null) {
     box.value = draft;
+    boxUndo.reset(box.value);
     grow();
     box.focus();
   }
 }
 
+const boxUndo = createUndoStack(box.value);
+function recordBox(force = false) {
+  boxUndo.record(box.value, box.selectionStart ?? box.value.length, box.selectionEnd ?? box.value.length, { force });
+}
+function applyBoxSnapshot(snap: { value: string; start: number; end: number }) {
+  box.value = snap.value;
+  box.setSelectionRange(snap.start, snap.end);
+  keepDraft();
+  grow();
+}
+
 const attachments = createAttachments($("attachments"), () => grow(), problem);
-const mentions = createMentions(box, $("mentions"), $("uses"), $<HTMLButtonElement>("use"), () => grow(), problem);
+const mentions = createMentions(box, $("mentions"), $("uses"), $<HTMLButtonElement>("use"), () => {
+  recordBox(true);
+  grow();
+}, problem);
 const picker = $<HTMLInputElement>("picker");
 $("attach").addEventListener("click", () => picker.click());
 picker.addEventListener("change", () => {
@@ -2055,6 +2072,7 @@ function micState() {
 function finishDictationUI(submitNow: boolean) {
   const active = dictating;
   dictating = null;
+  recordBox(true);
   voiceUI.close();
   micState();
   grow();
@@ -2075,6 +2093,7 @@ function stopDictation(keep = true, sendAfter = false) {
     const before = dictating.before;
     dictating = null;
     box.value = before;
+    recordBox(true);
     keepDraft();
     voiceUI.close();
     micState();
@@ -2087,6 +2106,7 @@ function stopDictation(keep = true, sendAfter = false) {
   // and submit right away without waiting for end-of-stream tail flush.
   if (sendAfter && combineDictation(dictating.before, dictating.spoken).trim()) {
     box.value = combineDictation(dictating.before, dictating.spoken);
+    recordBox(true);
     keepDraft();
     void stop().catch(problem);
     finishDictationUI(true);
@@ -2248,6 +2268,7 @@ $("add-task").onclick = () => {
   box.value = addTask(box.value);
   box.focus();
   box.setSelectionRange(box.value.length, box.value.length);
+  recordBox(true);
   keepDraft();
   grow();
 };
@@ -2273,6 +2294,7 @@ composer.addEventListener("submit", (event) => {
   const files = attachments.take();
   const uses = mentions.take();
   box.value = "";
+  boxUndo.reset("");
   keepDraft();
   grow();
   replyTo = null;
@@ -2284,17 +2306,28 @@ composer.addEventListener("submit", (event) => {
       return;
     }
     // Give back what did not go.
-    if (!box.value) box.value = text;
+    if (!box.value) {
+      box.value = text;
+      recordBox(true);
+    }
     attachments.put(files);
     mentions.put(uses);
     grow();
   });
 });
 box.addEventListener("input", () => {
+  recordBox();
   keepDraft();
   grow();
 });
 box.addEventListener("keydown", (event) => {
+  const action = undoKey(event);
+  if (action && !dictating) {
+    const snap = action === "undo" ? boxUndo.undo() : boxUndo.redo();
+    event.preventDefault();
+    if (snap) applyBoxSnapshot(snap);
+    return;
+  }
   if (mentions.key(event)) return keepDraft();
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
@@ -2419,6 +2452,7 @@ $("starters").replaceChildren(
     button.type = "button";
     button.addEventListener("click", () => {
       box.value = text;
+      recordBox(true);
       keepDraft();
       grow();
       box.focus();

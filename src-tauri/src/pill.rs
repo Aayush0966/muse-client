@@ -1800,6 +1800,14 @@ async fn supervise(app: AppHandle, generation: u64) {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Under an AppImage, AppRun injects LD_LIBRARY_PATH / PYTHONHOME pointing
+        // into the bundled Ubuntu runtime, which breaks the host's system python3.
+        if std::env::var_os("APPDIR").is_some() {
+            cmd.env_remove("LD_LIBRARY_PATH")
+                .env_remove("LD_PRELOAD")
+                .env_remove("PYTHONHOME")
+                .env_remove("PYTHONPATH");
+        }
 
         // Place the pill in its own process group so teardown kills it plus
         // its voice/speech/echo children cleanly.

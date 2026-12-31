@@ -7,6 +7,7 @@ import { Favicon, Mark, Segmented } from "../components/bits";
 import { Icon } from "../components/icons";
 import { museOf } from "../status";
 import { gemFor, hueFor, shortUrl } from "../storage";
+import { createUndoStack, undoKey } from "../undoStack";
 import type { Account, Approval, Finished, TabStatus, Usage, View } from "../types";
 import { RUN_WORDS, when, type Listed, type Run, type RunLine } from "../workflow";
 import type { Desk } from "./WorkflowsView";
@@ -238,6 +239,7 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
   const [problem, setProblem] = useState("");
   const [sending, setSending] = useState(false);
   const box = useRef<HTMLTextAreaElement>(null);
+  const undo = useRef(createUndoStack(""));
   useEffect(() => {
     const field = box.current;
     if (!field) return;
@@ -353,8 +355,22 @@ export function NowView({ accounts, tabs, approvals, finished, runs, onShow, onD
           aria-label="New task"
           placeholder={way === "workflow" ? "Check pull request 14 in owner/repo" : ready.length ? "What would you like to get done?" : "Sign in to a Muse to start"}
           disabled={way === "muse" && ready.length === 0}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            const el = e.target;
+            undo.current.record(el.value, el.selectionStart ?? el.value.length, el.selectionEnd ?? el.value.length);
+            setText(el.value);
+          }}
           onKeyDown={(e) => {
+            const action = undoKey(e);
+            if (action) {
+              const snap = action === "undo" ? undo.current.undo() : undo.current.redo();
+              e.preventDefault();
+              if (snap) {
+                setText(snap.value);
+                requestAnimationFrame(() => box.current?.setSelectionRange(snap.start, snap.end));
+              }
+              return;
+            }
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
               void start();

@@ -148,17 +148,52 @@ pub(crate) fn is_muse_url(url: &Url) -> bool {
 /// player's `createAudioSink()` gets NULL and RELEASE_ASSERTs (SIGABRT)
 /// the web process on any page with <video> or <audio>.
 #[cfg(target_os = "linux")]
-fn gstreamer_autodetect_available() -> bool {
+fn gstreamer_autodetect_in(
+    system_path: Option<&str>,
+    plugin_path: Option<&str>,
+    in_appimage: bool,
+    extra_defaults: &[std::path::PathBuf],
+) -> bool {
     use std::path::PathBuf;
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(paths) = std::env::var("GST_PLUGIN_SYSTEM_PATH_1_0") {
-        dirs.extend(std::env::split_paths(&paths));
+    let has_system_override = system_path.is_some_and(|p| !p.is_empty());
+    if let Some(paths) = system_path {
+        dirs.extend(std::env::split_paths(paths).filter(|p| !p.as_os_str().is_empty()));
     }
-    if let Ok(paths) = std::env::var("GST_PLUGIN_PATH") {
-        dirs.extend(std::env::split_paths(&paths));
+    if let Some(paths) = plugin_path {
+        dirs.extend(std::env::split_paths(paths).filter(|p| !p.as_os_str().is_empty()));
     }
-    dirs.push(PathBuf::from("/usr/lib/gstreamer-1.0"));
+    // GStreamer only searches default system directories when
+    // GST_PLUGIN_SYSTEM_PATH_1_0 is unset/empty. Inside an AppImage, host
+    // plugins are also ABI-incompatible with the bundled libgstreamer.
+    if !has_system_override && !in_appimage {
+        dirs.extend(extra_defaults.iter().cloned());
+    }
     dirs.iter().any(|d| d.join("libgstautodetect.so").is_file())
+}
+
+#[cfg(target_os = "linux")]
+fn gstreamer_autodetect_available() -> bool {
+    use std::path::PathBuf;
+    let system_path = std::env::var("GST_PLUGIN_SYSTEM_PATH_1_0")
+        .ok()
+        .or_else(|| std::env::var("GST_PLUGIN_SYSTEM_PATH").ok());
+    let plugin_path = std::env::var("GST_PLUGIN_PATH_1_0")
+        .ok()
+        .or_else(|| std::env::var("GST_PLUGIN_PATH").ok());
+    let in_appimage = std::env::var_os("APPDIR").is_some();
+    let defaults = [
+        PathBuf::from("/usr/lib/gstreamer-1.0"),
+        PathBuf::from("/usr/lib/x86_64-linux-gnu/gstreamer-1.0"),
+        PathBuf::from("/usr/lib64/gstreamer-1.0"),
+        PathBuf::from("/usr/lib/aarch64-linux-gnu/gstreamer-1.0"),
+    ];
+    gstreamer_autodetect_in(
+        system_path.as_deref(),
+        plugin_path.as_deref(),
+        in_appimage,
+        &defaults,
+    )
 }
 
 /// Configure media/WebRTC, low-RAM WebKitGTK cache/compositing settings, and
@@ -1703,7 +1738,7 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod dmabuf_tests {
-    use super::disable_dmabuf_renderer;
+    use super::{disable_dmabuf_renderer, gstreamer_autodetect_in};
 
     #[test]
     fn dmabuf_off_only_for_nvidia_without_user_override() {
@@ -1711,5 +1746,35 @@ mod dmabuf_tests {
         assert!(!disable_dmabuf_renderer(false, false));
         assert!(!disable_dmabuf_renderer(true, true));
         assert!(!disable_dmabuf_renderer(true, false));
+    }
+
+    #[test]
+    fn gstreamer_probe_ignores_host_dirs_under_appimage_override() {
+        let tmp = std::env::temp_dir().join(format!("muse-gst-test-{}", std::process::id()));
+        let host_dir = tmp.join("host");
+        let empty_dir = tmp.join("appimage-empty");
+        let _ = std::fs::create_dir_all(&host_dir);
+        let _ = std::fs::create_dir_all(&empty_dir);
+        std::fs::write(host_dir.join("libgstautodetect.so"), b"").unwrap();
+
+        let defaults = [host_dir.clone()];
+        // Native launch (no override, not AppImage): finds host plugin.
+        assert!(gstreamer_autodetect_in(None, None, false, &defaults));
+        // AppImage with missing plugin dir: must NOT fall back to host_dir.
+        assert!(!gstreamer_autodetect_in(
+            Some(&format!("{}:", empty_dir.display())),
+            None,
+            true,
+            &defaults,
+        ));
+        // AppImage with bundled plugin dir containing libgstautodetect.so: returns true.
+        assert!(gstreamer_autodetect_in(
+            Some(&host_dir.display().to_string()),
+            None,
+            true,
+            &[],
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
