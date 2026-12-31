@@ -88,7 +88,7 @@ This downloads the latest native Linux binary (`muse-client_linux_amd64.tar.gz`)
 
 | Variable | What it changes |
 |---|---|
-| `MUSE_VERSION=v0.2.46` | Installs that release instead of the latest |
+| `MUSE_VERSION=v0.2.47` | Installs that release instead of the latest |
 | `MUSE_PREFIX="$HOME/.local"` | Installs for you only, without `sudo` |
 | `MUSE_BIN_DIR="$MUSE_PREFIX/bin"` | Puts the program in another folder |
 
@@ -101,7 +101,7 @@ This downloads the latest native Linux binary (`muse-client_linux_amd64.tar.gz`)
 > [!TIP]
 > **Switching from an older `.AppImage`?** If the login page froze/blanked or the app launcher still opens an old AppImage, delete the old `.AppImage` and remove any user-level `~/.local/share/applications/muse-client.desktop` file that points to it (which shadows `/usr/local/share/applications/muse-client.desktop`), then run the `install.sh` command above.
 
-There are also `.deb` and `.AppImage` builds on the [releases page](https://github.com/Aayush0966/muse-client/releases/latest) (starting in `v0.2.46`, the AppImage bundles matching GStreamer plugins and isolates helper environments). Running code blocks for Python, shell and similar languages needs `bwrap` (bubblewrap).
+There are also `.deb` and `.AppImage` builds on the [releases page](https://github.com/Aayush0966/muse-client/releases/latest) (starting in `v0.2.47`, the AppImage bundles matching GStreamer plugins and isolates helper environments). Running code blocks for Python, shell and similar languages needs `bwrap` (bubblewrap).
 
 Meetings need Google Chrome or Chromium and the package `pulseaudio-utils`, which also works with PipeWire. Install `espeak-ng` too: it speaks when Muse's own voice is not available.
 
